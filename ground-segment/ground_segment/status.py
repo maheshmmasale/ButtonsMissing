@@ -541,6 +541,10 @@ footer{color:var(--dim);font-size:15px;display:flex;justify-content:space-betwee
 .lbadge{font-weight:900;letter-spacing:.06em;padding:2px 12px;border-radius:8px;font-size:20px}
 .lbadge.ok{background:#39e07a26;color:var(--ok)} .lbadge.bad{background:#ff5a5a26;color:var(--bad)}
 .lsub{color:var(--dim);font-size:18px}
+.recent .evl li{display:flex;gap:10px;font-size:18px;line-height:1.3;padding:5px 0;border-top:1px solid #1f2a3d}
+.recent .evl li:first-child{border-top:0} .recent .et{color:var(--dim);font-size:15px;min-width:52px;padding-top:2px}
+.recent .evl li.ok .em{color:var(--ok)} .recent .evl li.warn .em{color:var(--warn)} .recent .evl li.bad .em{color:var(--bad)}
+.recent h2 a{color:var(--dim)}
 """
 
 COMPACT_CSS = """\
@@ -617,6 +621,10 @@ footer{color:var(--faint);font-size:12px;display:flex;justify-content:space-betw
 .lbadge{font-size:11px;font-weight:600;letter-spacing:.1em;padding:3px 9px;border-radius:6px}
 .lbadge.ok{background:rgba(74,222,128,.1);color:var(--ok)} .lbadge.bad{background:rgba(248,113,113,.1);color:var(--bad)}
 .ltable b{font-weight:500} .lsub{color:var(--faint);font-size:12px}
+.recent .evl li{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
+.recent .evl li:first-child{border-top:0} .recent .et{color:var(--faint);font-size:12px;min-width:44px}
+.recent .evl li.ok .em{color:var(--ok)} .recent .evl li.warn .em{color:var(--warn)} .recent .evl li.bad .em{color:var(--bad)}
+.recent h2 a{color:var(--faint);text-decoration:none}
 """
 
 VIEWS = ("floor", "compact")
@@ -734,6 +742,9 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
     fleet = "".join(asm(a) for a in ops["assemblies"]) or '<div class="s">no assemblies reported</div>'
 
     launches_html = render_launches(s.get("launches"), compact, _usd, _hhmm)
+    from .events import render_recent_strip  # local import: events imports status
+
+    recent_html = render_recent_strip((s.get("recent_events") or [])[: 8 if compact else 6], compact)
 
     dc = swarm["directive_counts"]
     decisions = "".join(
@@ -781,6 +792,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
 <ul class="sub">{decisions}</ul></section>
+{recent_html}
 </div></div>
 <footer><span>Last packet {_e(_ago(stale))} · {health['packets_recorded']:,} packets over {_e(_dur(health['ledger_age_seconds']))} · {_e(rec['stream_gap_recoveries'])} gaps · {_e(rec['ws_reconnects'])} reconnects · {_e(credits_txt)}</span>
 <span>Read-only · {_e(health['storage_backend'])} · refreshes every {REFRESH_SECONDS}s · {_e(_hhmmss(s['generated_at']))}</span></footer>
@@ -808,6 +820,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
 <ul style="margin-top:10px">{decisions}</ul>
 <div class="s" style="margin-top:8px">receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok · {_e(rec['boosters_recovered'])} boosters recovered · {_e(rec['stream_gap_recoveries'])} stream gaps · {_e(rec['ws_reconnects'])} reconnects</div></section>
+{recent_html}
 <section><h2>RECORDER</h2>
 <div class="m"><span>last packet</span><div></div><b>{_e(_ago(stale))}</b></div>
 <div class="m"><span>ledger age</span><div></div><b>{_e(_dur(health['ledger_age_seconds']))}</b></div>
