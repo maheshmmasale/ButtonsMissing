@@ -23,6 +23,10 @@ one HITL run before trusting margins):
   * aoa uses the pitch commanded for the coming step.
   * The envelope (Q, Q*sin(aoa), heating, g) is checked on the state at the
     start of every step with the new command, and once more at the end.
+  * Telemetry of a DRY stage (stage_fuel_t == 0) reports max_thrust_kn,
+    single_engine_thrust_kn and isp_eff_s as 0, like the server does on the
+    stage-separation step (verified by HITL #5 for max_thrust_kn; isp_eff_s
+    is assumed). Scripts must not divide by them.
   * A stage that runs dry mid-step burns its last propellant at a reduced
     average thrust over the step (mass is exact; the thrust profile isn't).
   * Without a fairing spec the vehicle is "unfaired": A_ref = 16 m^2,
@@ -234,7 +238,15 @@ class _Flight:
         f_max = (s["engine_count"] * s["thrust_per_engine_kn"] * 1000.0
                  * eta * self.thrust_disp)
         isp = s["isp_vac_s"] * eta
-        if throttle <= 0.0 or self.fuel_t[self.stage] <= 0.0:
+        if self.fuel_t[self.stage] <= 0.0:
+            # Dry stage: the server's telemetry reports max_thrust_kn = 0 on
+            # the step where the empty stage is still current (HITL #5, bp-37389:
+            # the ascent script divided by it at T+133 s). isp_eff_s is zeroed
+            # too: the flight_playback trace has no thrust/Isp rows, so we
+            # cannot tell which of the two divided by zero; assuming both is
+            # the harsher test for scripts.
+            return 0.0, 0.0, 0.0, 0.0
+        if throttle <= 0.0:
             return 0.0, 0.0, isp, f_max
         f = f_max * min(1.0, max(THROTTLE_FLOOR, throttle)) \
             * (active / float(s["engine_count"]))
