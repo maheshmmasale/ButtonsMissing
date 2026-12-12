@@ -42,8 +42,13 @@ def load_dotenv(path: Path = Path(__file__).resolve().parents[2] / ".env"):
         return
     for line in path.read_text().splitlines():
         key, sep, value = line.strip().removeprefix("export ").partition("=")
+        value = value.strip()
+        if value[:1] in ("'", '"'):
+            value = value[1:].split(value[0])[0]   # quoted: keep what is inside the quotes
+        else:
+            value = value.split(" #")[0].strip()   # unquoted: drop a trailing comment
         if sep and key and not key.startswith("#"):
-            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+            os.environ.setdefault(key.strip(), value)
 
 
 def make_config() -> Config:

@@ -17,14 +17,20 @@ DATA = Path(__file__).resolve().parent.parent / "data"
 BASELINE = 4_000_000
 # NEV terms from /docs/physics section 6, mapped to the fields we record.
 NEV_TERMS = [
-    ("Liquid Cash", "whoami.cash_usd, telemetry_pulse.cash", "measured"),
-    ("Credit Debt (subtracted)", "telemetry_pulse.credit_debt", "measured"),
-    ("Appraised Active Off-Earth Infrastructure (1.10x active, 0.05x wrecks)",
-     "whoami.physical_off_earth_assets_value (inferred match; unknown if the 1.10x is already applied)", "measured, mapping inferred"),
-    ("Escrowed Cash", "no field", "not measurable: inside Other"),
-    ("Active Fleets, Stowed Kits, Recovered Boosters, Secondary Earth Pads", "no field", "not measurable: inside Other"),
-    ("Conservative Hub Stockpiles", "no field", "not measurable: inside Other"),
+    ("Liquid Cash", "leaderboard score.cash, whoami.cash_usd, telemetry_pulse.cash", "measured"),
+    ("Escrowed Cash", "leaderboard score.escrowed_cash", "measured"),
+    ("Appraised Active Off-Earth Infrastructure (1.10x active, 0.05x wrecks)", "leaderboard score.infrastructure_value", "measured, mapping inferred from the name"),
+    ("Active Fleets, Stowed Kits", "leaderboard score.fleet_value", "measured, mapping inferred from the name"),
+    ("Recovered Boosters, Secondary Earth Pads", "leaderboard score.earth_pads_and_boosters_value", "measured"),
+    ("Conservative Hub Stockpiles", "leaderboard score.inventory_value + depot_inventory_value", "measured, mapping inferred from the name"),
+    ("Credit Debt (subtracted)", "leaderboard score.credit_debt, telemetry_pulse.credit_debt", "measured"),
+    ("Penalties (not in the published formula)", "leaderboard score.penalties", "measured; whether NEV subtracts it is unconfirmed"),
 ]
+# leaderboard score field -> chart label, sign. Other = NEV minus these, so a wrong mapping shows up as a non-zero Other.
+BOARD_PARTS = [("cash", "Cash", 1), ("escrowed_cash", "Escrowed cash", 1), ("fleet_value", "Fleet", 1),
+               ("infrastructure_value", "Off-Earth infrastructure", 1), ("inventory_value", "Stockpiles", 1),
+               ("depot_inventory_value", "Depot stock", 1), ("earth_pads_and_boosters_value", "Earth pads and boosters", 1),
+               ("credit_debt", "Debt (negative)", -1)]
 KNOWN_WHOAMI = {"cash_usd", "net_economic_value", "physical_off_earth_assets_value"}
 
 
@@ -55,7 +61,7 @@ class State:
     def __init__(self, data: Path = DATA):
         self.data = data
         self.stream, self.who, self.gapfile = Tail(data / "stream.jsonl"), Tail(data / "whoami.jsonl"), Tail(data / "gaps.jsonl")
-        self.boardfile, self.board = Tail(data / "leaderboard.jsonl"), None
+        self.boardfile, self.board, self.boards = Tail(data / "leaderboard.jsonl"), None, []
         self.pulses, self.receipts, self.fills, self.feed, self.whoamis, self.gaps = [], [], [], [], [], []
         self.kinds = Counter()
         self.seqs = defaultdict(lambda: [None, None, 0])  # epoch -> [min_seq, max_seq, count]
@@ -95,11 +101,25 @@ class State:
         self.gaps += self.gapfile.read()
         for row in self.boardfile.read():
             self.board = row
+            if (row.get("row") or {}).get("score"):
+                self.boards.append(row)
 
     def nev_parts(self) -> dict:
         """NEV split into the parts we can measure; Other = NEV minus those parts."""
-        ticks = [p["tick"] for p in self.pulses]
         out = {"ticks": [], "nev": [], "parts": defaultdict(list)}
+        if self.boards:  # the leaderboard's own score breakdown (every 60 s) beats guessing from whoami
+            for b in self.boards:
+                sc = b["row"]["score"]
+                known = 0
+                for field, label, sign in BOARD_PARTS:
+                    v = sign * (sc.get(field) or 0)
+                    out["parts"][label].append(v); known += v
+                out["parts"]["Other (NEV minus known parts)"].append(sc.get("net_economic_value", 0) - known)
+                out["ticks"].append(b.get("tick")); out["nev"].append(sc.get("net_economic_value"))
+            out["source"] = "leaderboard score, every 60 s"
+            return out
+        out["source"] = "whoami only (no leaderboard row yet)"
+        ticks = [p["tick"] for p in self.pulses]
         for w in self.whoamis:
             if w["nev"] is None or w["cash"] is None or w["tick"] is None:
                 continue
@@ -196,7 +216,9 @@ class State:
                          "tick": last_p.get("tick", last_w.get("tick")),
                          "cash_change": None if cash is None else cash - BASELINE,
                          "nev_change": None if last_w.get("nev") is None else last_w["nev"] - BASELINE,
-                         "nev_age_s": None if not last_w else time.time() - last_w["recv_ts"]},
+                         "nev_age_s": None if not last_w else time.time() - last_w["recv_ts"],
+                         "rank": (self.board or {}).get("row", {}) and self.board["row"].get("rank"), "teams": (self.board or {}).get("teams"),
+                         "dsn_cost": ((self.board or {}).get("row") or {}).get("score", {}).get("dsn_downlink_cost")},
             "series": {"cash": [[p["tick"], p["cash"]] for p in self.pulses[::step]],
                        "debt": [[p["tick"], p["debt"]] for p in self.pulses[::step]],
                        "nev": [[w["tick"], w["nev"]] for w in self.whoamis if w["nev"] is not None]},
@@ -227,7 +249,7 @@ canvas{width:100%;height:240px}.legend span{margin-right:14px}.sw{display:inline
 <div class="grid">
 <div class="card wide"><div class="kpis" id="kpis"></div></div>
 <div class="card wide"><h2>Cash, debt and NEV by tick</h2><div class="legend" id="lg1"></div><canvas id="c1"></canvas></div>
-<div class="card wide"><h2>NEV by component (stacked), with total NEV as the white line</h2><div class="legend" id="lg3"></div><canvas id="c3"></canvas></div>
+<div class="card wide"><h2>NEV by component (stacked), with total NEV as the white line <span id="src" class="dim"></span></h2><div class="legend" id="lg3"></div><canvas id="c3"></canvas></div>
 <div class="card wide"><h2>Score impact per spend — estimate only: NEV is read every 15 s and other things happen between readings</h2><div id="impact"></div></div>
 <div class="card"><h2>NEV formula terms and what we can measure</h2><div id="terms"></div></div>
 <div class="card"><h2>Spend ledger (latest first; running total is all cash movement since $4M)</h2><div id="ledger"></div></div>
@@ -242,10 +264,10 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const usd=v=>v==null?'–':(v<0?'-':'')+'$'+Math.abs(v).toLocaleString(undefined,{maximumFractionDigits:0});
 const signed=v=>v==null?'–':`<span class="${v<0?'bad':'good'}">${v>=0?'+':''}${usd(v)}</span>`;
-const COLORS=['#4ea1ff','#ff6b6b','#ffd166','#5fd38d','#c792ea','#ff9f5a','#7fdbca','#f78c6c'];
+const COLORS=['#4ea1ff','#ff6b6b','#ffd166','#5fd38d','#c792ea','#ff9f5a','#7fdbca','#f78c6c','#b0b8c4'];
 function chart(cv,lg,series){ // series: {name:[[x,y],...]}
   const names=Object.keys(series).filter(n=>series[n].length);
-  $(lg).innerHTML=names.map((n,i)=>`<span><i class="sw" style="background:${COLORS[i%8]}"></i>${esc(n)}</span>`).join('')||'<span class="dim">no data yet</span>';
+  $(lg).innerHTML=names.map((n,i)=>`<span><i class="sw" style="background:${COLORS[i%9]}"></i>${esc(n)}</span>`).join('')||'<span class="dim">no data yet</span>';
   const c=$(cv),r=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*r;c.height=H*r;
   const g=c.getContext('2d');g.scale(r,r);g.clearRect(0,0,W,H);
   const pts=names.flatMap(n=>series[n]);if(!pts.length)return;
@@ -255,13 +277,13 @@ function chart(cv,lg,series){ // series: {name:[[x,y],...]}
   g.font='11px system-ui';g.fillStyle='#8b98a8';g.strokeStyle='#2a323d';
   for(let i=0;i<=4;i++){const y=y0+(y1-y0)*i/4;g.beginPath();g.moveTo(L,Y(y));g.lineTo(W-10,Y(y));g.stroke();g.textAlign='right';g.fillText(usd(y),L-6,Y(y)+4);}
   g.textAlign='left';g.fillText('tick '+x0,L,H-6);g.textAlign='right';g.fillText('tick '+x1,W-10,H-6);
-  names.forEach((n,i)=>{g.strokeStyle=g.fillStyle=COLORS[i%8];g.lineWidth=2;g.beginPath();
+  names.forEach((n,i)=>{g.strokeStyle=g.fillStyle=COLORS[i%9];g.lineWidth=2;g.beginPath();
     series[n].forEach((p,j)=>j?g.lineTo(X(p[0]),Y(p[1])):g.moveTo(X(p[0]),Y(p[1])));g.stroke();
     if(series[n].length<40)series[n].forEach(p=>{g.beginPath();g.arc(X(p[0]),Y(p[1]),2.5,0,7);g.fill();});});
 }
 function stack(cv,lg,d){ // d: {ticks, nev, parts:{name:[v,...]}}
   const names=Object.keys(d.parts),xs=d.ticks;
-  $(lg).innerHTML=xs.length?names.map((n,i)=>`<span><i class="sw" style="background:${COLORS[i%8]}"></i>${esc(n)}</span>`).join('')+'<span><i class="sw" style="background:#fff"></i>NEV</span>':'<span class="dim">no NEV readings yet</span>';
+  $(lg).innerHTML=xs.length?names.map((n,i)=>`<span><i class="sw" style="background:${COLORS[i%9]}"></i>${esc(n)}</span>`).join('')+'<span><i class="sw" style="background:#fff"></i>NEV</span>':'<span class="dim">no NEV readings yet</span>';
   const c=$(cv),r=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*r;c.height=H*r;
   const g=c.getContext('2d');g.scale(r,r);g.clearRect(0,0,W,H);if(!xs.length)return;
   const pos=xs.map(()=>0),neg=xs.map(()=>0),bands=names.map(n=>d.parts[n].map((v,j)=>{ // positives stack up, negatives stack down
@@ -269,7 +291,7 @@ function stack(cv,lg,d){ // d: {ticks, nev, parts:{name:[v,...]}}
   let x0=xs[0],x1=xs[xs.length-1],y0=Math.min(0,...neg,...d.nev),y1=Math.max(...pos,...d.nev);if(x1==x0)x1=x0+1;if(y1==y0)y1=y0+1;
   const L=80,B=22,T=8,X=x=>L+(x-x0)/(x1-x0)*(W-L-10),Y=y=>H-B-(y-y0)/(y1-y0)*(H-B-T);
   g.font='11px system-ui';
-  bands.forEach((b,i)=>{g.fillStyle=COLORS[i%8];g.globalAlpha=.8;g.beginPath();
+  bands.forEach((b,i)=>{g.fillStyle=COLORS[i%9];g.globalAlpha=.8;g.beginPath();
     if(xs.length==1){g.fillRect(X(x0)-0,Y(b[0][1]),30,Y(b[0][0])-Y(b[0][1]));}
     else{b.forEach((v,j)=>j?g.lineTo(X(xs[j]),Y(v[1])):g.moveTo(X(xs[j]),Y(v[1])));for(let j=xs.length-1;j>=0;j--)g.lineTo(X(xs[j]),Y(b[j][0]));g.fill();}});
   g.globalAlpha=1;g.fillStyle='#8b98a8';g.strokeStyle='#2a323d';g.lineWidth=1;
@@ -283,14 +305,15 @@ async function tick(){
   const h=d.headline,he=d.health,dead=he.seconds_since_packet==null||he.seconds_since_packet>30;
   $('kpis').innerHTML=[['Cash',usd(h.cash),signed(h.cash_change)+' vs $4M'],['Debt',usd(h.debt),''],
     ['NEV',usd(h.nev),signed(h.nev_change)+' vs $4M'+(h.nev_age_s!=null?` <span class="dim">(${Math.round(h.nev_age_s)}s old)</span>`:'')],
+    ['Rank',h.rank!=null?'#'+h.rank:'–',h.teams?'of '+h.teams+' teams':''],['Paid for state pulls',h.dsn_cost!=null?`<span class="${h.dsn_cost>0?'bad':''}">${usd(h.dsn_cost)}</span>`:'–','metered telemetry/state reads'],
     ['Tick',h.tick??'–',''],['Recorder',dead?'<span class="bad">STALE</span>':'<span class="good">live</span>',he.seconds_since_packet==null?'no packets':Math.round(he.seconds_since_packet)+'s since last packet']]
     .map(k=>`<div class="kpi"><span>${k[0]}</span><b>${k[1]}</b><span>${k[2]}</span></div>`).join('');
   chart('c1','lg1',{Cash:d.series.cash,Debt:d.series.debt,NEV:d.series.nev});
-  stack('c3','lg3',d.nev_parts);
+  stack('c3','lg3',d.nev_parts);$('src').textContent='— '+d.nev_parts.source;
   $('impact').innerHTML=table([['Tick'],['Action'],['Cash change','n'],['NEV change','n'],['NEV read at ticks'],['Verdict (estimate)']],
     d.impact.map(r=>`<tr><td>${r.tick}</td><td>${esc(r.action)}</td><td class="n">${signed(r.cash_change)}</td><td class="n">${r.nev_change==null?'–':signed(r.nev_change)}</td><td class="dim">${r.window?r.window[0]+' → '+r.window[1]:'–'}</td><td class="${r.verdict=='raised score'?'good':r.verdict=='lowered score'?'bad':'dim'}">${r.verdict}</td></tr>`));
   $('terms').innerHTML=table([['NEV term'],['Field'],['Status']],d.terms.map(t=>`<tr><td>${esc(t[0])}</td><td class="dim">${esc(t[1])}</td><td class="${t[2].startsWith('measured')?'good':'bad'}">${esc(t[2])}</td></tr>`))
-    +(d.board?`<p class="dim">Leaderboard row at tick ${d.board.tick} (${d.board.teams} teams): ${esc(JSON.stringify(d.board.row))}</p>`:'');
+    ;
   $('ledger').innerHTML=table([['Tick'],['What happened'],['Amount','n'],['Running total','n']],
     d.ledger.map(r=>`<tr><td>${r.tick}</td><td class="${r.flag?'bad':''}">${esc(r.action)}</td><td class="n">${signed(r.amount)}</td><td class="n">${usd(r.total)}</td></tr>`));
   $('feed').innerHTML=table([['Tick'],['Type'],['Detail']],d.feed.map(e=>{
