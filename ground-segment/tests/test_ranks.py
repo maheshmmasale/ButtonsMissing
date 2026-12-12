@@ -84,3 +84,53 @@ def test_empty_board_renders(tmp_path: Path) -> None:
     lb = Leaderboard("", "", fetch=FakeFetch([]))
     lb.refresh()
     assert "No leaderboard yet" in render_ranks_html(build_ranks(lb, "co-us"))
+
+
+def _app_with_board(tmp_path: Path, board: dict):
+    from ground_segment.launches import LaunchLog
+
+    store = GroundStore(db_path=str(tmp_path / "l.db"))
+    store.set_cache("whoami", {"net_economic_value": 4_159_271.12})        # match start, stale by design
+    store.update_hello_metadata("co-us", "earth_x", 5)
+    for seq, fid in enumerate(("f1", "f2"), start=1):
+        store.persist_packet(1, {"seq": seq, "tick": seq, "kind": "flight_playback", "data": {
+            "id": fid, "assembly_id": "a", "outcome": "orbit", "achieved_apoapsis_m": 3e5, "achieved_periapsis_m": 2.8e5}})
+    lb = Leaderboard("https://sim.example.com", str(tmp_path / "ranks.db"), fetch=FakeFetch([board]))
+    settings = Settings(spacerace_api_url="https://sim.example.com", spacerace_api_token="", spacerace_site_gate="", database_url="",
+                        db_path=str(tmp_path / "l.db"), host="127.0.0.1", port=8080, control_tick_seconds=0.1,
+                        internal_api_key="", anthropic_api_key="", durable_api_key="")
+    app = create_app(settings, store, IngestorRuntimeState(), ControlLoopRuntimeState(), leaderboard=lb,
+                     launch_log=LaunchLog(str(tmp_path / "none"), ""))
+    return TestClient(app), store
+
+
+def test_status_nev_comes_from_the_leaderboard_not_whoami_start(tmp_path: Path) -> None:
+    board = _board(77)
+    us = next(r for r in board["leaderboard"] if r["score"]["company_id"] == "co-us")
+    us["score"].update(net_economic_value=3_686_344.0, fleet_value=1000.0, infrastructure_value=500.0)
+    client, store = _app_with_board(tmp_path, board)
+    try:
+        eco = client.get("/status").json()["mission_control"]["economy"]
+        assert eco["nev_usd"] == 3_686_344.0 and eco["nev_source"] == "leaderboard, tick 77"
+        assert eco["assets_usd"] == 1500.0
+    finally:
+        store.close()
+
+
+def test_status_falls_back_to_whoami_when_board_unavailable(tmp_path: Path) -> None:
+    client, store = _app_with_board(tmp_path, {"tick": 1, "leaderboard": []})
+    try:
+        eco = client.get("/status").json()["mission_control"]["economy"]
+        assert eco["nev_usd"] == 4_159_271.12 and eco["nev_source"].startswith("whoami") and eco["assets_usd"] is None
+    finally:
+        store.close()
+
+
+def test_ranks_page_shows_our_launches(tmp_path: Path) -> None:
+    client, store = _app_with_board(tmp_path, _board(9))
+    try:
+        page = client.get("/ranks", headers={"Accept": "text/html"}).text
+        assert "Our launches" in page and "2 <small>live</small>" in page
+        assert client.get("/ranks?format=json").status_code == 200
+    finally:
+        store.close()
