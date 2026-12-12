@@ -1,0 +1,43 @@
+name: Swarm Ticket
+description: Task for a human or agent on the ButtonsMissing team
+title: "[P1][area] "
+labels: ["ready"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What outcome, in one or two sentences?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [physics, economy, ops, infra, orchestrator, demo]
+    validations:
+      required: true
+  - type: dropdown
+    id: owner-type
+    attributes:
+      label: Owner type
+      options: [agent, human, either]
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: How do we know it is done? Telemetry / receipt / test output required.
+    validations:
+      required: true
+  - type: input
+    id: budget
+    attributes:
+      label: Budget cap
+      description: e.g. $20 Anthropic, $2000 in-sim HITL, none
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence required to close
+      placeholder: flight_playback values, action_receipt id, test output, screenshot
