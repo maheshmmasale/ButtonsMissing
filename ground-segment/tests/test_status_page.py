@@ -46,7 +46,7 @@ def test_html_for_browsers_and_no_secrets(tmp_path: Path) -> None:
     try:
         r = client.get("/status", headers=HTML)
         assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-        assert 'http-equiv="refresh"' in r.text and "MISSION CONTROL" in r.text
+        assert 'http-equiv="refresh"' in r.text and "Mission Control" in r.text
         everything = r.text + client.get("/status").text
         for secret in ("sr-supersecrettoken", "gate-secret", "internal-secret", "sk-ant-secretsecret", "dur-secret", "sr-abcdef123456"):
             assert secret not in everything

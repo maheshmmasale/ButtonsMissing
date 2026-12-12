@@ -502,7 +502,7 @@ def render_html(s: dict[str, Any]) -> str:
     if len(known_cash) >= 2:
         delta = known_cash[-1] - known_cash[0]
         ticks = history[-1]["tick"] - history[0]["tick"]
-        cash_sub = f"{'+' if delta >= 0 else ''}{_usd(delta)} over last {ticks} ticks · debt {_usd(eco['credit_debt_usd'])}"
+        cash_sub = f"{'+' if delta >= 0 else ''}{_usd(delta)} over {ticks} ticks · debt {_usd(eco['credit_debt_usd'])}"
     else:
         cash_sub = f"debt {_usd(eco['credit_debt_usd'])}"
     rev = eco["revenue_usd"]
@@ -511,10 +511,10 @@ def render_html(s: dict[str, Any]) -> str:
     tick_sub = f"{spt:.1f} s/tick · {health['ticks_recorded']:,} recorded" if spt else f"{health['ticks_recorded']:,} recorded"
     tiles = "".join(
         [
-            tile("NET ECONOMIC VALUE", _usd(eco["nev_usd"]), nev_sub, "hero"),
-            tile("CASH", _usd(eco["cash_usd"]), cash_sub, "cash", _sparkline(cash_series)),
-            tile("REVENUE", _usd(rev_total), f"beamed power {_usd(rev['beamed_power'])} · compute {_usd(rev['orbital_compute'])}"),
-            tile("TICK", f"{s['tick']:,}", tick_sub),
+            tile("Net economic value", _usd(eco["nev_usd"]), nev_sub, "hero"),
+            tile("Cash", _usd(eco["cash_usd"]), cash_sub, "cash", _sparkline(cash_series)),
+            tile("Revenue", _usd(rev_total), f"power {_usd(rev['beamed_power'])} · compute {_usd(rev['orbital_compute'])}"),
+            tile("Tick", f"{s['tick']:,}", tick_sub),
         ]
     )
 
@@ -545,7 +545,7 @@ def render_html(s: dict[str, Any]) -> str:
     )
     shear = wx.get("wind_shear_ms")
     weather = f"""
-<section><h2>WEATHER · HOME PAD</h2>
+<section><h2>Weather<span>home pad</span></h2>
 <div class="wxtop"><div class="wxbadge {WX_CLASS.get(clearance, 'dim')}">{_e(clearance.upper() or None)}</div>
 <div class="wxeta">{_e(eta_txt)}<div class="s">base clear-sky odds {_pct(wx.get('base_clear_prob'))}</div></div></div>
 <div class="meters">
@@ -553,7 +553,7 @@ def render_html(s: dict[str, Any]) -> str:
 <div class="m"><span>lightning risk</span>{_bar(wx.get('lightning_risk'), _risk_cls(wx.get('lightning_risk')))}<b>{_pct(wx.get('lightning_risk'))}</b></div>
 <div class="m"><span>wind shear</span>{_bar(None if shear is None else shear / 60, _risk_cls(None if shear is None else shear / 60))}<b>{_e(None if shear is None else f'{shear:.0f} m/s')}</b></div>
 </div>
-<div class="strip">{strip}</div><div class="s">last {len(history)} ticks · <span class="okc">clear</span> · <span class="warnc">caution</span> · <span class="badc">scrub</span></div>
+<div class="strip">{strip}</div><div class="legend"><span>last {len(history)} ticks</span><span><i class="ok"></i>clear <i class="warn"></i>caution <i class="bad"></i>scrub</span></div>
 </section>"""
 
     # --- fleet ----------------------------------------------------------
@@ -594,7 +594,6 @@ def render_html(s: dict[str, Any]) -> str:
     coords = (
         f" ({port['lat_deg']:.2f}°, {port['lon_deg']:.2f}°)" if port.get("lat_deg") is not None and port.get("lon_deg") is not None else ""
     )
-    kinds = " · ".join(f"{k} {v:,}" for k, v in sorted((health.get("packet_counts") or {}).items())) or "no packets"
     credits_txt = (
         f"Claude credits {_usd(credits['left_usd'])} left of {_usd(credits['budget_usd'])}"
         if credits["left_usd"] is not None
@@ -607,83 +606,92 @@ def render_html(s: dict[str, Any]) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{_e(s['tick'])} · ButtonsMissing Mission Control</title>
 <style>
-:root{{--bg:#05070c;--fg:#eef3fa;--dim:#8494ab;--ok:#3ee087;--bad:#ff5d5d;--warn:#ffc53d;--card:#0e1522;--line:#1c2840;--accent:#6aa8ff}}
+:root{{--bg:#0a0c10;--fg:#e6e9ef;--muted:#8b93a3;--faint:#5b6372;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;
+  --card:#11141a;--line:rgba(255,255,255,.06);--track:rgba(255,255,255,.07);--accent:#7aa2f7}}
 *{{box-sizing:border-box}}
-body{{margin:0;color:var(--fg);font:19px/1.35 -apple-system,"SF Pro Text","Segoe UI",Roboto,sans-serif;padding:20px 28px;
-  background:radial-gradient(1200px 500px at 85% -10%,#12234a55,transparent),radial-gradient(900px 400px at -10% 110%,#0d3a2a40,transparent),var(--bg);min-height:100vh}}
-header{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:16px}}
-h1{{font-size:32px;margin:0;letter-spacing:.06em}} h1 small{{color:var(--accent);font-weight:600}}
-.where{{color:var(--dim);font-size:18px;margin-top:2px}}
-.pills{{display:flex;gap:10px;align-items:center}}
-.pill{{font-size:22px;font-weight:800;padding:6px 18px;border-radius:999px;letter-spacing:.06em;white-space:nowrap}}
-.pill.ok{{background:var(--ok);color:#03130a}} .pill.bad{{background:var(--bad);color:#1a0303}}
-.pill.warn{{background:var(--warn);color:#1a1203}} .pill.dim{{border:2px solid var(--line);color:var(--dim)}}
-.pill.ok::before{{content:"";display:inline-block;width:12px;height:12px;border-radius:50%;background:#03130a;margin-right:10px;animation:pulse 1.4s infinite}}
-@keyframes pulse{{50%{{opacity:.25}}}}
-.tiles{{display:grid;grid-template-columns:1.25fr 1.25fr 1fr 1fr;gap:14px;margin-bottom:16px}}
-.tile,section{{background:linear-gradient(180deg,#111a2a,var(--card));border:1px solid var(--line);border-radius:16px}}
-.tile{{padding:14px 18px;position:relative;overflow:hidden}}
-.k,h2{{color:var(--dim);font-size:15px;letter-spacing:.16em;font-weight:700;margin:0}}
-.tile .v{{font-size:56px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1;margin:4px 0}}
-.tile.hero .v{{color:var(--ok);font-size:64px}}
-.s{{color:var(--dim);font-size:16px}}
-.spark{{position:absolute;right:14px;top:14px;width:46%;height:56px;color:var(--accent);opacity:.9}}
-.grid{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;align-items:start}}
-section{{padding:14px 18px;margin-bottom:16px}} h2{{margin-bottom:10px}}
-ul{{list-style:none;margin:0;padding:0}} li{{padding:3px 0}}
-.progress{{display:flex;align-items:center;gap:12px;margin-bottom:10px}} .progress .bar{{flex:1;height:12px}}
-.progress b{{font-size:22px}}
-.ladder li{{display:flex;gap:10px;align-items:baseline;font-size:22px;padding:5px 0;border-top:1px solid var(--line)}}
+body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+  -webkit-font-smoothing:antialiased;font-feature-settings:"tnum"}}
+.wrap{{max-width:1360px;margin:0 auto;padding:40px 48px 32px}}
+header{{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:36px;gap:24px}}
+h1{{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}}
+h1 small{{font-size:13px;font-weight:500;color:var(--faint);margin-left:10px}}
+.where{{color:var(--muted);font-size:13px;margin-top:6px}}
+.pills{{display:flex;gap:8px}}
+.pill{{font-size:11px;font-weight:600;letter-spacing:.08em;padding:5px 11px;border-radius:999px;border:1px solid var(--line);color:var(--muted);display:flex;align-items:center;gap:7px}}
+.pill::before{{content:"";width:6px;height:6px;border-radius:50%;background:var(--faint)}}
+.pill.ok{{color:var(--ok);border-color:rgba(74,222,128,.25);background:rgba(74,222,128,.06)}} .pill.ok::before{{background:var(--ok);box-shadow:0 0 0 3px rgba(74,222,128,.18);animation:pulse 2s infinite}}
+.pill.bad{{color:var(--bad);border-color:rgba(248,113,113,.3);background:rgba(248,113,113,.06)}} .pill.bad::before{{background:var(--bad)}}
+.pill.warn{{color:var(--warn);border-color:rgba(251,191,36,.3)}} .pill.warn::before{{background:var(--warn)}}
+@keyframes pulse{{50%{{opacity:.35}}}}
+.tiles{{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;margin-bottom:20px}}
+.tile,section{{background:var(--card);border:1px solid var(--line);border-radius:12px}}
+.tile{{padding:22px 24px}}
+.k{{color:var(--muted);font-size:12px;font-weight:500}}
+.tile .v{{font-size:30px;font-weight:600;letter-spacing:-.02em;margin:10px 0 6px;line-height:1.1}}
+.tile.hero .v{{color:var(--ok)}}
+.s{{color:var(--faint);font-size:12px}}
+.spark{{display:block;width:100%;height:28px;margin-top:14px;color:var(--accent);opacity:.8}}
+.grid{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:20px;align-items:start}}
+.col{{display:flex;flex-direction:column;gap:20px}}
+section{{padding:22px 24px}}
+h2{{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 18px;font-size:13px;font-weight:600}}
+h2 span{{font-size:12px;font-weight:400;color:var(--faint)}}
+ul{{list-style:none;margin:0;padding:0}} li{{padding:4px 0}}
+.progress{{display:flex;align-items:center;gap:12px;margin-bottom:14px}} .progress .bar{{flex:1}}
+.progress b{{font-size:12px;font-weight:500;color:var(--muted)}}
+.ladder li{{display:flex;gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}}
 .ladder li:first-child{{border-top:0}}
-.ladder .box{{width:26px;font-weight:800}} .ladder .lbl{{flex:1}} .ladder .ts{{font-size:15px;color:var(--dim);text-align:right}}
-.ladder .done .box{{color:var(--ok)}} .ladder .todo{{color:var(--dim)}}
-.bar{{height:10px;background:#1a2438;border-radius:99px;overflow:hidden}} .bar i{{display:block;height:100%;background:var(--accent);border-radius:99px}}
+.ladder .box{{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--faint);font-size:0;flex:none}}
+.ladder .done .box{{border-color:var(--ok);background:var(--ok);box-shadow:inset 0 0 0 3px var(--card)}}
+.ladder .lbl{{flex:1}} .ladder .todo .lbl{{color:var(--muted)}}
+.ladder .ts{{font-size:12px;color:var(--faint)}}
+.bar{{height:4px;background:var(--track);border-radius:99px;overflow:hidden}} .bar i{{display:block;height:100%;background:var(--accent);border-radius:99px}}
 .bar.ok i{{background:var(--ok)}} .bar.warn i{{background:var(--warn)}} .bar.bad i{{background:var(--bad)}}
-.m{{display:grid;grid-template-columns:130px 1fr 80px;gap:12px;align-items:center;margin:7px 0}} .m span{{color:var(--dim);font-size:16px}} .m b{{text-align:right;font-variant-numeric:tabular-nums}}
-.wxtop{{display:flex;gap:16px;align-items:center;margin-bottom:8px}}
-.wxbadge{{font-size:30px;font-weight:900;letter-spacing:.08em;padding:4px 18px;border-radius:12px}}
-.wxbadge.ok{{background:#3ee08722;color:var(--ok)}} .wxbadge.warn{{background:#ffc53d22;color:var(--warn)}} .wxbadge.bad{{background:#ff5d5d22;color:var(--bad)}} .wxbadge.dim{{color:var(--dim);border:1px solid var(--line)}}
-.wxeta{{font-size:20px}}
-.strip{{display:flex;gap:2px;height:22px;margin:10px 0 4px}} .strip i{{flex:1;background:#1a2438;border-radius:2px}}
-.strip i.ok{{background:var(--ok)}} .strip i.warn{{background:var(--warn)}} .strip i.bad{{background:var(--bad)}}
-.okc{{color:var(--ok)}} .warnc{{color:var(--warn)}} .badc{{color:var(--bad)}} .dimc{{color:var(--dim)}}
-.asm{{padding:8px 0;border-top:1px solid var(--line)}} .asm:first-of-type{{border-top:0}}
-.asmh{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:21px}}
-.tag{{font-size:14px;color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:1px 8px}} .tag.bad{{color:var(--bad);border-color:var(--bad)}}
-.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;text-align:center}}
-.stats div{{background:#0a101b;border-radius:10px;padding:8px 4px}} .stats b{{display:block;font-size:28px}}
+.m{{display:grid;grid-template-columns:96px 1fr 52px;gap:14px;align-items:center;margin:10px 0}}
+.m span{{color:var(--muted);font-size:13px}} .m b{{text-align:right;font-weight:500;font-size:13px}}
+.wxtop{{display:flex;gap:14px;align-items:center;margin-bottom:18px}}
+.wxbadge{{font-size:11px;font-weight:600;letter-spacing:.1em;padding:5px 10px;border-radius:6px}}
+.wxbadge.ok{{background:rgba(74,222,128,.1);color:var(--ok)}} .wxbadge.warn{{background:rgba(251,191,36,.1);color:var(--warn)}}
+.wxbadge.bad{{background:rgba(248,113,113,.1);color:var(--bad)}} .wxbadge.dim{{color:var(--muted);border:1px solid var(--line)}}
+.wxeta{{font-size:14px}} .wxeta .s{{margin-top:2px}}
+.strip{{display:flex;gap:2px;height:14px;margin:20px 0 8px}} .strip i{{flex:1;background:var(--track);border-radius:1px;opacity:.85}}
+.strip i.ok{{background:var(--ok);opacity:.55}} .strip i.warn{{background:var(--warn)}} .strip i.bad{{background:var(--bad)}}
+.legend{{display:flex;justify-content:space-between;font-size:11px;color:var(--faint)}}
+.legend i{{display:inline-block;width:8px;height:8px;border-radius:2px;margin:0 4px 0 10px;vertical-align:-1px}}
+.legend i.ok{{background:var(--ok)}} .legend i.warn{{background:var(--warn)}} .legend i.bad{{background:var(--bad)}}
+.okc{{color:var(--ok)}} .warnc{{color:var(--warn)}} .badc{{color:var(--bad)}} .dimc{{color:var(--faint)}}
+.asm+.asm{{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}}
+.asmh{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}} .asmh b{{font-weight:500;margin-right:4px}}
+.tag{{font-size:11px;color:var(--muted);background:var(--track);border-radius:4px;padding:1px 7px}} .tag.bad{{color:var(--bad);background:rgba(248,113,113,.1)}}
+.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center}}
+.stats div{{background:rgba(255,255,255,.025);border-radius:8px;padding:10px 0}} .stats b{{display:block;font-size:20px;font-weight:600}} .stats .s{{color:var(--muted)}}
 .failed{{color:var(--bad)}} .pending{{color:var(--warn)}} .submitted{{color:var(--ok)}}
-footer{{color:var(--dim);font-size:15px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}}
+.sub{{margin-top:16px;color:var(--faint);font-size:12px}}
+footer{{color:var(--faint);font-size:12px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:36px}}
 @media (max-width:1100px){{.tiles,.grid{{grid-template-columns:1fr 1fr}}}}
-@media (max-width:700px){{.tiles,.grid{{grid-template-columns:1fr}} .spark{{display:none}}}}
-</style></head><body>
-<header><div><h1>BUTTONSMISSING · MISSION CONTROL <small>{_e(company.get('id'))}</small></h1>
+@media (max-width:700px){{.wrap{{padding:24px 20px}} .tiles,.grid{{grid-template-columns:1fr}}}}
+</style></head><body><div class="wrap">
+<header><div><h1>ButtonsMissing Mission Control<small>{_e(company.get('id'))}</small></h1>
 <div class="where">{_e(where)}{_e(coords) if coords else ''}</div></div>
 <div class="pills"><div class="pill {loop_cls}">{loop_txt}</div><div class="pill {link_cls}">{link_txt}</div></div></header>
 <div class="tiles">{tiles}</div>
 <div class="grid">
-<div>
-<section><h2>MILESTONES · PROVEN BY TELEMETRY</h2>
-<div class="progress">{_bar(done / total, 'ok')}<b>{done}/{len(s['milestones'])}</b></div>
+<div class="col">
+<section><h2>Milestones<span>proven by telemetry</span></h2>
+<div class="progress">{_bar(done / total, 'ok')}<b>{done} of {len(s['milestones'])}</b></div>
 <ul class="ladder">{rungs}</ul></section>
 </div>
-<div>{weather}
-<section><h2>FLEET · {len(ops['assemblies'])} ASSEMBL{'Y' if len(ops['assemblies']) == 1 else 'IES'} · {_e(ops['in_transit_count'] or 0)} IN TRANSIT · QUEUE {_e(ops['command_queue_len'] or 0)}</h2>{fleet}</section>
+<div class="col">{weather}
+<section><h2>Fleet<span>{len(ops['assemblies'])} active · {_e(ops['in_transit_count'] or 0)} in transit · queue {_e(ops['command_queue_len'] or 0)}</span></h2>{fleet}</section>
 </div>
-<div>
-<section><h2>FLIGHTS</h2><ul>{flights}</ul></section>
-<section><h2>SWARM</h2>
+<div class="col">
+<section><h2>Swarm<span>receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok</span></h2>
 <div class="stats"><div><b class="okc">{_e(dc.get('SUBMITTED', 0))}</b><span class="s">sent</span></div>
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
-<ul style="margin-top:10px">{decisions}</ul>
-<div class="s" style="margin-top:8px">receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok · {_e(rec['boosters_recovered'])} boosters recovered · {_e(rec['stream_gap_recoveries'])} stream gaps · {_e(rec['ws_reconnects'])} reconnects</div></section>
-<section><h2>RECORDER</h2>
-<div class="m"><span>last packet</span><div></div><b>{_e(_ago(stale))}</b></div>
-<div class="m"><span>ledger age</span><div></div><b>{_e(_dur(health['ledger_age_seconds']))}</b></div>
-<div class="m"><span>packets</span><div></div><b>{health['packets_recorded']:,}</b></div>
-<div class="s">{_e(kinds)}</div></section>
+<ul class="sub">{decisions}</ul></section>
+<section><h2>Flights<span>{_e(rec['boosters_recovered'])} boosters recovered</span></h2><ul>{flights}</ul></section>
 </div></div>
-<footer><span>read-only view of the ledger ({_e(health['storage_backend'])}) · refreshes every {REFRESH_SECONDS}s · {_e(credits_txt)}</span>
-<span>generated {_e(_hhmmss(s['generated_at']))} · page process up {_e(_dur(health['process_uptime_seconds']))}</span></footer>
-</body></html>"""
+<footer><span>Last packet {_e(_ago(stale))} · {health['packets_recorded']:,} packets over {_e(_dur(health['ledger_age_seconds']))} · {_e(rec['stream_gap_recoveries'])} gaps · {_e(rec['ws_reconnects'])} reconnects · {_e(credits_txt)}</span>
+<span>Read-only · {_e(health['storage_backend'])} · refreshes every {REFRESH_SECONDS}s · {_e(_hhmmss(s['generated_at']))}</span></footer>
+</div></body></html>"""
