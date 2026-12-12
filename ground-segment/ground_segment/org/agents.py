@@ -166,6 +166,8 @@ class Company:
     # ------------------------------------------------------------ VP reactions to attention items
     def handle(self, item: dict) -> None:
         owner, kind, key, t = item["org"], item["kind"], item["key"], self.tick
+        if kind.startswith(("task_overdue", "goal_overdue")):   # a notice about an earlier notice needs no new task
+            return
         fn = getattr(self, f"_{owner}_{kind.split(':')[0]}", None)
         if fn:
             fn(item)

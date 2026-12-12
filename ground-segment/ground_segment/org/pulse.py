@@ -149,7 +149,7 @@ def _conditions(org, facts: dict, kpis: dict, mem: dict, tick: int) -> dict[str,
 
     # Any org: overdue tasks. Follow-up tasks of an overdue-task item are skipped so the chain cannot feed itself.
     for t in org.tasks(status="open"):
-        if t.get("due_tick") is not None and tick > t["due_tick"] and "task_overdue" not in t["task_id"]:
+        if t.get("due_tick") is not None and tick > t["due_tick"] and "task_overdue" not in t["task_id"] and not t["task_id"].startswith("att:"):
             add(f"task_overdue:{t['task_id']}", t["org"], "low", f"Task '{t['title']}' was due at tick {t['due_tick']}")
     return active
 
