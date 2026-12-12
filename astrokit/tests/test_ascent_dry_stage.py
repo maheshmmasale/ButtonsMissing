@@ -201,16 +201,30 @@ def test_guidance_ignores_the_servers_target_alt_m():
     assert bad["outcome"] != "orbit", bad["outcome"]
 
 
-def test_hydrolox_upper_stage_orbits_via_measured_exhaust_speed():
+def test_other_vehicle_needs_its_own_schedule_which_the_generator_makes():
+    """A hydrolox upper stage flown with the bp-37389 table is not guaranteed;
+    tools/gen_s2_schedule.py makes the right table and the result orbits."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import gen_s2_schedule as gen
     st = copy.deepcopy(VEHICLE["stages"])
     st[1].update(propellant="hydrolox", propellant_mass_t=45.0,
                  engine_count=1, thrust_per_engine_kn=900.0)
     veh = flight2d.build_vehicle(st, VEHICLE["fairing"], 10.0)
     veh["stages"][1]["dry_mass_t"] += 3.5
-    for tgt in (220e3, 400e3):
-        r = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), veh,
-                                **dict(PAD, target_alt_m=tgt))
-        assert r["outcome"] == "orbit", (tgt, r["outcome"])
+    ts, ps, vs, ref = gen.generate(veh, **dict(PAD, target_alt_m=280e3))
+    assert ref["outcome"] == "orbit" and ts[0] == 0.0 and len(ts) == len(ps) >= 10
+    src = gen.render_script(open(SCRIPT).read(), ts, ps, vs)
+    n_ok, res = flight2d.sweep(flight2d.load_vm_script(src), veh,
+                               flight2d.dispersion_cases(12), **dict(PAD, target_alt_m=400e3))
+    assert n_ok == 12, [x["outcome"] for x in res]
+    # the rendered script is still a valid VM script
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+        fh.write(src)
+    lint = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "lint_vm.py"),
+                           "--strict", fh.name], capture_output=True, text=True)
+    os.unlink(fh.name)
+    assert lint.returncode == 0, lint.stdout
 
 
 def test_guidance_does_not_need_thrust_keys_or_isp():

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import GroundStore
+from .launches import render_launches
 
 # KARMAN_LINE_M is a display convention for "reached space", not a value from the game docs.
 # STABLE_EARTH_PERIAPSIS_M is Earth's min_safe_peri = atm_top 110 km + 35 km (/docs/physics 4.3).
@@ -430,6 +431,11 @@ def _hhmmss(ts: str | None) -> str:
     return dt.strftime("%H:%M:%S UTC") if dt else "n/a"
 
 
+def _hhmm(ts: str | None) -> str:
+    dt = _parse_ts(ts)
+    return dt.strftime("%H:%M UTC") if dt else "n/a"
+
+
 def _e(v: Any) -> str:
     return html.escape("n/a" if v is None or v == "" else str(v))
 
@@ -527,6 +533,18 @@ footer{color:var(--dim);font-size:15px;display:flex;justify-content:space-betwee
 @media (max-width:1100px){.tiles,.grid{grid-template-columns:1fr 1fr}}
 @media (max-width:700px){.tiles,.grid{grid-template-columns:1fr} .spark{display:none}}
 .pill.toggle{text-decoration:none;font-size:16px;font-weight:600;padding:6px 14px}
+.launches{margin-bottom:18px} .ltable{width:100%;border-collapse:collapse;font-size:22px}
+.ltable th{color:var(--dim);font-size:15px;letter-spacing:.12em;text-align:left;font-weight:700;padding:2px 10px 6px 0;text-transform:uppercase}
+.ltable td{padding:6px 10px 6px 0;border-top:1px solid #1f2a3d;white-space:nowrap} .ltable .ln{text-align:right;font-variant-numeric:tabular-nums}
+.lkind{font-size:15px;font-weight:800;letter-spacing:.08em;color:var(--dim);border:1px solid #2a3854;border-radius:6px;padding:2px 8px}
+.lkind.live{color:#03130a;background:var(--ok);border-color:var(--ok)}
+.lbadge{font-weight:900;letter-spacing:.06em;padding:2px 12px;border-radius:8px;font-size:20px}
+.lbadge.ok{background:#39e07a26;color:var(--ok)} .lbadge.bad{background:#ff5a5a26;color:var(--bad)}
+.lsub{color:var(--dim);font-size:18px}
+.recent .evl li{display:flex;gap:10px;font-size:18px;line-height:1.3;padding:5px 0;border-top:1px solid #1f2a3d}
+.recent .evl li:first-child{border-top:0} .recent .et{color:var(--dim);font-size:15px;min-width:52px;padding-top:2px}
+.recent .evl li.ok .em{color:var(--ok)} .recent .evl li.warn .em{color:var(--warn)} .recent .evl li.bad .em{color:var(--bad)}
+.recent h2 a{color:var(--dim)}
 """
 
 COMPACT_CSS = """\
@@ -595,6 +613,18 @@ footer{color:var(--faint);font-size:12px;display:flex;justify-content:space-betw
 @media (max-width:1100px){.tiles,.grid{grid-template-columns:1fr 1fr}}
 @media (max-width:700px){.wrap{padding:24px 20px} .tiles,.grid{grid-template-columns:1fr}}
 .pill.toggle{text-decoration:none} .pill.toggle::before{display:none} .pill.toggle:hover{color:var(--fg)}
+.launches{margin-bottom:20px} .ltable{width:100%;border-collapse:collapse;font-size:14px}
+.ltable th{color:var(--faint);font-size:12px;font-weight:500;text-align:left;padding:0 12px 8px 0}
+.ltable td{padding:9px 12px 9px 0;border-top:1px solid var(--line);white-space:nowrap} .ltable .ln{text-align:right}
+.lkind{font-size:11px;font-weight:600;letter-spacing:.08em;color:var(--muted);background:var(--track);border-radius:4px;padding:2px 7px}
+.lkind.live{color:var(--ok);background:rgba(74,222,128,.1)}
+.lbadge{font-size:11px;font-weight:600;letter-spacing:.1em;padding:3px 9px;border-radius:6px}
+.lbadge.ok{background:rgba(74,222,128,.1);color:var(--ok)} .lbadge.bad{background:rgba(248,113,113,.1);color:var(--bad)}
+.ltable b{font-weight:500} .lsub{color:var(--faint);font-size:12px}
+.recent .evl li{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
+.recent .evl li:first-child{border-top:0} .recent .et{color:var(--faint);font-size:12px;min-width:44px}
+.recent .evl li.ok .em{color:var(--ok)} .recent .evl li.warn .em{color:var(--warn)} .recent .evl li.bad .em{color:var(--bad)}
+.recent h2 a{color:var(--faint);text-decoration:none}
 """
 
 VIEWS = ("floor", "compact")
@@ -711,10 +741,10 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 
     fleet = "".join(asm(a) for a in ops["assemblies"]) or '<div class="s">no assemblies reported</div>'
 
-    flights = "".join(
-        f"<li>t{f['tick']} · {_e(f['assembly'])} · <b>{_e(f['outcome'])}</b>{' · booster recovered' if f['booster_recovered'] else ''}</li>"
-        for f in ops["recent_flights"][:4]
-    ) or '<li class="dimc">no flights yet</li>'
+    launches_html = render_launches(s.get("launches"), compact, _usd, _hhmm)
+    from .events import render_recent_strip  # local import: events imports status
+
+    recent_html = render_recent_strip((s.get("recent_events") or [])[: 8 if compact else 6], compact)
 
     dc = swarm["directive_counts"]
     decisions = "".join(
@@ -746,6 +776,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <div class="where">{_e(where)}{_e(coords) if coords else ''}</div></div>
 <div class="pills">{toggle}<div class="pill {loop_cls}">{loop_txt}</div><div class="pill {link_cls}">{link_txt}</div></div></header>
 <div class="tiles">{tiles}</div>
+{launches_html}
 <div class="grid">
 <div class="col">
 <section><h2>Milestones<span>proven by telemetry</span></h2>
@@ -761,7 +792,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
 <ul class="sub">{decisions}</ul></section>
-<section><h2>Flights<span>{_e(rec['boosters_recovered'])} boosters recovered</span></h2><ul>{flights}</ul></section>
+{recent_html}
 </div></div>
 <footer><span>Last packet {_e(_ago(stale))} · {health['packets_recorded']:,} packets over {_e(_dur(health['ledger_age_seconds']))} · {_e(rec['stream_gap_recoveries'])} gaps · {_e(rec['ws_reconnects'])} reconnects · {_e(credits_txt)}</span>
 <span>Read-only · {_e(health['storage_backend'])} · refreshes every {REFRESH_SECONDS}s · {_e(_hhmmss(s['generated_at']))}</span></footer>
@@ -772,6 +803,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <div class="where">{_e(where)}{_e(coords) if coords else ''}</div></div>
 <div class="pills">{toggle}<div class="pill {loop_cls}">{loop_txt}</div><div class="pill {link_cls}">{link_txt}</div></div></header>
 <div class="tiles">{tiles}</div>
+{launches_html}
 <div class="grid">
 <div>
 <section><h2>MILESTONES · PROVEN BY TELEMETRY</h2>
@@ -782,13 +814,13 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <section><h2>FLEET · {len(ops['assemblies'])} ASSEMBL{'Y' if len(ops['assemblies']) == 1 else 'IES'} · {_e(ops['in_transit_count'] or 0)} IN TRANSIT · QUEUE {_e(ops['command_queue_len'] or 0)}</h2>{fleet}</section>
 </div>
 <div>
-<section><h2>FLIGHTS</h2><ul>{flights}</ul></section>
 <section><h2>SWARM</h2>
 <div class="stats"><div><b class="okc">{_e(dc.get('SUBMITTED', 0))}</b><span class="s">sent</span></div>
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
 <ul style="margin-top:10px">{decisions}</ul>
 <div class="s" style="margin-top:8px">receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok · {_e(rec['boosters_recovered'])} boosters recovered · {_e(rec['stream_gap_recoveries'])} stream gaps · {_e(rec['ws_reconnects'])} reconnects</div></section>
+{recent_html}
 <section><h2>RECORDER</h2>
 <div class="m"><span>last packet</span><div></div><b>{_e(_ago(stale))}</b></div>
 <div class="m"><span>ledger age</span><div></div><b>{_e(_dur(health['ledger_age_seconds']))}</b></div>
