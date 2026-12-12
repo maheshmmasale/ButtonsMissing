@@ -1,148 +1,120 @@
-"""Append every company stream packet to a JSONL file. Read-only, $0 endpoints only.
+"""Record the company stream to JSONL for the economy dashboard. Free endpoints only.
 
-The server keeps only the last 16 ticks, so anything not saved here is gone.
+    python3 -m economy.recorder          (from economy-ryan/; needs SR_API_URL, SR_API_TOKEN)
 
-    export SR_SERVER_URL=https://<match server>     # from Discord
-    export SR_TOKEN=sr-...                          # never printed or written to disk
-    python3 -m economy.recorder
+Reuses the team ingestor (astrokit/ground_segment): ticket -> WS -> seq-gap and
+stream_lagged backfill over the free /v1/company/stream -> reconnect with backoff.
+This file only adds a JSONL sink, whoami every 15 s and our leaderboard row every 60 s.
 
-Uses WS /ws/company/stream when the `websockets` package is installed
-(`pip install websockets`); otherwise falls back to polling the free HTTP cursor
-GET /v1/company/stream, which returns the same packets.
+Endpoints used: ws-ticket, WS stream, /v1/company/stream, whoami, /v1/leaderboard,
+/v1/catalog (once, cached). All are listed as $0 in /docs/protocol. Full-state pulls are disabled twice over: cold_resync="off" and the shared
+StateBudgetExceeded guard capped at 0.
 
-Output: data/stream.jsonl, one packet per line, plus "_epoch", "_recv_ts" and
-"_flag" (true for telemetry_pulse, order_fill, event). Cursor: data/stream_cursor.json.
+Writes to data/:
+  stream.jsonl   {"recv_ts", "stream_epoch", "packet": <packet exactly as received>}
+  whoami.jsonl   {"recv_ts", "whoami": {...}} every 15 s
+  leaderboard.jsonl  our own row, every 60 s
+  gaps.jsonl     permanent gaps (packets the server had already evicted)
+  catalog.json   /v1/catalog, fetched once
+  stream.db      the team ingestor's own SQLite store (its cursor lives here)
 """
-import asyncio
 import json
+import logging
 import os
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-FLAGGED = {"telemetry_pulse", "order_fill", "event"}
-CONTROL = {"hello", "stream_lagged"}  # control frames carry no seq
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "astrokit"))
+
+from ground_segment.config import Config  # noqa: E402
+from ground_segment.http_api import SpaceRaceAPI  # noqa: E402
+from ground_segment.ingestor import Ingestor  # noqa: E402
+
+log = logging.getLogger("economy.recorder")
 
 
-def base_url() -> str:
-    url = os.environ.get("SR_SERVER_URL", "").strip().rstrip("/")
-    if not url:
-        sys.exit("SR_SERVER_URL is not set (match server URL from Discord).")
-    return url if "://" in url else "https://" + url
+def load_dotenv(path: Path = Path(__file__).resolve().parents[2] / ".env"):
+    """Load KEY=VALUE lines from the repo-root .env. Real env vars win. Values are never printed."""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
 
 
-def api(method: str, path: str) -> dict:
-    token = os.environ.get("SR_TOKEN", "")
-    if not token:
-        sys.exit("SR_TOKEN is not set.")
-    req = urllib.request.Request(base_url() + path, method=method, headers={
-        "Authorization": f"Bearer {token}", "X-Spacerace-Source": "custom"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+def make_config() -> Config:
+    load_dotenv()
+    url =os.environ.get("SR_API_URL") or os.environ.get("SPACERACE_API_URL")
+    token = os.environ.get("SR_API_TOKEN") or os.environ.get("SPACERACE_API_TOKEN")
+    if not url or not token:
+        sys.exit("Set SR_API_URL and SR_API_TOKEN first.")
+    DATA.mkdir(parents=True, exist_ok=True)
+    if "://" not in url:
+        url = "https://" + url
+    return Config.from_env(base_url=url, token=token, db_path=str(DATA / "stream.db"),
+                           catalog_cache_path=str(DATA / "catalog.json"),
+                           cold_resync="off", max_full_state_calls=0)
 
 
-class Recorder:
-    def __init__(self, data_dir: Path = DATA):
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.out = data_dir / "stream.jsonl"
-        self.cursor_file = data_dir / "stream_cursor.json"
-        c = json.loads(self.cursor_file.read_text()) if self.cursor_file.exists() else {}
-        self.epoch, self.last_seq = c.get("stream_epoch"), c.get("last_seq", 0)
-
-    def _save_cursor(self):
-        self.cursor_file.write_text(json.dumps({"stream_epoch": self.epoch, "last_seq": self.last_seq}))
-
-    def check_epoch(self, epoch, latest_seq):
-        """Server restart = new epoch or a latest_seq behind ours. Restart the cursor from 0."""
-        if epoch is None:
-            return
-        if self.epoch is not None and (epoch != self.epoch or (latest_seq is not None and latest_seq < self.last_seq)):
-            print(f"!! stream epoch reset {self.epoch}->{epoch}; cursor back to 0. "
-                  "State may need ONE manual resync (billed); not done automatically.", flush=True)
-            self.last_seq = 0
-        self.epoch = epoch
-        self._save_cursor()
-
-    def write(self, packets: list[dict]) -> int:
-        """Append new packets (deduplicated by seq within the epoch). Returns count written."""
-        n = 0
-        with self.out.open("a") as f:
-            for p in packets:
-                seq = p.get("seq")
-                if seq is None or seq <= self.last_seq:
-                    continue
-                flag = p.get("kind") in FLAGGED
-                f.write(json.dumps({**p, "_epoch": self.epoch, "_recv_ts": time.time(), "_flag": flag}) + "\n")
-                self.last_seq = seq
-                n += 1
-                if flag and p["kind"] != "telemetry_pulse":
-                    print(f"** {p['kind']} tick={p.get('tick')} {json.dumps(p.get('data'))[:200]}", flush=True)
-                elif flag:
-                    d = p.get("data", {})
-                    print(f"tick {d.get('tick')} cash={d.get('cash')} debt={d.get('credit_debt')}", flush=True)
-        if n:
-            self._save_cursor()
-        return n
-
-    def backfill(self) -> int:
-        """Free HTTP cursor read; loops while the server says there is more."""
-        total = 0
-        while True:
-            r = api("GET", f"/v1/company/stream?after_seq={self.last_seq}&limit=1000")
-            self.check_epoch(r.get("stream_epoch"), r.get("latest_seq"))
-            if r.get("buffer_evicted_before_seq") is not None:
-                print(f"!! gap: packets before seq {r['buffer_evicted_before_seq']} were evicted", flush=True)
-            total += self.write(r.get("packets", []))
-            if not r.get("has_more"):
-                return total
+def append(name: str, obj: dict):
+    with (DATA / name).open("a") as f:
+        f.write(json.dumps(obj) + "\n")
 
 
-def run_http(rec: Recorder, interval: float = 2.0):
-    # shortcut: polls every 2 s instead of pushing; fine for recording, upgrade to WS for sub-tick latency
-    print("recording via HTTP cursor (install `websockets` for the push stream)", flush=True)
+class JsonlIngestor(Ingestor):
+    def _persist(self, epoch, pkt):
+        new = super()._persist(epoch, pkt)
+        if new:  # the store dedupes by (epoch, seq), so each packet is written once
+            append("stream.jsonl", {"recv_ts": time.time(), "stream_epoch": epoch, "packet": pkt})
+        return new
+
+    def _gap(self, from_seq, to_seq, reason, detail=None):
+        append("gaps.jsonl", {"recv_ts": time.time(), "stream_epoch": self.epoch,
+                              "from_seq": from_seq, "to_seq": to_seq, "reason": reason})
+        super()._gap(from_seq, to_seq, reason, detail)
+
+
+def poll_loop(api: SpaceRaceAPI, whoami_s: float = 15.0, leaderboard_s: float = 60.0):
+    """whoami every 15 s and our leaderboard row every 60 s (both $0 per /docs/protocol).
+    A 429 doubles the whoami period (max 120 s); a success restores it."""
+    period, next_board, company_id = whoami_s, 0.0, None
     while True:
         try:
-            rec.backfill()
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-            print(f"poll failed: {e}", flush=True)
-        time.sleep(interval)
-
-
-async def run_ws(rec: Recorder):
-    import websockets
-    delays = [0.5, 1, 2, 5]
-    attempt = 0
-    while True:
-        try:
-            ticket = api("POST", "/v1/company/ws-ticket")["ticket"]  # 60 s, single use
-            ws_base = base_url().replace("https://", "wss://").replace("http://", "ws://")
-            async with websockets.connect(f"{ws_base}/ws/company/stream?ticket={ticket}&after_seq={rec.last_seq}") as ws:
-                print("recording via WebSocket", flush=True)
-                attempt = 0
-                async for raw in ws:
-                    p = json.loads(raw)
-                    if p.get("kind") == "hello":
-                        rec.check_epoch(p.get("stream_epoch"), p.get("latest_seq"))
-                        if p.get("buffer_evicted_before_seq") is not None:
-                            print(f"!! gap: packets before seq {p['buffer_evicted_before_seq']} were evicted", flush=True)
-                    elif p.get("kind") == "stream_lagged":
-                        rec.backfill()
-                    else:
-                        rec.write([p])
-        except (OSError, urllib.error.URLError, websockets.WebSocketException, json.JSONDecodeError, KeyError) as e:
-            print(f"disconnected: {e}", flush=True)
-        await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
-        attempt += 1
+            who = api.whoami()
+            append("whoami.jsonl", {"recv_ts": time.time(), "whoami": who})
+            company_id, period = who.get("company_id"), whoami_s
+            if time.time() >= next_board:
+                next_board = time.time() + leaderboard_s
+                board = api.request("GET", "/v1/leaderboard")
+                rows = board.get("leaderboard") or []
+                # INFERRED: our row is the one that mentions our company_id somewhere
+                mine = next((r for r in rows if company_id and company_id in json.dumps(r)), None)
+                append("leaderboard.jsonl", {"recv_ts": time.time(), "tick": board.get("tick"),
+                                             "teams": len(rows), "row": mine})
+        except Exception as exc:  # keep the loop alive; the stream is the primary feed
+            if getattr(exc, "status", None) == 429:
+                period = min(120.0, period * 2)
+            log.warning("poll failed (next whoami in %.0fs): %s", period, exc)
+        time.sleep(period)
 
 
 if __name__ == "__main__":
-    rec = Recorder()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    cfg = make_config()
+    api = SpaceRaceAPI(cfg)
     try:
-        import websockets  # noqa: F401
-    except ImportError:
-        run_http(rec)
-    else:
-        asyncio.run(run_ws(rec))
+        api.catalog()  # free, cached on disk; the dashboard reads the file
+    except Exception as exc:
+        log.warning("catalog fetch failed: %s", exc)
+    threading.Thread(target=poll_loop, args=(SpaceRaceAPI(cfg),), daemon=True).start()
+    ing = JsonlIngestor(cfg, api=api)
+    log.info("recording to %s", DATA / "stream.jsonl")
+    try:
+        ing.run()
+    except KeyboardInterrupt:
+        pass
+    log.info("stopped: %s", ing.stats)
