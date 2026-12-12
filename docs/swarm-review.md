@@ -32,3 +32,24 @@ Both reviewers worked from supplied descriptions. They did not independently ver
 - Reject two assumptions. A recovery snapshot cannot reconstruct evicted flight history. The simulator does not guarantee the retry key in every receipt. Do not declare success on ambiguous text. Test actual event shapes and receipt identity with #3 and #4 first.
 - Local evidence on the #6 branch includes a simulated weather hold, stop/resume, one dispatch, duplicate suppression and receipt advancement on SQLite and isolated PostgreSQL. An isolated replay of an actual tick 504 pulse with no authorized proposals yielded WAIT, zero new missions and zero model requests. This was not a paid model decision.
 - Verdict for now is offline replay only. For paid shadow, confirm provider access, the price schedule and a capped allocation. For live use, coordinate exclusive write ownership across revisions, check current queue, receipt identity, mission routes, authoritative contract costs and the actual outcome of an end-to-end shadow evaluation. No credentials belong in this file.
+
+## On-call controls
+
+The isolated observer has no game credential. Use the Azure app's dedicated
+SWARM_WRITE_KEY in X-Swarm-Write-Key over HTTPS for POST /swarm/stop or
+/swarm/resume and GET /swarm/pending. The dashboard key cannot authorize these.
+Check paused on authenticated GET /swarm. Stops persist across restarts. Before
+resuming, check the stream, budget and provider errors. Three consecutive failed
+calls, a pulse over 60 seconds old, or 80% of the worker or reported team budget
+stops the worker. Resume clears the error streak. An ongoing violation stops it again.
+A stop cannot recall a request already sent.
+
+Set SWARM_UNATTENDED_AT with an explicit timezone. At that time only repair and
+repayment proposals remain eligible and both the lifetime allocation and output
+token ceiling halve. The configured worker allocation is separate from reported
+external spend. Unreported usage elsewhere is unknown.
+
+Only a live writer can accept POST /swarm/approve/{mid} with the write key and
+X-Approver (operator-supplied audit name). Inspect the full pending proposal first.
+All swarm launches and costs above SWARM_APPROVAL_USD (default 100000 simulated
+dollars) require approval. Do not promote generated missions to live.

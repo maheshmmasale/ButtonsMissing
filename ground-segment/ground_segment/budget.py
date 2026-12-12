@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 
 from .log import log_event
+from .policy import pause, unattended
 
 TEAM_USD = 500
 MICRO = 1_000_000
@@ -47,6 +48,9 @@ class Budget:
     def spent(self):
         return (self.store.get_cache("swarm_spend") or {"data": 0})["data"]
 
+    def limit(self):
+        return self.cap_usd * MICRO / (2 if unattended() else 1)
+
     def reserve(self, input_limit, output_limit):
         maximum = max(self.rates[0], *self.rates[2:])
         amount = int(
@@ -55,10 +59,7 @@ class Budget:
             )
         )
         total = self.spent() + amount
-        if (
-            total > self.cap_usd * MICRO
-            or total + self.external_usd * MICRO > TEAM_USD * MICRO
-        ):
+        if total > self.limit() or total + self.external_usd * MICRO > TEAM_USD * MICRO:
             raise ValueError("Claude budget exhausted")
         self.store.set_cache("swarm_spend", total)
         return amount
@@ -74,6 +75,10 @@ class Budget:
 
     def alert(self):
         total = self.external_usd + Decimal(self.spent()) / MICRO
+        if total >= TEAM_USD * Decimal("0.8") or self.spent() >= self.limit() * Decimal(
+            "0.8"
+        ):
+            pause(self.store, "budget")
         for pct in (50, 80):
             key = f"swarm_alert_{pct}"
             if total >= TEAM_USD * pct / 100 and not self.store.get_cache(key):

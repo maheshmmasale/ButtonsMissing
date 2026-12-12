@@ -76,6 +76,10 @@ def allow_dispatch(store, directive):
     """Hold on a pause or stale data. A changed or expired approval is terminal."""
     if stopped(store):
         return False
+    from .policy import allowed
+
+    if not allowed({"steps": [directive]}):
+        return False
     mid = directive["mission_id"]
     if not mid.startswith("swarm-"):
         return True

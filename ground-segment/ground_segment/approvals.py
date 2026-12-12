@@ -7,6 +7,7 @@ import os
 from fastapi import Depends, Header, HTTPException
 
 from .audit import AuditLog
+from .policy import allowed, pause
 from .gate import fresh_pulse, stopped
 from .resources import actions, conflicts
 
@@ -29,7 +30,8 @@ def approve(engine, mid, actor):
     epoch = db.get_cursor()["stream_epoch"]
     pulse = fresh_pulse(db, epoch)
     if (
-        p.mid != mid
+        not allowed(p.spec)
+        or p.mid != mid
         or stopped(db)
         or not pulse
         or pulse.get("command_queue_len")
@@ -67,6 +69,18 @@ def write_key(x_swarm_write_key: str = Header("")):
 
 
 def routes(app, db, engine=None):
+    @app.post("/swarm/stop", dependencies=[Depends(write_key)])
+    async def stop():
+        pause(db, "operator")
+        return {"paused": True}
+
+    @app.post("/swarm/resume", dependencies=[Depends(write_key)])
+    async def resume():
+        db.set_cache("swarm_errors", 0)
+        db.set_cache("swarm_stop_reason", "")
+        db.set_cache("dispatch_stopped", False)
+        return {"paused": False}
+
     @app.get("/swarm/pending", dependencies=[Depends(write_key)])
     def pending():
         rows = db._fetchall(

@@ -19,6 +19,7 @@ from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
 from .resources import conflicts
+from .policy import allowed, errors, pause, unattended
 from .approvals import human_required
 
 MODEL = "claude-fable-5-2"
@@ -138,13 +139,14 @@ class Claude:
         if type(size) is not int or size <= 0 or stopped(self.budget.store):
             raise ValueError("Invalid count or paused")
         # Allow headroom for provider-side accounting differences. Never retry ambiguous charges.
-        reserved = self.budget.reserve(size + max(128, size // 4), MAX_OUTPUT)
+        limit = MAX_OUTPUT // 2 if unattended() else MAX_OUTPUT
+        reserved = self.budget.reserve(size + max(128, size // 4), limit)
         result = await client.post(
             MESSAGES,
             headers=self.headers,
             json=dict(
                 payload,
-                max_tokens=MAX_OUTPUT,
+                max_tokens=limit,
                 output_config={
                     "effort": "low",
                     "format": {
@@ -262,7 +264,13 @@ class Orchestrator:
             return
         cursor = db.get_cursor()
         epoch = cursor["stream_epoch"]
+        if isinstance(self.model, Claude):
+            self.model.budget.alert()
+            if stopped(db):
+                return
         pulse = fresh_pulse(db, epoch)
+        if not pulse and cursor["last_seq"] and not fresh_pulse(db, epoch, 60):
+            pause(db, "stale_telemetry")
         if not pulse or pulse.get("command_queue_len", 0):
             return
         state = (db.get_cache("swarm_cursor") or {"data": {}})["data"]
@@ -325,7 +333,9 @@ class Orchestrator:
         candidates = {
             p.id: p
             for p in available
-            if p.eligible(pulse, events, epoch) and not self.engine.get_mission(p.mid)
+            if allowed(p.spec)
+            and p.eligible(pulse, events, epoch)
+            and not self.engine.get_mission(p.mid)
         }
         summary = {
             "epoch": epoch,
@@ -349,6 +359,7 @@ class Orchestrator:
         review = getattr(self.provider, "review", None)
         advisory = (
             not self.live
+            and not unattended()
             and not candidates
             and review
             and state.get("review") != review
@@ -377,18 +388,29 @@ class Orchestrator:
         if candidates or advisory:
             try:
                 decision = await self.model.choose(summary, client)
+                if (
+                    decision.choice not in candidates
+                    and decision.choice != "WAIT"
+                    and not (advisory and decision.choice == "REVIEW")
+                ):
+                    raise ValueError("Unknown proposal")
+                errors(db, False)
+            except (
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                IndexError,
+                ArithmeticError,
+            ):
+                errors(db, True)
+                raise
             finally:
                 call = getattr(self.model, "last_call", None)
                 if self.audit and isinstance(call, dict):
                     self.audit.append(
                         "swarm", "model_call", dict(call, summary=summary)
                     )
-        if (
-            decision.choice != "WAIT"
-            and decision.choice not in candidates
-            and not (advisory and decision.choice == "REVIEW")
-        ):
-            raise ValueError("Unknown proposal")
         selected = candidates.get(decision.choice)
         result = "wait" if not selected else "shadow"
         if advisory:
@@ -401,6 +423,7 @@ class Orchestrator:
                 or fresh.get("command_queue_len", 0)
                 or fresh.get("cash") != pulse.get("cash")
                 or db.get_cursor()["stream_epoch"] != epoch
+                or not allowed(selected.spec)
                 or not selected.eligible(fresh, events, epoch)
                 or conflicts(db, selected.spec)
                 or self.engine.get_mission(selected.mid)
