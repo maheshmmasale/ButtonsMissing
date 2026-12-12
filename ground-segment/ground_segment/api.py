@@ -119,6 +119,64 @@ def create_app(
             return HTMLResponse(board_json(snap), media_type="application/json")
         return HTMLResponse(render_ranks_html(snap), headers={"Cache-Control": "no-store"})
 
+    @app.get("/exchange", response_model=None)
+    def exchange_page(format: str = Query(default="")) -> Any:
+        """ButtonsMissing Exchange: catalog of every listing + rentable base, trust scores, 5% house fee.
+        Built from stored market snapshots only (no extra match-server calls, no writes)."""
+        from .exchange import build_exchange, render_exchange_html, to_json
+        x = build_exchange(store, store.get_cursor()["last_tick"])
+        if format == "json":
+            return HTMLResponse(to_json(x), media_type="application/json")
+        return HTMLResponse(render_exchange_html(x), headers={"Cache-Control": "no-store"})
+
+    @app.get("/exchange.json", response_model=None)
+    def exchange_json() -> Any:
+        from .exchange import build_exchange, to_json
+        return HTMLResponse(to_json(build_exchange(store, store.get_cursor()["last_tick"])), media_type="application/json")
+
+    @app.get("/exchange/quote", response_model=None)
+    def exchange_quote(seller_id: str = Query(default=""), node_id: str = Query(default=""),
+                       commodity: str = Query(default=""), quantity: float = Query(default=0.0),
+                       seller_unit_price: float = Query(default=0.0), buyer_id: str = Query(default="<buyer company id>"),
+                       help: int = Query(default=0)) -> Any:
+        """Dealer quote for physical goods: two escrowed legs, buyer pays ask + 5%. Drafts only."""
+        from .exchange import dealer_quote
+        if help or not (seller_id and node_id and commodity):
+            return {"usage": "/exchange/quote?seller_id=co-...&node_id=leo_return&commodity=lox&quantity=10&seller_unit_price=1200",
+                    "note": "returns draft P2P contract actions; nothing is sent"}
+        try:
+            return dealer_quote(seller_id, node_id, commodity, quantity, seller_unit_price, buyer_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/exchange/house", dependencies=[Depends(verify_internal_key)])
+    def exchange_set_house(offers: list[dict[str, Any]]) -> dict[str, Any]:
+        """Operator sets our own products (e.g. equatorial pad slots, transfer plans)."""
+        store.set_cache("exchange_house_offers", offers[:50])
+        return {"ok": True, "house_offers": len(offers[:50])}
+
+    @app.get("/exchange/accepts", dependencies=[Depends(verify_internal_key)])
+    def exchange_accepts() -> dict[str, Any]:
+        """Accept-rule mode, price book and the last decisions (operators only)."""
+        from .accept import DEFAULT_MODE, price_book
+        return {"mode": ((store.get_cache("exchange_accept_mode") or {}).get("data")) or DEFAULT_MODE,
+                "price_book": {f"{k[0]}:{k[1]}": v for k, v in price_book(store).items()},
+                "sold": ((store.get_cache("exchange_accept_sold") or {}).get("data")) or {},
+                "decisions": (((store.get_cache("exchange_accept_log") or {}).get("data")) or [])[-20:]}
+
+    @app.post("/exchange/accept-mode", dependencies=[Depends(verify_internal_key)])
+    def exchange_accept_mode(mode: str = Query(...)) -> dict[str, Any]:
+        if mode not in ("off", "shadow", "live"):
+            raise HTTPException(status_code=400, detail="mode must be off|shadow|live")
+        store.set_cache("exchange_accept_mode", mode)
+        return {"ok": True, "mode": mode}
+
+    @app.post("/exchange/verify", dependencies=[Depends(verify_internal_key)])
+    def exchange_verify(company_ids: list[str]) -> dict[str, Any]:
+        """Operator grants the 'verified' badge to sellers who agreed to the 5% introduction fee."""
+        store.set_cache("exchange_verified_sellers", sorted(set(company_ids))[:200])
+        return {"ok": True, "verified": len(set(company_ids))}
+
     @app.get("/status", response_model=None)
     def status(request: Request, format: str = Query(default=""), view: str = Query(default="floor")) -> Any:
         """Browsers (Accept: text/html) get the mission-control page; everything else gets JSON."""
