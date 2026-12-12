@@ -729,7 +729,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
         f" ({port['lat_deg']:.2f}°, {port['lon_deg']:.2f}°)" if port.get("lat_deg") is not None and port.get("lon_deg") is not None else ""
     )
     kinds = " · ".join(f"{k} {v:,}" for k, v in sorted((health.get("packet_counts") or {}).items())) or "no packets"
-    toggle = (
+    toggle = '<a class="pill dim toggle" href="/ranks">Ranks</a>' + (
         '<a class="pill dim toggle" href="?view=floor">Floor view</a>'
         if compact
         else '<a class="pill dim toggle" href="?view=compact">Compact view</a>'
