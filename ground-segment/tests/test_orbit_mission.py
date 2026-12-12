@@ -22,8 +22,8 @@ from ground_segment.orbit_mission import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
-ASCENT_0T = (REPO / "astrokit/flight_sw/ascent_starter_0t.py").read_text()
-ASCENT_10T = (REPO / "astrokit/flight_sw/ascent_starter_10t.py").read_text()
+ASCENT_0T = (Path(__file__).parent / "data/qualified_0t.txt").read_text()
+ASCENT_10T = (Path(__file__).parent / "data/qualified_10t.txt").read_text()
 FDIR = "def step_site(telem, mem):\n    return {'duty_cycle': 0.3, 'evade_conjunction': True}\n"
 
 
@@ -102,3 +102,13 @@ def test_control_loop_weather_gate_thresholds(wx, dan, issue47):
         assert ok is want, (rule, wx, reason)
     # old plain form still works
     assert ControlLoop.is_directive_ready({"require_weather": "clear,caution"}, {"tick": 1, "home_weather": {"clearance": "caution"}})[0]
+
+@pytest.mark.parametrize("payload",[0,10])
+def test_current_script_must_have_its_own_qualification(payload):
+    from ground_segment.orbit_mission import QUALIFIED_ASCENT
+    current=(REPO / f"astrokit/flight_sw/ascent_starter_{payload}t.py").read_text()
+    if QUALIFIED_ASCENT.get(sha12(current))==payload:
+        assert _spec(ascent_source=current,payload_t=payload)["ascent_sha12"]==sha12(current)
+    else:
+        with pytest.raises(MissionRefused):
+            _spec(ascent_source=current,payload_t=payload)

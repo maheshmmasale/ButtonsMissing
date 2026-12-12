@@ -80,7 +80,7 @@ class Config:
 
     # Single-writer rule: the deployed ground-segment/ service (ActionGate) is
     # the only thing that POSTs /v1/company/actions. This sync client refuses
-    # live action POSTs unless explicitly opted in (SPACERACE_ALLOW_LEGACY_WRITER=1);
+    # remote action POSTs. Opt-in applies only to loopback fixtures.
     # dry runs never POST at all.
     allow_legacy_writer: bool = False
 

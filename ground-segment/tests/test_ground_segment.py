@@ -373,7 +373,8 @@ def test_client_uses_shared_wire_rules() -> None:
     asyncio.run(_run())
 
 
-def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
+def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SWARM_WRITE_KEY","test-write")
     store = GroundStore(db_path=str(tmp_path / "control.db"))
     submitted_keys: list[str] = []
 
@@ -404,7 +405,7 @@ def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
         # Enqueue a weather-gated launch directive via HTTP API
         r_post = api_client.post(
             "/directives",
-            headers={"X-Internal-Key": "team-secret-123"},
+            headers={"X-Internal-Key": "team-secret-123","X-Approver":"test","X-Swarm-Write-Key":"test-write"},
             json={
                 "idempotency_key": "m1-launch-leo",
                 "mission_id": "m1",
@@ -439,6 +440,8 @@ def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
             )
             mock_http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
             sr_client = SpaceRaceClient(settings, http_client=mock_http)
+            from types import SimpleNamespace
+            sr_client.writer = SimpleNamespace(valid=lambda: True)
             loop = ControlLoop(settings, store, sr_client, control_state)
             count = await loop.step_once()
             await mock_http.aclose()
@@ -483,3 +486,49 @@ def test_astrokit_and_ground_segment_share_one_budget_file(tmp_path: Path) -> No
         await http.aclose()
 
     asyncio.run(_run())
+
+
+def test_macro_trend_slopes(tmp_path: Path) -> None:
+    store = GroundStore(db_path=str(tmp_path / "t.db"))
+    try:
+        for tick, price, sat in [(0, 100.0, 0.1), (14, 114.0, 0.2), (28, 128.0, 0.3)]:
+            store.record_market(
+                0, "macro", {"tick": tick, "macro_economy": {"sectors": {"ice": {"clearing_price_usd": price, "saturation_ratio": sat}}}}
+            )
+        app = create_app(_make_settings(), store, IngestorRuntimeState(), ControlLoopRuntimeState())
+        c = TestClient(app)
+        ice = c.get("/query/market/macro_trend").json()["sectors"]["ice"]
+        assert abs(ice["clearing_price"]["slope_per_tick"] - 1.0) < 1e-9
+        assert abs(ice["saturation"]["slope_per_tick"] - 0.1 / 14) < 1e-9
+        assert ice["clearing_price"]["latest"] == 128.0
+        assert c.get("/public/feed").json()["macro_trend"]["sectors"]["ice"]["saturation"]["latest"] == 0.3
+        assert c.get("/status").json()["market_snapshot_counts"] == {"macro": 3}
+    finally:
+        store.close()
+
+
+def test_legacy_market_snapshots_table_is_migrated(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE market_snapshots (source TEXT, tick INTEGER, captured_at TEXT, payload_json TEXT)"
+    )
+    conn.execute("INSERT INTO market_snapshots VALUES ('macro', 1, 'x', '{}')")
+    conn.commit()
+    conn.close()
+
+    store = GroundStore(db_path=str(db))
+    try:
+        store.record_market(0, "macro", {"tick": 5, "macro_economy": {"sectors": {}}})
+        assert store.market_counts() == {"macro": 1}  # legacy row gone, new schema works
+        assert store.market_history("macro")[0]["tick"] == 5
+    finally:
+        store.close()
+    # reopening an already-migrated DB must keep its data
+    store = GroundStore(db_path=str(db))
+    try:
+        assert store.market_counts() == {"macro": 1}
+    finally:
+        store.close()

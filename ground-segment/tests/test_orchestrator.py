@@ -433,7 +433,11 @@ def test_multistep_gate(world, outcome, status):
         "asm1",
     )
     w = worker(world, spec={"steps": [fuel, launch]})
-    assert step(w)["result"] == "enqueued"
+    from ground_segment.approvals import approve
+
+    assert step(w)["result"] == "proposed"
+    assert not w.engine.list_missions()
+    approve(w.engine, candidate().mid, "operator")
     gate = AsyncMock()
     gate.submit.return_value = {"queued": 1}
     loop = ControlLoop(load_settings(), world, None, gate=gate)
@@ -463,3 +467,97 @@ def test_assembly_required_even_without_link():
     assert not ControlLoop.is_directive_ready(
         {"require_assembly_id": "missing"}, {"assemblies": []}
     )[0]
+
+
+def test_resources_do_not_freeze_unrelated_repayment(world):
+    step(worker(world))
+    world._execute("UPDATE missions SET status='BLOCKED'")
+    spec = {
+        "steps": [{"name": "repay", "actions": [{"kind": "repay_credit", "amount": 5}]}]
+    }
+    w = worker(world, id="repay", spec=spec)
+    w.model.choose.return_value = Decision(choice="repay", reason="progress")
+    assert step(w, 62)["result"] == "enqueued"
+
+
+def test_human_order_conflict(world):
+    world.enqueue_directive(
+        idempotency_key="other", actions=candidate().spec["steps"][0]["actions"]
+    )
+    w = worker(world)
+    assert step(w) is None
+    w.model.choose.assert_not_awaited()
+
+
+def test_approval_permissions_and_revalidation(world, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ground_segment.approvals import routes
+
+    monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
+    monkeypatch.setenv("SWARM_WRITE_KEY", "test-only")
+    w = worker(world)
+    assert step(w)["result"] == "proposed"
+    app = FastAPI()
+    routes(app, world, w.engine)
+    from types import SimpleNamespace
+
+    app.state.writer = SimpleNamespace(valid=lambda: True)
+    c = TestClient(app)
+    url = "/swarm/approve/" + candidate().mid
+    assert c.get("/swarm/pending").status_code == 403
+    c.headers.update({"X-Swarm-Write-Key": "test-only", "X-Approver": "ops"})
+    assert len(c.get("/swarm/pending").json()) == 1
+    monkeypatch.setenv("SWARM_MODE", "shadow")
+    assert c.post(url).status_code == 409
+    monkeypatch.setenv("SWARM_MODE", "live")
+    packet(world, 2, cash=10)
+    assert c.post(url).status_code == 409
+    packet(world, 11, cash=100)
+    assert c.post(url).status_code == 409 and not w.engine.list_missions()
+
+
+def test_operator_stop_and_unattended(world, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from ground_segment.swarm_status import observer_app
+
+    monkeypatch.setenv("SWARM_WRITE_KEY", "ops")
+    c = TestClient(observer_app(world, "reader"))
+    assert (
+        c.post("/swarm/stop", headers={"X-Internal-Key": "reader"}).status_code == 403
+    )
+    c.headers.update({"X-Swarm-Write-Key": "ops"})
+    assert c.post("/swarm/stop").json()["paused"]
+    w = worker(world)
+    assert step(w) is None
+    w.model.choose.assert_not_awaited()
+    assert not c.post("/swarm/resume").json()["paused"]
+    monkeypatch.setenv("SWARM_UNATTENDED_AT", "2020-01-01T00:00:00Z")
+    assert step(w)["result"] == "wait"
+    w.model.choose.assert_not_awaited()
+    from ground_segment.policy import allowed
+
+    assert allowed({"steps": [{"actions": [{"kind": "repair_assembly"}]}]})
+    assert not allowed({"steps": [{"actions": [{"kind": "launch_transit"}]}]})
+    budget = Budget(world, (Decimal(1),) * 4, Decimal(0), Decimal(1))
+    with pytest.raises(ValueError):
+        budget.reserve(500001, 0)
+    world.set_cache("swarm_spend", 400000)
+    budget.alert()
+    assert world.get_cache("dispatch_stopped")["data"]
+
+
+def test_stop_repeated_failures_and_stale_stream(world):
+    w = worker(world)
+    w.model.choose.side_effect = ValueError("bad provider reply")
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            step(w)
+    assert step(w) is None
+    assert world.get_cache("swarm_stop_reason")["data"] == "provider_errors"
+    world.set_cache("dispatch_stopped", False)
+    world._execute("UPDATE stream_packets SET received_at='2020-01-01T00:00:00+00:00'")
+    assert step(w) is None
+    assert world.get_cache("swarm_stop_reason")["data"] == "stale_telemetry"

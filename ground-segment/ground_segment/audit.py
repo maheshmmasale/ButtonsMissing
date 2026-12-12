@@ -150,6 +150,12 @@ def check_decision(rec: dict[str, Any]) -> list[str]:
     out = []
     offered = {c.get("id") for c in rec.get("candidates", [])}
     choice = (rec.get("decision") or {}).get("choice")
+    if (
+        rec.get("result") == "review_only"
+        and rec.get("summary", {}).get("advisory_only")
+        and not offered
+    ):
+        offered.add("REVIEW")
     if choice not in offered | {"WAIT"}:
         out.append(f"choice {choice!r} was not an offered candidate")
     if rec.get("result") == "enqueued" and choice == "WAIT":

@@ -1,4 +1,4 @@
-"""Standalone Azure observer. Read-only HTTP views, no simulator credentials or dispatcher."""
+"""Azure observer with isolated worker controls, no simulator credentials or dispatcher."""
 
 import asyncio
 import json
@@ -68,10 +68,6 @@ async def observe():
     if os.getenv("SWARM_MODE") != "shadow" or settings.spacerace_api_token:
         raise ValueError("Shadow mode only, without game credentials")
     with psycopg.connect(settings.database_url, autocommit=True) as lock:
-        if not lock.execute(
-            "SELECT pg_try_advisory_lock(hashtext('buttons-shadow'))"
-        ).fetchone()[0]:
-            raise RuntimeError("Another shadow worker is running")
         lock.execute("CREATE SCHEMA IF NOT EXISTS swarm_shadow")
         os.environ["PGOPTIONS"] = "-c search_path=swarm_shadow"
         store = ShadowStore(settings.database_url)
@@ -79,9 +75,6 @@ async def observe():
             worker = configured(MissionEngine(store), settings)
             if worker is None or worker.live:
                 raise RuntimeError("Shadow configuration required")
-            log_event(
-                "shadow", "ready", tick=store.get_cursor()["last_tick"], dispatch=False
-            )
             server = uvicorn.Server(
                 uvicorn.Config(
                     observer_app(store, settings.internal_api_key),
@@ -91,7 +84,22 @@ async def observe():
                 )
             )
             web = asyncio.create_task(server.serve())
-            task = asyncio.create_task(worker.run())
+
+            async def schedule():
+                # Serve history during an Azure swap while the previous worker drains.
+                while not lock.execute(
+                    "SELECT pg_try_advisory_lock(hashtext('buttons-shadow'))"
+                ).fetchone()[0]:
+                    await asyncio.sleep(2)
+                log_event(
+                    "shadow",
+                    "ready",
+                    tick=store.get_cursor()["last_tick"],
+                    dispatch=False,
+                )
+                await worker.run()
+
+            task = asyncio.create_task(schedule())
             try:
                 while not task.done() and not web.done():
                     await asyncio.sleep(10)

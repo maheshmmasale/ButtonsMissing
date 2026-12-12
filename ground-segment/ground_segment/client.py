@@ -36,6 +36,7 @@ class SpaceRaceClient:
         tick_fn: Callable[[], int | None] | None = None,
     ) -> None:
         self.settings = settings
+        self.writer = None
         self.tick_fn = tick_fn  # newest stream tick (e.g. from the ledger cursor)
         self._budget = budget
         headers = {
@@ -169,6 +170,10 @@ class SpaceRaceClient:
         problems = wire.check_idempotency_key(idempotency_key) + wire.validate_actions(actions)
         if problems:
             raise ValueError("Refusing to submit actions: " + "; ".join(problems))
+        if self.writer is None and httpx.URL(self.settings.spacerace_api_url).host not in {"127.0.0.1","::1"}:
+            raise RuntimeError("Remote dispatch requires a writer lease")
+        if self.writer and not self.writer.valid():
+            raise RuntimeError("Lost writer lease")
         return await self._request_safe(
             "POST",
             "/v1/company/actions",

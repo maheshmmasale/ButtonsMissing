@@ -156,10 +156,10 @@ class SpaceRaceAPI:
         if retry is None:
             retry = method == "GET"
         if method == "POST" and path.split("?", 1)[0].rstrip("/") == ACTIONS_PATH \
-                and not self.config.allow_legacy_writer:
+                and (not self.config.allow_legacy_writer or urllib.parse.urlsplit(self.config.base_url).hostname not in {"127.0.0.1", "::1"}):
             raise PreflightError(
                 "refusing live POST %s: ground-segment's ActionGate is the "
-                "only writer; set SPACERACE_ALLOW_LEGACY_WRITER=1 to opt in"
+                "only writer; legacy opt-in is limited to loopback fixtures"
                 % ACTIONS_PATH)
         kind = wire.metered_kind(path, query)
         if kind is not None:
