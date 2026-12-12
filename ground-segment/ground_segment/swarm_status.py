@@ -117,19 +117,22 @@ def page(data):
     .s,small{{color:#acc4db}} strong,b,td:nth-child(4),header span{{color:#77ebce}}
     table{{border-collapse:collapse;width:100%;text-align:left;font-size:14px}}td,th{{padding:12px 8px;border-bottom:1px solid #284053}}
     .scroll{{overflow:auto}}td{{white-space:nowrap}}h3{{margin:30px 0 10px}}p{{margin:14px 0}}
-    </style><main><header>BUTTONSMISSING / MISSION CONTROL <span>SHADOW · TICK {data["tick"]}</span></header>
+    </style><main><header>BUTTONSMISSING / MISSION CONTROL <a style="color:#77ebce" href="/chat">Team chat ↗</a> <span>SHADOW · TICK {data["tick"]}</span></header>
     <h1>Swarm decisions</h1><div class="line">{notice} <span>Observation only · No game commands</span></div>
     {panel(data)}<h3>Proposals by specialist</h3><div class="agents">{agents or "Waiting for specialists"}</div>
     <h3>Decision history</h3><div class="scroll"><table><thead><tr><th>Tick</th><th>Trigger</th><th>Offered</th><th>Choice</th><th>Reason</th><th>Source</th></tr></thead>
     <tbody>{history}</tbody></table></div><p><small>Updates every 15 seconds. Cost is the worker estimate including outstanding reservations. Team spending is tracked separately.</small></p></main></html>"""
 
 
-def observer_app(store, key):
+def observer_app(store, key, model=None, ready=lambda: False):
+    from .team import routes as team_routes
+
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     history_route(app, store, key)
     from .approvals import routes
 
     routes(app, store)
+    team_routes(app, store, model, ready)
 
     @app.get("/status")
     def status():

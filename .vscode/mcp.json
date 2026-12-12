@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "buttons-swarm": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--script", "${workspaceFolder}/scripts/swarm_mcp.py"]
+    }
+  }
+}
