@@ -1,0 +1,87 @@
+"""Standalone Azure observer. No simulator credentials, ingestor, HTTP server or dispatcher."""
+
+import asyncio
+import os
+
+import psycopg
+
+from .config import load_settings
+from .db import GroundStore
+from .log import log_event
+from .missions import MissionEngine
+from .orchestrator import configured
+
+
+class ShadowStore(GroundStore):
+    """Read existing telemetry. Keep all worker state in a separate PostgreSQL schema."""
+
+    def init_schema(self):
+        if self._fetchone("SELECT current_schema() AS name")["name"] != "swarm_shadow":
+            raise RuntimeError("Missing shadow schema isolation")
+        self._execute(
+            "CREATE TABLE IF NOT EXISTS kv_cache (LIKE public.kv_cache INCLUDING ALL)"
+        )
+        for name in ("stream_packets", "stream_cursor", "action_directives"):
+            self._execute(
+                f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM public.{name} OFFSET 0"
+            )
+
+    def market_history(self, source, since_tick=0, limit=1):
+        # The v2 recorder and main use different payload column names.
+        if not self._fetchone("SELECT to_regclass('public.market_snapshots') AS t")[
+            "t"
+        ]:
+            return []
+        import json
+
+        rows = self._fetchall(
+            "SELECT tick, to_jsonb(m) AS body FROM public.market_snapshots m "
+            "WHERE source=? AND tick>=? ORDER BY tick DESC LIMIT ?",
+            (source, since_tick, limit),
+        )
+        epoch = self.get_cursor()["stream_epoch"]
+        for row in rows:
+            body = row.pop("body")
+            if body.get("epoch", body.get("stream_epoch")) != epoch:
+                return []
+            payload = body.get("payload", body.get("payload_json"))
+            row["payload"] = (
+                json.loads(payload) if isinstance(payload, str) else payload
+            )
+        return rows
+
+
+async def observe():
+    settings = load_settings()
+    if os.getenv("SWARM_MODE") != "shadow" or settings.spacerace_api_token:
+        raise ValueError("Shadow mode only, without game credentials")
+    with psycopg.connect(settings.database_url, autocommit=True) as lock:
+        if not lock.execute(
+            "SELECT pg_try_advisory_lock(hashtext('buttons-shadow'))"
+        ).fetchone()[0]:
+            raise RuntimeError("Another shadow worker is running")
+        lock.execute("CREATE SCHEMA IF NOT EXISTS swarm_shadow")
+        os.environ["PGOPTIONS"] = "-c search_path=swarm_shadow"
+        store = ShadowStore(settings.database_url)
+        try:
+            worker = configured(MissionEngine(store), settings)
+            if worker is None or worker.live:
+                raise RuntimeError("Shadow configuration required")
+            log_event(
+                "shadow", "ready", tick=store.get_cursor()["last_tick"], dispatch=False
+            )
+            task = asyncio.create_task(worker.run())
+            try:
+                while not task.done():
+                    await asyncio.sleep(10)
+                    lock.execute("SELECT 1")
+                await task
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(observe())

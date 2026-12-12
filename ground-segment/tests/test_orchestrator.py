@@ -227,7 +227,9 @@ def test_budget(world, capsys):
         budget.reserve(50000000, 1)
 
 
-@pytest.mark.parametrize("mode", ["ok", "timeout", "malformed"])
+@pytest.mark.parametrize(
+    "mode", ["ok", "timeout", "malformed", "refusal", "max_tokens"]
+)
 def test_provider(world, mode, capsys):
     budget = Budget(world, (Decimal(1),) * 4, Decimal(0))
     model = Claude("fake", "static rules", budget)
@@ -245,8 +247,12 @@ def test_provider(world, mode, capsys):
         return httpx.Response(
             200,
             json={
-                "stop_reason": "end_turn",
-                "content": [{"text": content}],
+                "stop_reason": mode
+                if mode in ("refusal", "max_tokens")
+                else "end_turn",
+                "content": [{"type": "thinking"}, {"type": "text", "text": content}]
+                if mode not in ("refusal", "max_tokens")
+                else [],
                 "usage": {
                     "input_tokens": 50,
                     "output_tokens": 10,
@@ -259,7 +265,7 @@ def test_provider(world, mode, capsys):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             return await model.choose({}, client)
 
-    if mode == "ok":
+    if mode in ("ok", "refusal", "max_tokens"):
         assert asyncio.run(run()).choice == "WAIT"
     else:
         with pytest.raises((httpx.ReadTimeout, ValueError)):

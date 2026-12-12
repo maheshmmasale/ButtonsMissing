@@ -1,0 +1,359 @@
+"""Architecture 2 specialists: deterministic proposal generators for the #6 orchestrator.
+
+Event Router   -> orchestrator.signals() (crash / rfp / milestone / heartbeat)
+Strategist     -> Claude chooser in orchestrator.py, bounded by the directive below
+Specialists    -> this module. Each reads OUR ledger (never the match server) and emits
+                  typed, single-step `Proposal`s. They never write. The orchestrator offers the
+                  eligible ones to Claude, and the MissionEngine + gate are the only writer.
+
+  MissionPlanner  fuel the starter (buy + refuel, one batch) and launch it to the best shell
+  FlightEngineer  safety veto: after a failed flight it GROUNDS every launch proposal until
+                  a human records a newer qualification (cache `flight_qualified`)
+  Trader          repay venture-credit debt when cash is comfortably above the reserve
+  FDIR            repair faulted or low-health idle assemblies
+
+Directive (Strategist / human, cache key `swarm_directive`):
+  {"enabled": ["mission_planner", ...], "reserve_usd": 500000, "risk_cap_usd": 400000}
+
+Human-set facts the specialists trust (set by P3 after HITL, never by an agent):
+  cache `flight_qualified` = {"assembly_id": ..., "program": "ascent_v1", "bound": true,
+                              "set_at_seq": <last_seq when recorded>}
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from astrokit.azimuth import corridor_azimuth
+
+from .orchestrator import Proposal
+
+ID_OK = re.compile(r"^[a-zA-Z0-9_-]{1,36}$")
+SHELL_INC = {"leo_equatorial": 2.5, "leo_freeflyer": 28.5, "leo_return": 51.64}
+SHELL_ALT_KM = {"leo_equatorial": 400.0, "leo_freeflyer": 560.0, "leo_return": 400.0}
+FAILED = (
+    "crash",
+    "crashed",
+    "failed",
+    "rud",
+    "failed_orbit",
+    "script_error",
+    "vm_error",
+)
+
+
+def pid(*parts: str) -> str:
+    raw = "-".join(parts)
+    raw = re.sub(r"[^a-zA-Z0-9_-]", "_", raw)
+    if ID_OK.match(raw):
+        return raw
+    return raw[:27] + "-" + hashlib.sha256(raw.encode()).hexdigest()[:8]
+
+
+@dataclass
+class World:
+    """Read-only view built from the ledger for one decision cycle."""
+
+    epoch: int
+    tick: int
+    cash: float
+    debt: float
+    weather: str
+    assemblies: list[dict[str, Any]]
+    last_seq: int
+    failed_flights: list[dict[str, Any]] = field(default_factory=list)
+    directive: dict[str, Any] = field(default_factory=dict)
+    qualified: dict[str, Any] | None = None
+
+
+def world_from_store(store, epoch: int, pulse: dict[str, Any]) -> World:
+    flights = store._fetchall(
+        "SELECT seq, payload_json FROM stream_packets WHERE stream_epoch=? AND kind='flight_playback' ORDER BY seq",
+        (epoch,),
+    )
+    failed = []
+    for f in flights:
+        d = json.loads(f["payload_json"])
+        if str(d.get("outcome", "")).lower() in FAILED:
+            failed.append(dict(d, seq=f["seq"]))
+    return World(
+        epoch=epoch,
+        tick=int(pulse["tick"]),
+        cash=float(pulse.get("cash", pulse.get("cash_usd", 0)) or 0),
+        debt=float(pulse.get("credit_debt", 0) or 0),
+        weather=(pulse.get("home_weather") or {}).get("clearance", ""),
+        assemblies=list(pulse.get("assemblies") or []),
+        last_seq=int(store.get_cursor().get("last_seq", 0)),
+        failed_flights=failed,
+        directive=((store.get_cache("swarm_directive") or {}).get("data") or {}),
+        qualified=((store.get_cache("flight_qualified") or {}).get("data")),
+    )
+
+
+def _proposal(
+    w: World, id_: str, step: dict[str, Any], cost: int, revenue: int = 0, ttl: int = 40
+) -> Proposal:
+    return Proposal.model_validate(
+        {
+            "id": id_,
+            "trigger": "heartbeat",
+            "epoch": w.epoch,
+            "expires_tick": w.tick + ttl,
+            "max_cost_usd": int(cost),
+            "revenue_usd": int(revenue),
+            "spec": {"steps": [step]},
+        }
+    )
+
+
+class MissionPlanner:
+    name = "mission_planner"
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.site = cfg[
+            "home_site"
+        ]  # {"id", "lat_deg", "min_azimuth_deg", "max_azimuth_deg"}
+        self.shell = cfg.get("target_shell", "leo_equatorial")
+        self.fuel_cost = int(cfg.get("fuel_cost_usd", 160_000))
+        self.full_fuel_t = float(cfg.get("full_fuel_t", 500.0))
+
+    def propose(self, w: World) -> list[Proposal]:
+        out = []
+        for a in w.assemblies:
+            asm, node = a.get("assembly_id"), a.get("node_id")
+            if not asm or node != self.site["id"] or a.get("in_transit"):
+                continue
+            fuel = float(a.get("fuel_t") or 0)
+            starter = (
+                asm == "asm_starter_lifter_1"
+                or str(a.get("label", "")).split(" #")[0] == "Starter Lifter Mk-I"
+            )
+            if fuel == 0 and starter and not a.get("has_fault"):
+                out.append(
+                    _proposal(
+                        w,
+                        pid("fuel", asm),
+                        {
+                            "name": "fuel",
+                            "actions": [
+                                {
+                                    "kind": "spot_trade",
+                                    "node_id": "earth",
+                                    "commodity": "lox",
+                                    "delta_tonnes": 415.0,
+                                },
+                                {
+                                    "kind": "spot_trade",
+                                    "node_id": "earth",
+                                    "commodity": "lch4",
+                                    "delta_tonnes": 91.0,
+                                },
+                                {
+                                    "kind": "spot_trade",
+                                    "node_id": "earth",
+                                    "commodity": "lh2",
+                                    "delta_tonnes": 16.0,
+                                },
+                                {
+                                    "kind": "refuel_assembly",
+                                    "assembly_id": asm,
+                                    "lox_tonnes": 414.1,
+                                    "lch4_tonnes": 90.2,
+                                    "lh2_tonnes": 15.8,
+                                },
+                            ],
+                        },
+                        self.fuel_cost,
+                    )
+                )
+            q = w.qualified or {}
+            if (
+                starter
+                and not a.get("has_fault")
+                and fuel >= 0.95 * self.full_fuel_t
+                and q.get("assembly_id") == asm
+                and q.get("bound")
+            ):
+                az = corridor_azimuth(
+                    self.site["lat_deg"],
+                    self.site["min_azimuth_deg"],
+                    self.site["max_azimuth_deg"],
+                    SHELL_INC[self.shell],
+                    alt_km=SHELL_ALT_KM[self.shell],
+                )
+                out.append(
+                    _proposal(
+                        w,
+                        pid("launch", asm, q.get("program", "p")),
+                        {
+                            "name": "launch",
+                            "require_weather": "clear",
+                            "actions": [
+                                {
+                                    "kind": "launch_transit",
+                                    "assembly_id": asm,
+                                    "destination_node": self.shell,
+                                    "launch_azimuth_deg": round(az["az_deg"], 2),
+                                }
+                            ],
+                            "evidence": {
+                                "kind": "flight_playback",
+                                "match": {"assembly_id": asm, "phase": "ascent"},
+                            },
+                        },
+                        0,
+                        ttl=60,
+                    )
+                )
+        return out
+
+
+class FlightEngineer:
+    """Veto only. A failed flight newer than the latest human qualification grounds launches."""
+
+    name = "flight_engineer"
+
+    def __init__(self, cfg: dict[str, Any]):
+        pass
+
+    def grounded(self, w: World) -> dict[str, Any] | None:
+        if not w.failed_flights:
+            return None
+        last = w.failed_flights[-1]
+        q = w.qualified or {}
+        if q.get("set_at_seq", -1) > last["seq"]:
+            return None
+        return {
+            "flight_id": last.get("id"),
+            "outcome": last.get("outcome"),
+            "seq": last["seq"],
+            "diagnostic": str(last.get("diagnostic", ""))[:200],
+        }
+
+    def propose(self, w: World) -> list[Proposal]:
+        return []
+
+
+class Trader:
+    name = "trader"
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.min_repay = float(cfg.get("min_repay_usd", 50_000))
+
+    def propose(self, w: World) -> list[Proposal]:
+        reserve = float(w.directive.get("reserve_usd", 500_000))
+        amount = int(min(w.debt, w.cash - reserve))
+        if w.debt <= 0 or amount < self.min_repay:
+            return []
+        return [
+            _proposal(
+                w,
+                pid("repay", str(amount // 10_000)),
+                {
+                    "name": "repay",
+                    "actions": [{"kind": "repay_credit", "amount": float(amount)}],
+                    # ASSUMED receipt wording (no id field to match); verify against the first real receipt.
+                    "receipt": {"contains": ["credit"]},
+                },
+                amount,
+            )
+        ]
+
+
+class FDIR:
+    name = "fdir"
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.repair_cost = int(cfg.get("repair_cost_usd", 25_000))
+        self.min_health = float(cfg.get("min_health", 0.6))
+
+    def propose(self, w: World) -> list[Proposal]:
+        out = []
+        for a in w.assemblies:
+            asm = a.get("assembly_id")
+            health = a.get("health")
+            faulted = a.get("has_fault") or a.get("fault_flag")
+            if (
+                not asm
+                or a.get("in_transit")
+                or a.get("link_tier") == "occluded_blackout"
+            ):
+                continue
+            if faulted or (health is not None and float(health) < self.min_health):
+                out.append(
+                    _proposal(
+                        w,
+                        pid("repair", asm),
+                        {
+                            "name": "repair",
+                            "actions": [
+                                {"kind": "repair_assembly", "assembly_id": asm}
+                            ],
+                        },
+                        self.repair_cost,
+                    )
+                )
+        return out
+
+
+ALL = {c.name: c for c in (MissionPlanner, FlightEngineer, Trader, FDIR)}
+
+
+class SpecialistPool:
+    """Callable proposal provider for Orchestrator: pool(store, epoch, pulse, events) -> proposals."""
+
+    def __init__(self, cfg: dict[str, Any], world_fn: Callable = world_from_store):
+        self.cfg, self.world_fn = cfg, world_fn
+        names = cfg.get("enabled", list(ALL))
+        self.specialists = [ALL[n](cfg) for n in names]
+        self.last_report: dict[str, Any] = {}
+
+    def __call__(
+        self, store, epoch: int, pulse: dict[str, Any], events: dict[str, Any]
+    ) -> list[Proposal]:
+        w = self.world_fn(store, epoch, pulse)
+        enabled = set(w.directive.get("enabled", [s.name for s in self.specialists]))
+        cap = float(w.directive.get("risk_cap_usd", float("inf")))
+        by_name: dict[str, list[Proposal]] = {}
+        grounded = None
+        for s in self.specialists:
+            if s.name not in enabled:
+                continue
+            by_name[s.name] = s.propose(w)
+            if isinstance(s, FlightEngineer):
+                grounded = s.grounded(w)
+        props, vetoed = [], []
+        for ps in by_name.values():
+            for p in ps:
+                acts = [a for st in p.spec["steps"] for a in st.get("actions", [])]
+                if grounded and any(a.get("kind") == "launch_transit" for a in acts):
+                    vetoed.append(
+                        {"id": p.id, "by": "flight_engineer", "why": grounded}
+                    )
+                elif p.max_cost_usd > cap:
+                    vetoed.append(
+                        {
+                            "id": p.id,
+                            "by": "strategist",
+                            "why": f"cost > risk_cap {cap}",
+                        }
+                    )
+                else:
+                    props.append(p)
+        seen, unique = set(), []
+        for p in props:
+            if p.id not in seen and p.id != "WAIT":
+                seen.add(p.id)
+                unique.append(p)
+        self.last_report = {
+            "tick": w.tick,
+            "grounded": grounded,
+            "vetoed": vetoed,
+            "generated": {k: [p.id for p in v] for k, v in by_name.items()},
+        }
+        return unique[:16]
