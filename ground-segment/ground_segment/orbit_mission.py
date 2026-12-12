@@ -249,13 +249,20 @@ VEHICLE_FDIR_FOR_PAYLOAD = "ad14d67d30fd"   # must already be bound to the launc
 
 @dataclass(frozen=True)
 class PowerKit:
-    """dan-24's LEO power-beaming kit: packed at the pad, flown in launch_transit.kits, deployed in orbit."""
+    """Earth-buildable LEO power kit: packed at the pad, flown in launch_transit.kits, deployed in orbit.
 
-    blueprint_name: str = "bm-power-leo-1"
+    v1 (2 x solar_power_transmitter) was refused at kit_build, receipt seq 4362: the transmitter has an
+    off-Earth BOM and needs a Vacuum Orbital Shipyard. These modules have no off-Earth BOM (catalog
+    fab_rare/semiconductors/pgms/thorium all 0). 11.0 t (3.0 + 4 x 0.85 + 2 x 1.8 + 1.0), 7 of 8 slots,
+    480 kW generation vs 17.5 kW draw, 67 kW heat vs 186 kW reject. mass_t is the qualified ascent ceiling.
+    """
+
+    blueprint_name: str = "bm-power-leo-2"
     frame: str = "frame_orbital"
-    modules: tuple[str, ...] = ("solar_power_transmitter", "solar_power_transmitter", "radiator")
-    label: str = "bm-power-kit-1"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
-    deploy_label: str = "bm-power-1"
+    modules: tuple[str, ...] = ("solar_array", "solar_array", "solar_array", "solar_array",
+                                "power_beamer", "power_beamer", "radiator")
+    label: str = "bm-power-kit-2"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
+    deploy_label: str = "bm-power-2"
     mass_t: float = 11.6
     duty_cycle: float = 1.0
     beam_target: str = ""                  # optional power_beam_target_node (the docs don't require it)
