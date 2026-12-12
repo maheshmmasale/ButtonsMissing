@@ -373,7 +373,12 @@ def render_html(snap: dict) -> str:
     if loop.get("started_at"):
         stats.append(stat("loop started", str(loop.get("started_at"))[:19]))
     badge = (f"<div class='badge shadow'>{e(SHADOW_BADGE)}</div>" if mode == "shadow"
-             else f"<div class='badge live'>{e(str(mode or 'unknown').upper())} MODE: approved decisions are sent to the game</div>")
+             else f"<div class='badge shadow'>HALTED: autonomy stopped itself and waits for a person; nothing is sent to the game</div>"
+             if mode == "halted"
+             else f"<div class='badge shadow'>APPROVE MODE: approved decisions wait for the board before anything is sent</div>"
+             if mode == "approve"
+             else f"<div class='badge live'>{e(str(mode or 'unknown').upper())} MODE: approved decisions are sent to the game "
+                  "through the ground segment, inside the reserve and the autonomy budget</div>")
     extra = ""
     exec_mode = loop.get("execute_mode")
     if exec_mode:

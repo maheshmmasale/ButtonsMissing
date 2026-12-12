@@ -116,7 +116,14 @@ async def run() -> None:
         info["launch_driver"] = {k: v for k, v in driver.state().items() if k in ("status", "detail", "mission_id", "stage", "assembly_id", "history")}
         info["executions"] = [{k: x.get(k) for k in ("execution_id", "decision_id", "status", "detail", "tick")}
                               for x in execute.executions(org, 20)]
-        return snapshot(org, state["facts"], mode="shadow", loop=info)
+        au = info["autonomy"]   # the banner states what the system will really do, not a fixed label
+        if au.get("halted"):
+            mode = "halted"
+        elif au.get("enabled"):
+            mode = "autonomous"
+        else:
+            mode = executor.mode
+        return snapshot(org, state["facts"], mode=mode, loop=info)
 
     web_app = create_app(get_snapshot)
     guidance.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /guidance needs ORG_BOARD_KEY
