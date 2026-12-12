@@ -46,6 +46,14 @@ class FakeKv:
         self.d[key] = value
 
 
+def vpo(assessment="a", ask="b", spawn=None):
+    return {"directive": "", "focus_org": "none", "budget_scale": "1.0", "assessment": assessment, "ask": ask, "spawn": spawn or []}
+
+
+def ceoo(directive="d", focus="cfo", scale="1.0"):
+    return {"directive": directive, "focus_org": focus, "budget_scale": scale, "assessment": "", "ask": "", "spawn": []}
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -60,6 +68,8 @@ def test_prefix_stable_and_shared():
     for p in (a, b):
         for block in p["system"]:
             assert "987654" not in block["text"] and "1234567" not in block["text"]
+    assert a["output_config"] == b["output_config"]
+    assert a["system"][1]["text"] != b["system"][1]["text"]
     assert llm.role_block("ceo") != llm.role_block("vp_launch")
 
 
@@ -81,17 +91,17 @@ def test_cost_usd():
 
 def test_call_happy_path_and_failures():
     kv = FakeKv()
-    http = FakeHttp(ok({"assessment": "fine", "ask": "none"}))
+    http = FakeHttp(ok(vpo("fine", "none")))
     brain = llm.Brain("k", kv, http=http)
-    assert run(brain.call("vp_launch", {"x": 1}, llm.VP_SCHEMA)) == {"assessment": "fine", "ask": "none"}
+    assert run(brain.call("vp_launch", {"x": 1}, llm.VP_SCHEMA)) == vpo("fine", "none")
     s = brain.stats()
     assert s["calls"] == 1 and s["cache_read_tokens"] == 900 and s["cache_hit_ratio"] == 0.9 and s["cap_usd"] == 3.0
     assert kv.d["org_llm"]["calls"] == 1
     assert http.calls[0]["headers"]["x-api-key"] == "k"
     assert llm.Brain("k", FakeKv()).stats()["cache_hit_ratio"] == 0
 
-    for resp, refusals in ((ok({"assessment": "a", "ask": "b"}, stop="refusal"), 1),
-                           (ok({"assessment": "a", "ask": "b"}, stop="max_tokens"), 0),
+    for resp, refusals in ((ok(vpo(), stop="refusal"), 1),
+                           (ok(vpo(), stop="max_tokens"), 0),
                            (Resp(200, {"stop_reason": "end_turn", "content": [{"type": "text", "text": "nope"}], "usage": {}}), 0),
                            (ok({"assessment": "a"}), 0), (Resp(500, {}), 0)):
         b = llm.Brain("k", FakeKv(), http=FakeHttp(resp))
@@ -100,13 +110,13 @@ def test_call_happy_path_and_failures():
 
 
 def test_cap_and_due():
-    brain = llm.Brain("k", FakeKv(), cap_usd=0.0001, http=FakeHttp(ok({"assessment": "a", "ask": "b"})))
+    brain = llm.Brain("k", FakeKv(), cap_usd=0.0001, http=FakeHttp(ok(vpo())))
     assert brain.enabled()
     run(brain.call("vp_launch", {}, llm.VP_SCHEMA))
     assert not brain.enabled()
     assert not llm.Brain("", FakeKv()).enabled()
     now = [0.0]
-    b = llm.Brain("k", FakeKv(), review_seconds=240, http=FakeHttp(ok({"directive": "d", "focus_org": "cfo", "budget_scale": "1.0"})),
+    b = llm.Brain("k", FakeKv(), review_seconds=240, http=FakeHttp(ok(ceoo())),
                   clock=lambda: now[0])
     assert b.due()
     run(b.review(_org_empty(), FACTS))
@@ -126,8 +136,8 @@ def test_review_ceo_first_then_vps_with_attention():
     org = _org_empty()
     org.raise_attention("k1", "vp_launch", "high", "flight_fail", "a flight failed", 4000)
     org.raise_attention("k2", "cfo", "low", "cash", "cash low", 4001)
-    ceo = ok({"directive": "x" * 400, "focus_org": "vp_launch", "budget_scale": "1.5"})
-    vp = ok({"assessment": "risk " * 60, "ask": "help"})
+    ceo = ok(ceoo("x" * 400, "vp_launch", "1.5"))
+    vp = ok(vpo("risk " * 60, "help"))
     http = FakeHttp(ceo, vp, vp)
     kv = FakeKv()
     brain = llm.Brain("k", kv, http=http)
@@ -151,3 +161,19 @@ def test_gateway_endpoint_is_configurable(monkeypatch):
     assert llm.endpoint() == ("https://gateway.example/v1/messages", {"X-Gateway-Key": "k"})
     monkeypatch.setenv("ORG_LLM_EXTRA_HEADERS", "not json")
     assert llm.endpoint()[1] == {}
+
+
+def test_unified_schema_and_cost_models():
+    assert llm.CEO_SCHEMA is llm.VP_SCHEMA is llm.UNIFIED_SCHEMA
+    assert "none" in llm.UNIFIED_SCHEMA["properties"]["focus_org"]["enum"]
+    u = {"input_tokens": 1_000_000}
+    assert abs(llm.cost_usd(u, "claude-haiku-5-5") - 0.10) < 1e-9
+    assert abs(llm.cost_usd(u, "mystery") - 8.0) < 1e-9
+
+
+def test_unified_schema_and_cost_models():
+    assert llm.CEO_SCHEMA is llm.VP_SCHEMA is llm.UNIFIED_SCHEMA
+    assert "none" in llm.UNIFIED_SCHEMA["properties"]["focus_org"]["enum"]
+    u = {"input_tokens": 1_000_000}
+    assert abs(llm.cost_usd(u, "claude-haiku-5-5") - 0.10) < 1e-9
+    assert abs(llm.cost_usd(u, "mystery") - 8.0) < 1e-9

@@ -202,7 +202,7 @@ def _decision(d: dict) -> dict:
         slim["delta_nev"] = d.get("delta_nev")
     actions = d.get("actions")
     return {
-        "decision_id": d.get("decision_id"), "tick": d.get("tick"), "proposer": d.get("proposer"),
+        "decision_id": d.get("decision_id"), "tick": d.get("tick"), "at": d.get("created_at"), "proposer": d.get("proposer"),
         "title": d.get("title"), "kind": d.get("kind"), "cost_usd": d.get("cost_usd"), "delta_nev": d.get("delta_nev"),
         "status": d.get("status"), "approvers": list(d.get("approvers") or []),
         "votes": d.get("votes") if isinstance(d.get("votes"), dict) else {},
@@ -251,7 +251,7 @@ def snapshot(org, facts: dict, mode: str = "shadow", loop: dict | None = None) -
                 "reason": (t.get("detail") or {}).get("reason", "")}
                for t in tasks_by.get("vp_infra", []) if str(t.get("task_id") or "").startswith("build:")]
 
-    feed = [{"tick": m.get("tick"), "type": m.get("type"), "sender": m.get("sender"), "recipient": m.get("recipient"),
+    feed = [{"tick": m.get("tick"), "at": m.get("created_at"), "type": m.get("type"), "sender": m.get("sender"), "recipient": m.get("recipient"),
              "summary": summarize_message(str(m.get("type") or ""), m.get("body"))}
             for m in org.messages(limit=FEED_LIMIT)]
     decisions = [_decision(d) for d in org.decisions(limit=DECISION_LIMIT)]
@@ -316,6 +316,18 @@ def _money(v: Any) -> str:
         return "0"
 
 
+def _clock(iso) -> str:
+    """ISO UTC timestamp -> 'HH:MM:SS PT' (the event runs on Pacific time)."""
+    from datetime import datetime, timedelta, timezone
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=-8))).strftime("%H:%M:%S") + " PT"
+    except (TypeError, ValueError):
+        return ""
+
+
 def render_html(snap: dict) -> str:
     e = lambda v: html.escape("" if v is None else str(v), quote=True)  # noqa: E731
     snap = snap or {}
@@ -378,7 +390,9 @@ def render_html(snap: dict) -> str:
         extra += (f"<p class=d>Claude calls: {e(_fmt_val(llm.get('calls') or 0))} · {e(fmt_money(llm.get('usd')))} · "
                   f"cache hit ratio {f'{ratio:.0%}' if ratio is not None else 'n/a'}"
                   f" <span class=d>(in {e(_fmt_val(llm.get('input_tokens')))}, out {e(_fmt_val(llm.get('output_tokens')))}, "
-                  f"cache read {e(_fmt_val(llm.get('cache_read_tokens')))}, cache write {e(_fmt_val(llm.get('cache_write_tokens')))} tokens)</span></p>")
+                  f"cache read {e(_fmt_val(llm.get('cache_read_tokens')))}, cache write {e(_fmt_val(llm.get('cache_write_tokens')))} tokens)</span>"
+                  + (f" · worker calls {e(_fmt_val(llm.get('worker_calls')))} · worker spend {e(fmt_money(llm.get('worker_usd')))}"
+                     if llm.get("worker_calls") is not None else "") + "</p>")
     csum = snap.get("capability_summary") or {}
     cn = snap.get("counts") or {}
     counts = " · ".join(f"{e(_fmt_val(cn.get(k)))} {label}" for k, label in (
@@ -462,13 +476,13 @@ def render_html(snap: dict) -> str:
         appr = ", ".join(who(x) for x in d.get("approvers") or []) or "none"
         override = " <span class=d>(CEO override)</span>" if memo.get("ceo_override") else ""
         drows.append(
-            f"<tr><td class=n>{tick(d.get('tick'))}</td><td>{who(d.get('proposer'))}</td>"
+            f"<tr><td class=n>{e(_clock(d.get('at')))}</td><td class=n>{tick(d.get('tick'))}</td><td>{who(d.get('proposer'))}</td>"
             f"<td>{e(d.get('title'))}<div class=d>{e(d.get('kind'))} · {e(_fmt_val(d.get('n_actions') or 0))} drafted actions</div></td>"
             f"<td class=n>{e(fmt_money(d.get('cost_usd')))}</td><td class=n>{e(fmt_money(d.get('delta_nev')))}</td>"
             f"<td class=n>{e(f'{p:.0%}') if p is not None else 'n/a'}</td>"
             f"<td>{tag(label, tone(d.get('status'), verdict))}{override}</td>"
             f"<td>{appr}<div class=d>{vote_txt}</div></td></tr>")
-    decisions = ("<table><tr><th class=n>tick</th><th>proposer</th><th>title</th><th class=n>cost</th>"
+    decisions = ("<table><tr><th class=n>time</th><th class=n>tick</th><th>proposer</th><th>title</th><th class=n>cost</th>"
                  "<th class=n>ΔNEV</th><th class=n>P(success)</th><th>verdict / status</th><th>approvers and votes</th></tr>"
                  + "".join(drows) + "</table>") if drows else "<div class=empty>no decisions yet</div>"
 
@@ -533,6 +547,18 @@ def render_html(snap: dict) -> str:
     strat = loop_d.get("strategist") or {}
     rules_html = (f"<h2>Company rules (written by the strategist from past failures)</h2><p class=d>{e(str(strat.get('summary') or ''))}</p>"
                   f"<table><tr><th>status</th><th>rule</th><th>applies to</th><th>evidence</th></tr>{rule_rows}</table>") if rule_rows else ""
+    workers_html = ""
+    if "workers" in loop_d:
+        wc = loop_d.get("worker_counts") or {}
+        wrows = "".join(
+            f"<tr><td>{tick(w.get('spawned_tick'))}</td><td>{who(w.get('vp'))}</td><td>{e(w.get('role'))}</td>"
+            f"<td>{e(str(w.get('task') or '')[:300])}</td><td>{e(w.get('status'))}</td>"
+            f"<td>{e(str(w.get('result') or '')[:300])}</td><td>{e(str(w.get('next_step') or '')[:300])}</td>"
+            f"<td>{e(fmt_money(w.get('cost_usd')))}</td></tr>" for w in loop_d.get("workers") or [])
+        workers_html = (f"<h2>Subagents spun up by VPs</h2><p class=d>{e(_fmt_val(wc.get('running') or 0))} running / "
+                        f"{e(_fmt_val(wc.get('closed') or 0))} closed / {e(_fmt_val(wc.get('failed') or 0))} failed</p>"
+                        f"<table><tr><th>tick</th><th>VP</th><th>role</th><th>task</th><th>status</th><th>result</th>"
+                        f"<th>next step</th><th>cost</th></tr>{wrows}</table>")
     guidance_html = f"<h2>Board guidance</h2><ul>{memos or '<li class=d>no active guidance</li>'}</ul>"
     if loop_d.get("guidance_form"):
         from .guidance import FORM_HTML
@@ -562,24 +588,38 @@ def render_html(snap: dict) -> str:
                               "if(r.ok){location.reload();}else{o.textContent='Failed ('+r.status+')';}}"
                               "</script>")
         autonomy_html += "</section>"
+    tabs = [("overview", "Overview"), ("structure", "Company structure"), ("decisions", "Decisions"), ("rules", "Rules"),
+            ("feed", "Live feed"), ("subagents", "Subagents"), ("capabilities", "Capabilities")]
+    nav = "".join(f"<a class=tab href='#{k}' data-tab='{k}'>{e(label)}</a>" for k, label in tabs)
     return f"""<!doctype html><html><head><meta charset=utf-8><meta http-equiv="refresh" content="5">
-<title>ButtonsMissing Org: autonomous company portal</title><style>{_CSS}</style></head><body>
+<title>ButtonsMissing Org: autonomous company portal</title><style>{_CSS}
+.tabs{{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0 10px;border-bottom:1px solid #1f273a;padding-bottom:8px}}
+.tab{{padding:6px 14px;border-radius:8px;border:1px solid #1f273a;color:#8c96ab;text-decoration:none;font-weight:600}}
+.tab.on{{background:#1b2540;color:#e8ecf4;border-color:#60a5fa}}.panel{{display:none}}.panel.on{{display:block}}</style></head><body>
 <h1>ButtonsMissing Org: autonomous company portal</h1>
 <div class=strip>{''.join(stats)}</div>
 {autonomy_html}{badge}
-{extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
-<p class=d>{counts} · read-only · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
+<p class=d>{counts} · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
+<nav class=tabs>{nav}</nav>
+<section class=panel id=p-overview>{extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
 {driver_html}
-{rules_html}
-{guidance_html}
-<h2>Org chart</h2>{chart}
-<h2>Capabilities: what each org can do today</h2>{caps_html}
-<h2>Platform build backlog (VP Infra &amp; Platform Engineering)</h2>{backlog_html}
-<h2>Decisions</h2>{decisions}
-<h2>Execution queue</h2>{exec_html}
-<h2>Live feed</h2>{feed}
+{guidance_html}</section>
+<section class=panel id=p-structure><h2>Org chart</h2>{chart}
 <h2>Need-to-know</h2>{access}
-<p class=d>{rules}</p>
+<p class=d>{rules}</p></section>
+<section class=panel id=p-decisions><h2>Decisions</h2>{decisions}
+<h2>Execution queue</h2>{exec_html}</section>
+<section class=panel id=p-rules>{rules_html or "<h2>Company rules</h2><div class=empty>no rules yet</div>"}</section>
+<section class=panel id=p-feed><h2>Live feed</h2>{feed}</section>
+<section class=panel id=p-subagents>{workers_html or "<h2>Subagents spun up by VPs</h2><div class=empty>no subagents yet</div>"}</section>
+<section class=panel id=p-capabilities><h2>Capabilities: what each org can do today</h2>{caps_html}
+<h2>Platform build backlog (VP Infra &amp; Platform Engineering)</h2>{backlog_html}</section>
+<script>
+function showTab(){{var t=(location.hash||'#overview').slice(1);if(!document.getElementById('p-'+t))t='overview';
+ document.querySelectorAll('.panel').forEach(function(p){{p.classList.toggle('on',p.id==='p-'+t)}});
+ document.querySelectorAll('.tab').forEach(function(a){{a.classList.toggle('on',a.dataset.tab===t)}});}}
+window.addEventListener('hashchange',showTab);showTab();
+</script>
 </body></html>"""
 
 

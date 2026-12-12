@@ -20,7 +20,7 @@ from fastapi import Header, HTTPException
 from ..config import load_settings
 from ..db import GroundStore
 from ..log import log_event
-from . import autonomy, execute, guidance, strategist
+from . import autonomy, execute, guidance, strategist, workers
 from .agents import Company
 from .driver import LaunchDriver
 from .llm import DIRECTIVE_KEY, Brain
@@ -102,6 +102,11 @@ async def run() -> None:
             if directive:
                 info["ceo_directive"] = directive["data"]
         tick = int(state["facts"].get("tick") or 0)
+        try:
+            info["workers"] = workers.recent(org, 20)
+            info["worker_counts"] = workers.counts(org)
+        except Exception:  # noqa: BLE001 - the portal must never break
+            pass
         info["guidance"] = [{k: g.get(k) for k in ("recipient", "author", "text", "tick")} for g in guidance.active(org, tick)]
         info["guidance_form"] = bool(os.getenv("ORG_BOARD_KEY"))
         info["execute_mode"] = executor.mode

@@ -87,7 +87,7 @@ def test_snapshot_structure_and_counts(tmp_path):
 
     assert [m["type"] for m in snap["feed"]] == ["alert", "service_request"]  # newest first
     alert, req = snap["feed"]
-    assert set(alert) == {"tick", "type", "sender", "recipient", "summary"}
+    assert set(alert) == {"tick", "at", "type", "sender", "recipient", "summary"}
     assert alert["summary"].startswith("high: data gap") and alert["sender"] == "vp_infra" and alert["recipient"] == "vp_launch"
     assert req["summary"].startswith("delivery_quote(payload_t=4, node=LEO")
 
@@ -121,7 +121,7 @@ def test_render_html(tmp_path):
     page = portal.render_html(portal.snapshot(make(tmp_path), FACTS, mode="shadow", loop=LOOP))
     assert "<title>ButtonsMissing Org: autonomous company portal</title>" in page
     assert '<meta http-equiv="refresh" content="5">' in page
-    assert "<script" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page   # the page's own tab script is fine
     assert "SHADOW MODE: decisions are recorded, nothing is sent to the game" in page
     for title in ("CEO", "VP Launch &amp; Flight", "VP Orbital Assets", "VP Markets &amp; Sales", "CFO",
                   "VP Infra &amp; Platform Engineering", "VP New Ventures"):
@@ -145,7 +145,7 @@ def test_app_routes(tmp_path):
     r = client.get("/")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     assert r.headers["cache-control"] == "no-store"
-    assert "SHADOW MODE" in r.text and "Launch Falcon-2 to LEO" in r.text and "<script" not in r.text
+    assert "SHADOW MODE" in r.text and "Launch Falcon-2 to LEO" in r.text and "<script>alert(1)" not in r.text
 
     r = client.get("/org.json")
     assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
