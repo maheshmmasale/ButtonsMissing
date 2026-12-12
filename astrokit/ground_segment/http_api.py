@@ -78,15 +78,16 @@ def load_lint_vm(path=LINT_VM_PATH):
 
 
 def azimuth_in_corridor(az, lo, hi):
-    """Literal check of the documented [min_azimuth_deg, max_azimuth_deg]
-    corridor. If max < min the corridor is taken to wrap through north
-    (ASSUMED; the docs only say [min, max])."""
+    """Check [min_azimuth_deg, max_azimuth_deg]. The live catalog has corridors
+    with negative or >180 bounds (e.g. [-25, 95], [10, 195]), so az counts as
+    inside if az, az-360 or az+360 lies in [lo, hi] (ASSUMED: the sim treats
+    azimuth modulo 360). If max < min the corridor wraps through north."""
     az, lo, hi = float(az), float(lo), float(hi)
     if az != az:
         return False
-    if lo <= hi:
-        return lo <= az <= hi
-    return az >= lo or az <= hi
+    if lo > hi:
+        hi += 360.0
+    return any(lo <= a <= hi for a in (az, az - 360.0, az + 360.0))
 
 
 def find_spaceport(catalog_or_list, spaceport_id):

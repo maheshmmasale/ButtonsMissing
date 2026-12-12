@@ -1,0 +1,38 @@
+{
+ "data": {
+  "assemblies": [
+   {
+    "assembly_id": "asm_starter_lifter_1",
+    "battery_kwh": 60.0,
+    "bus_temp_k": 295.9,
+    "fuel_t": 0.0,
+    "has_fault": false,
+    "health": 1.0,
+    "in_transit": false,
+    "label": "Starter Lifter Mk-I",
+    "link_tier": "high_gain_pass",
+    "node_id": "earth_pacific_sea_alpha",
+    "power_ratio": 1.0
+   }
+  ],
+  "beamed_power_revenue_usd": 0.0,
+  "cash": 3939972.54,
+  "command_queue_len": 0,
+  "credit_debt": 0.0,
+  "home_spaceport_id": "earth_pacific_sea_alpha",
+  "home_weather": {
+   "clearance": "clear",
+   "cloud_cover": 0.05986799999999999,
+   "lightning_risk": 0.0,
+   "next_clear_eta_ticks": 0,
+   "spaceport_id": "earth_pacific_sea_alpha",
+   "wind_shear_ms": 7.12
+  },
+  "in_transit_count": 0,
+  "orbital_compute_revenue_usd": 0.0,
+  "tick": 534
+ },
+ "kind": "telemetry_pulse",
+ "seq": 700,
+ "tick": 534
+}

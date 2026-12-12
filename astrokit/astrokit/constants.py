@@ -31,9 +31,13 @@ J2_EARTH_REAL = 1.08262668e-3
 # equator (V_ROT_EQ_MS) rather than OMEGA_EARTH * R_EARTH (= 464.6 m/s).
 OMEGA_EARTH = 2.0 * math.pi / (23.93447 * 3600.0)   # rad/s
 V_ROT_EQ_MS = 465.1           # m/s, v_rot = 465.1 * cos(lat) * sin(az)
-# NB: the docs quote 129.6 deg/tick for Earth rotation (= a 24 h solar day);
-# 360 / 23.93447 h gives 129.95 deg/tick. Check against the live sim.
-EARTH_DEG_PER_TICK = 129.6
+# VERIFIED (issue #4, live catalog): the sim rotates Earth at the SIDEREAL rate,
+# 360 / 23.93447 h = 129.955 deg/tick. For every earth_* spaceport the catalog's
+# state_vector.true_anomaly_deg at tick 34 equals 34 * 129.955 deg (mod 360)
+# + lon_deg to 3 decimals (kourou: 98.464 - 52.768 = 45.696). The docs' "129.6
+# deg/tick" (a 24 h day) is wrong; with it the phase would be off by 12 deg
+# after 34 ticks.
+EARTH_DEG_PER_TICK = 360.0 / 23.93447 * SIM_HOURS_PER_TICK
 
 R_MOON = 1737.4               # km
 

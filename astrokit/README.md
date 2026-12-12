@@ -166,13 +166,14 @@ Tests run fully offline against a local fake server. Receipt matching
    what they don't mention (keyword args, comprehensions, list methods
    other than `.get`, f-strings). Compile errors are free on the flight
    stand, so test any construct you want before relying on it.
-3. **Catalog fields.** `ephemeris.py` uses the cookbook's element names; the
-   parent-frame field name is guessed from `parent`, `parent_body`,
-   `parent_body_id`, ... (or pass `parents={node: parent}`). Check against a
-   real `/v1/catalog` response.
-4. **Earth rotation per tick.** The docs say 129.6 deg/tick (a 24 h day) but
-   also quote a 23.93447 h sidereal day (129.95 deg/tick). Only matters for
-   ground-station pass timing.
+3. **Catalog fields (verified, issue #4).** Real names: `nodes[].id`,
+   `orbital_elements.{a,e,inc_deg,lon_asc_node_deg,arg_periapsis_deg,
+   mean_anomaly_0_deg,period_hours,parent}`; `a` is AU for `parent == "sun"`,
+   km elsewhere. The raw catalog has no Earth/Moon/Jupiter centre nodes: use
+   `astrokit.catalog.prepare_catalog()` before `porkchop`. See
+   `docs/catalog-and-nev.md`.
+4. **Earth rotation per tick** is sidereal, 129.955 deg/tick (verified; the
+   docs' 129.6 is a 24 h day and is wrong).
 
 ## Limits
 
