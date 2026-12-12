@@ -97,3 +97,39 @@ def test_throttle_stops_all_sources(tmp_path, monkeypatch):
     assert delays == [1, 17]
     assert not store.market_history("macro")
     store.close()
+
+
+def test_new_opportunity_triggers_once_and_never_authorizes_dispatch(tmp_path):
+    from test_orchestrator import packet
+
+    from ground_segment.market import market_brief
+    from ground_segment.missions import MissionEngine
+    from ground_segment.orchestrator import Orchestrator
+
+    store = GroundStore(db_path=str(tmp_path / "shadow.db"))
+    store.reset_epoch(1)
+    packet(store, 1, cash=100000)
+    worker = Orchestrator(MissionEngine(store), None, [])
+    asyncio.run(worker.step(None, now=1))
+    rfp = {
+        "id": "a",
+        "release_tick": 1,
+        "bid_deadline_tick": 9,
+        "auction_mode": "reverse_auction",
+        "payout": 1000,
+        "bid_count": 0,
+        "title": "untrusted",
+    }
+    store.record_market(
+        1, "rfps", {"tick": 1, "rfps": [rfp, dict(rfp, id="b", my_bid={})]}
+    )
+    result = asyncio.run(worker.step(None, now=2))
+    assert result["summary"]["events"] == ["market"]
+    assert result["summary"]["market"]["rfps"]["facts"] == [
+        {"id": "a", "closes": 9, "ceiling": 1000, "bids": 0, "bond_reserve": 100}
+    ]
+    assert result["result"] == "wait" and not store.list_directives()
+    assert asyncio.run(worker.step(None, now=3)) is None
+    assert market_brief(store, 9)["rfps"]["facts"] == []
+    assert market_brief(store, 12) == {}
+    store.close()

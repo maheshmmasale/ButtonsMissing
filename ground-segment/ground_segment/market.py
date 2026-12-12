@@ -53,3 +53,46 @@ async def poll_market(store, client):
             )
             if isinstance(exc, SpaceRaceAPIError) and exc.status_code == 429:
                 await asyncio.sleep(retry_delay(0, exc.retry_after, delays=(5,)))
+
+
+def market_brief(store, tick):
+    """Read-only facts for the strategy worker. Exclude raw player text and expired offers."""
+    from astrokit.economy import RFP_BOND_FRAC
+
+    brief = {}
+    for source in ("rfps", "macro", "listings"):
+        rows = store.market_history(source)
+        if not rows or not 0 <= tick - rows[0]["tick"] <= SLOT_TICKS * len(SOURCES):
+            continue
+        data = rows[0]["payload"]
+        if source == "rfps":
+            facts = [
+                {
+                    "id": r["id"],
+                    "closes": r["bid_deadline_tick"],
+                    "bids": r["bid_count"],
+                    "ceiling": r["payout"],
+                    "bond_reserve": round(r["payout"] * RFP_BOND_FRAC, 2),
+                }
+                for r in data["rfps"]
+                if r["release_tick"] <= tick < r["bid_deadline_tick"]
+                and r.get("my_bid") is None
+                and not r.get("winners")
+                and r.get("auction_mode") == "reverse_auction"
+            ]
+            facts = sorted(facts, key=lambda r: r["closes"])[:8]
+        elif source == "macro":
+            facts = {
+                k: {
+                    "price": round(v["clearing_price_usd"], 2),
+                    "supply_ratio": round(v["saturation_ratio"], 3),
+                }
+                for k, v in data["macro_economy"]["sectors"].items()
+            }
+        else:
+            facts = {
+                kind: sum(r["service_kind"] == kind for r in data["listings"])
+                for kind in ("software_license", "launch_rideshare")
+            }
+        brief[source] = {"tick": data["tick"], "facts": facts}
+    return brief
