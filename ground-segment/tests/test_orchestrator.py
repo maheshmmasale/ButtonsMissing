@@ -338,3 +338,47 @@ def test_changed_cash_requires_new_decision(world):
     w.model.choose.side_effect = changed
     assert step(w)["result"] == "held"
     assert not w.engine.list_missions()
+
+
+def test_reviewed_economy_bid_through_swarm(world):
+    """Manual proposal boundary between #8 and #6. No real model or game calls."""
+    from datetime import datetime, timezone
+
+    from ground_segment.economy_report import evaluate
+
+    rfp = {
+        "id": "contract-42",
+        "release_tick": 1,
+        "bid_deadline_tick": 10,
+        "auction_mode": "reverse_auction",
+        "payout": 100,
+    }
+    now = datetime(2026, 12, 12, 18, tzinfo=timezone.utc)
+    bid = evaluate(rfp, 2, 50, 100, now)
+    assert bid["bid"] and bid["ask_payout"] == 60
+    action = {
+        "kind": "submit_rfp_bid",
+        "rfp_id": rfp["id"],
+        "ask_payout": bid["ask_payout"],
+    }
+    packet(world, 2, "event", category="rfp_opened", rfp_id=rfp["id"])
+    w = worker(
+        world,
+        trigger="rfp",
+        source_seq=2,
+        max_cost_usd=int(bid["cost"]),
+        revenue_usd=int(bid["ask_payout"]),
+        expires_tick=rfp["bid_deadline_tick"] - 1,
+        spec={"steps": [{"name": "bid", "actions": [action]}]},
+    )
+    assert step(w)["result"] == "enqueued"
+    gate = AsyncMock()
+    gate.submit.return_value = {"queued": 1}
+    loop = ControlLoop(load_settings(), world, None, gate=gate)
+    loop.swarm_live = True
+    assert asyncio.run(loop.step_once()) == 1
+    assert gate.submit.await_args.kwargs["actions"] == [action]
+    packet(world, 3, "action_receipt", ok=True, summary="bid accepted contract-42")
+    assert asyncio.run(loop.step_once()) == 0
+    assert w.engine.get_mission(candidate().mid)["status"] == "DONE"
+    assert gate.submit.await_count == 1
