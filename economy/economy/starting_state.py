@@ -1,6 +1,6 @@
 """One-time snapshot of where the company starts. Read-only.
 
-    export SR_SERVER_URL=...  SR_TOKEN=...
+    export SR_API_URL=...  SR_API_TOKEN=...
     python3 -m economy.starting_state
 
 Calls (both confirmed in /docs/protocol):
@@ -14,7 +14,7 @@ import json
 import sys
 import time
 
-from .recorder import DATA, api
+from .recorder import DATA, SpaceRaceAPI, make_config
 
 OUT = DATA / "starting_state.json"
 CREDIT_LINE_BASE = 1_000_000  # confirmed in docs; $2.5M after first Earth orbit
@@ -58,8 +58,8 @@ if __name__ == "__main__":
         print(f"(saved copy from {OUT}; telemetry not pulled again. --force re-pulls and may be billed)\n")
         print(summarize(json.loads(OUT.read_text())))
         sys.exit()
-    snap = {"taken_at": time.time(), "whoami": api("GET", "/v1/company/whoami"),
-            "telemetry": api("GET", "/v1/company/telemetry")}
+    api = SpaceRaceAPI(make_config())
+    snap = {"taken_at": time.time(), "whoami": api.whoami(), "telemetry": api.cold_snapshot("compact")[1]}
     DATA.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(snap, indent=1))
     print(summarize(snap))
