@@ -309,7 +309,7 @@ def payload_mission(
         {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
          "require_weather": weather.directive(), "preapprove": ["kit_deploy", "bind_payload_fdir"], **ok},
         _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
-              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240,
+              capture={"var": "DEPLOYED", "prefix": "asm", "new_assembly": True}, receipt_timeout_ticks=240,
               fail_hint=("the kit may need unloading to node inventory first: deploy_kit unpacks a stowed kit at its "
                          "current node, and whether a kit carried by the lifter counts is unverified; read the receipt "
                          "text, unload/transfer the kit, then unblock"), **ok),
@@ -381,6 +381,8 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     if by["bind_payload_fdir"]["actions"][0].get("assembly_id") != "{DEPLOYED}" or \
             by["payload_policy"]["actions"][0].get("assembly_id") != "{DEPLOYED}":
         problems.append("payload FDIR bind and set_policy must target the captured {DEPLOYED} assembly")
+    if (by["kit_deploy"].get("capture") or {}).get("new_assembly") is not True:
+        problems.append("kit_deploy must capture DEPLOYED as a NEW assembly (never the launcher or a pre-existing one)")
     if (by["kit_blueprint"].get("capture") or {}).get("var") != "BP" or (by["kit_deploy"].get("capture") or {}).get("var") != "DEPLOYED":
         problems.append("kit_blueprint must capture BP and kit_deploy must capture DEPLOYED")
     return problems

@@ -398,12 +398,11 @@ def create_app(
             problems = review(store, req.spec)
             if problems:
                 raise HTTPException(status_code=422, detail="; ".join(problems))
-            for other in missions.list_missions():
-                o = other["spec"]
-                if (other["status"] in ("RUNNING", "BLOCKED") and o.get("name") == "orbit-payload"
-                        and other["mission_id"] != req.mission_id
-                        and (o.get("assembly_id") == req.spec.get("assembly_id") or o.get("kit_label") == req.spec.get("kit_label"))):
-                    raise HTTPException(409, f"payload mission {other['mission_id']} is already active for this assembly/kit")
+            # Atomic (insert-if-absent lock rows): no two active payload missions for one launcher or kit.
+            for key in (f"payload_lock:asm:{req.spec.get('assembly_id')}", f"payload_lock:kit:{req.spec.get('kit_label')}"):
+                holder = missions.claim_lock(key, req.mission_id)
+                if holder != req.mission_id:
+                    raise HTTPException(409, f"payload mission {holder} is already active for this assembly/kit")
         previous = missions.get_mission(req.mission_id)
         if previous and previous["spec"] != req.spec:
             raise HTTPException(409, "Mission ID already used for a different spec")
@@ -461,6 +460,20 @@ def create_app(
             raise HTTPException(status_code=403, detail="Named step approval required (X-Approver)")
         try:
             return {"ok": True, "approval": missions.approve_step(mission_id, step_index, actor, chain=chain)}
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/missions/{mission_id}/captures/{var}/confirm", dependencies=[Depends(verify_internal_key)])
+    def confirm_capture(mission_id: str, var: str, request: Request, value: str) -> dict[str, Any]:
+        """Named human accepts a rejected capture's exact id (never the launcher); next steps need explicit approval."""
+        from .approvals import write_key
+
+        write_key(request.headers.get("X-Swarm-Write-Key", ""))
+        actor = request.headers.get("X-Approver", "").strip()
+        if not actor:
+            raise HTTPException(status_code=403, detail="Named confirmation required (X-Approver)")
+        try:
+            return {"ok": True, "confirmed": missions.confirm_capture(mission_id, var, value, actor)}
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
