@@ -22,9 +22,19 @@ Use this shape. The example has no flight proof and must produce no drafts.
 }
 ```
 
-1. Use only current-epoch live ascent evidence from GET /query/flights/{flight_id} and the corresponding confirmed program. Join the executed program_id from the matching command if absent. If the mapping is ambiguous, stop. Exclude tests and replays. Check that the program is ours and still licensable.
+1. Use live ascent evidence from GET /query/flights/{flight_id} and the corresponding confirmed program. Join the executed program_id from the matching command if absent. If the mapping is ambiguous, stop. Exclude tests and replays. For historical claims require successful upload, binding and flight receipts in one epoch, matching company and vehicle, and continuity into the current stream via an asset ID. Advertise historical results only. Verify current ownership and licensability before accepting any proposal.
 2. Omit ride until qualification for the actual route and manifest exists. Include our own payload and pending reservations in committed_t. Use all-in incremental costs including lost asset revenue, failure risk, fuel and handling. Unknown costs block review. Recheck before dispatch.
-3. Tick 1312 public listings showed ascent software asks of $12k, $12k, $15k, $50k and $150k. Start at the $15k median or a higher cost floor. Refresh before publication. No executed sales verified. All three rideshare ads sold pad or dish access. Quote transport from cost per tonne. Require 20% markup after a conservative 0.5% reserve from astrokit.economy. Confirm any actual bilateral fee separately.
+3. At tick 2220 comparable Mk-I asks included $9,700 and $12,000. Start at $10,000 or a higher cost floor. Refresh before publication. No executed sales verified. All three rideshare ads sold pad or dish access. Quote transport from cost per tonne. Require 20% markup after a conservative 0.5% reserve from astrokit.economy. Confirm any actual bilateral fee separately.
 4. Check for duplicate listings and the 24-listing cap. Send only a reviewed draft through the existing single writer with a stable idempotency key. Require a successful receipt and a matching public listing ID. Remove exhausted offers through the same gate.
 5. Require the buyer to propose and fund escrow. Verify counterparty, contract ID, our seller role, escrow, expiry, duration, delivery feasibility and no penalty outside approved terms. Reject ambiguity. Use exact [P2pTerms](https://mntnview-hack.durableintel.com/docs/actions) from the proposal. Rideshare is a listing category. The transport contract must specify haulage. Never issue a payer proposal to collect revenue.
 6. Reserve available capacity once per contract ID before submitting accept_p2p_contract through the gate. Hold reservations on timeout until reconciled. Record settlement receipt and cash delta before claiming revenue.
+
+## First software listing
+
+At tick 2243 the gate returned a successful publication receipt for `lst-38448`.
+The public order book showed one $10,000 software license for `co-36923`.
+The upload, binding and ascent receipts at ticks 1680–1682 tie `gnc-38071` to
+`flt-38077` (266.8 × 282.5 km). The vehicle was later lost. This offer covers
+ascent only. The replacement assembly `asm-38246` from tick 1904 was still
+present in epoch 8. Verify transfer eligibility before any acceptance.
+Pricing assumes zero incremental copying cost. No settlement recorded at publication.

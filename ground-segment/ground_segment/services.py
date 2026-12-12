@@ -9,8 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .status import ORBIT_SUCCESS_OUTCOMES, STABLE_EARTH_PERIAPSIS_M
 
-# Tick 1312 median of five comparable ascent ads. See docs/services.md.
-LICENSE_ASK = 15_000
+# Introductory ask based on tick 2220 Mk-I listings. See docs/services.md.
+LICENSE_ASK = 10_000
 MARKUP = 0.20
 
 
@@ -42,7 +42,8 @@ def drafts(offer: Offer):
     flight = offer.flight
     peri = flight.get("achieved_periapsis_m")
     if not (
-        flight.get("id")
+        isinstance(flight.get("id"), str)
+        and flight["id"].strip()
         and flight.get("phase") == "ascent"
         and flight.get("outcome") in ORBIT_SUCCESS_OUTCOMES
         and flight.get("program_id") == offer.program_id
@@ -59,7 +60,11 @@ def drafts(offer: Offer):
             "node_id": "earth",
             "unit_price": max(LICENSE_ASK, ask(offer.license_cost)),
             "capacity": 1,
-            "description": f"Ascent software {offer.program_id}. One license, no flight guarantee.",
+            "description": (
+                f"Ascent only {offer.program_id}. Orbit on {flight['id']} "
+                f"({peri / 1000:.0f} km periapsis). Propose software_license. "
+                "Subject to availability. No guarantee."
+            ),
         }
     ]
     ride = offer.ride

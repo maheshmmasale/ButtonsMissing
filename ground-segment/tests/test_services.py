@@ -1,6 +1,7 @@
 import pytest
-from ground_segment.services import Offer, drafts, review_terms
 from pydantic import ValidationError
+
+from ground_segment.services import Offer, drafts, review_terms
 
 
 def example(**overrides):
@@ -32,6 +33,7 @@ def example(**overrides):
         {"achieved_periapsis_m": 144999},
         {"phase": "landing"},
         {"id": ""},
+        {"id": True},
     ],
 )
 def test_proof(change):
@@ -42,10 +44,15 @@ def test_license():
     offer = example()
     offer.ride.committed_t = 10
     assert len(drafts(offer)) == 1
+    listing = drafts(offer)[0]
+    assert listing["unit_price"] == 10000
+    assert "gnc-test" in listing["description"]
+    assert "f1 (160 km periapsis)" in listing["description"]
+    assert len(listing["description"]) <= 150
     terms = {"kind": "software_license", "program_id": "gnc-test"}
-    assert review_terms(offer, terms, 15000)
-    assert not review_terms(offer, terms, 14999)
-    assert not review_terms(offer, terms | {"unexpected": True}, 15000)
+    assert review_terms(offer, terms, 10000)
+    assert not review_terms(offer, terms, 9999)
+    assert not review_terms(offer, terms | {"unexpected": True}, 10000)
     assert not review_terms(offer, terms, float("nan"))
 
 
