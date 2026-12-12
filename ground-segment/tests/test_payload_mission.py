@@ -57,6 +57,7 @@ class Sim:
         self.calls: list[tuple[str, list[dict[str, Any]]]] = []
         self.pending: list[list[dict[str, Any]]] = []
         self.deploy_created = "asm-999"
+        self.build_receipt: dict[str, Any] | None = None   # replace kit_build's receipt (e.g. the live seq 4362 refusal)
         self.deploy_ok = True
         self.flight_assembly = None   # override to emit someone else's flight_playback
 
@@ -98,6 +99,9 @@ class World:
             k, created = a["kind"], None
             if k == "register_blueprint":
                 s, created = f"registered blueprint '{a['name']}' (bp-777)", "bp-777"
+            elif k == "build_assembly" and self.sim.build_receipt is not None:
+                self.packet("action_receipt", dict(self.sim.build_receipt))
+                continue
             elif k == "build_assembly":
                 s, created = f"built packed kit '{a['label']}' (kit-888), insured", "kit-888"
             elif k == "upload_flight_software":
@@ -515,3 +519,50 @@ def test_an_orphaned_lock_frees_after_a_minute(tmp_path):
     assert w.engine.claim_lock("payload_lock:kit:k", "ghost") == "ghost"   # mission never created
     w.store._execute("UPDATE kv_cache SET updated_at = '2026-12-12T00:00:00+00:00' WHERE cache_key = 'payload_lock:kit:k'")
     assert w.engine.claim_lock("payload_lock:kit:k", "m2") == "m2"
+
+SEQ_4362 = json.loads((Path(__file__).parent / "data" / "receipt_seq4362_kit_build_refused.json").read_text())
+
+
+def _dispatch_kit_build(w):
+    w.engine.create_mission("p1", _spec())
+    w.tick()
+    w.engine.approve_step("p1", 0, "dan")
+    w.tick(3)
+    assert w.mission()["step_index"] == 1
+    w.engine.approve_step("p1", 1, "dan")
+    asyncio.run(w.loop.step_once())          # kit_build dispatched
+    assert w.sim.calls[-1][1][0]["kind"] == "build_assembly"
+
+
+def test_replayed_seq_4362_refusal_blocks_at_once_with_its_summary(tmp_path):
+    """#121: the live kit_build refusal named the blueprint, not the kit label; it must block, not time out."""
+    w = World(tmp_path)
+    w.sim.build_receipt = SEQ_4362
+    _dispatch_kit_build(w)
+    w.tick()                                  # the refusal arrives and is processed in this tick
+    m = w.mission()
+    assert m["status"] == "BLOCKED", m
+    assert m["last_error"].startswith("receipt_failed: blueprint 'bm-power-leo-1' requires Vacuum Orbital Shipyard")
+    assert "outcome unknown" not in m["last_error"]
+
+
+def test_a_refusal_that_does_not_name_the_step_is_ignored(tmp_path):
+    w = World(tmp_path)
+    w.sim.build_receipt = {**SEQ_4362, "summary": "blueprint 'someone-elses-bp' requires Vacuum Orbital Shipyard assembly"}
+    _dispatch_kit_build(w)
+    w.tick(4)
+    m = w.mission()
+    assert m["status"] == "RUNNING" and m["step_index"] == 1 and m["phase"] == "SENT"
+
+
+def test_every_payload_step_has_refusal_identifiers_and_placeholders_resolve(tmp_path):
+    spec = _spec()
+    assert all(st["refusal_contains"] for st in spec["steps"])
+    bad = json.loads(json.dumps(spec))
+    bad["steps"][1]["refusal_contains"] = []
+    assert any("refusal_contains" in p for p in check_payload_spec(bad))
+    w = World(tmp_path)
+    w.engine.create_mission("p1", spec)
+    w.store.set_cache("mission_vars:p1", {"BP": "bp-777", "DEPLOYED": "asm-999"})
+    step, missing = w.engine.resolve_step("p1", spec["steps"][-1])
+    assert step["refusal_contains"] == ["asm-999"] and not missing

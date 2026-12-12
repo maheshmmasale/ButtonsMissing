@@ -317,6 +317,21 @@ def payload_mission(
               ["bound", f"'{pay_name}'", "{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
         _step("payload_policy", [policy], ["{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
     ]
+    # Identifiers that make a server refusal (ok:false) attributable to the step, so it BLOCKS with the
+    # summary at once instead of timing out as "outcome unknown" (#121; live seq 4362 named the blueprint).
+    refusal = {
+        "kit_blueprint": [f"'{kit.blueprint_name}'"],
+        "kit_build": [f"'{kit.blueprint_name}'", kit.label, "{BP}"],
+        "upload_ascent": [f"'{asc_name}'"],
+        "bind_ascent": [f"'{asc_name}'"],
+        "upload_payload_fdir": [f"'{pay_name}'"],
+        "launch": [assembly_id, kit.label],
+        "kit_deploy": [kit.label, kit.deploy_label],
+        "bind_payload_fdir": [f"'{pay_name}'", "{DEPLOYED}"],
+        "payload_policy": ["{DEPLOYED}"],
+    }
+    for st in steps:
+        st["refusal_contains"] = refusal[st["name"]]
     spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "kit_label": kit.label, "ascent_sha12": asc, "payload_fdir_sha12": pay,
             "seeded": {"vehicle_fdir_sha12": VEHICLE_FDIR_FOR_PAYLOAD, "min_fuel_t": 519.0,
                        "note": "steps 1-6 (buy x3, refuel, vehicle FDIR upload+bind) done live, receipts 2833-2843"},
@@ -383,6 +398,9 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
         problems.append("payload FDIR bind and set_policy must target the captured {DEPLOYED} assembly")
     if (by["kit_deploy"].get("capture") or {}).get("new_assembly") is not True:
         problems.append("kit_deploy must capture DEPLOYED as a NEW assembly (never the launcher or a pre-existing one)")
+    for st in steps:
+        if not st.get("refusal_contains"):
+            problems.append(f"step {st['name']} needs refusal_contains so a server refusal blocks with its summary (#121)")
     if (by["kit_blueprint"].get("capture") or {}).get("var") != "BP" or (by["kit_deploy"].get("capture") or {}).get("var") != "DEPLOYED":
         problems.append("kit_blueprint must capture BP and kit_deploy must capture DEPLOYED")
     return problems
