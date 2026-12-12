@@ -1,31 +1,31 @@
 """Catalog ephemeris: positions and velocities of /v1/catalog nodes.
 
-The sim publishes, for every node in GET /v1/catalog .nodes[], an
-`orbital_elements` dict with
+VERIFIED against the live catalog (issue #4, tests/data/catalog_live.json).
+Every node in GET /v1/catalog .nodes[] carries `orbital_elements`:
 
-    semi_major_axis_km, eccentricity, inclination_deg, lon_asc_node_deg,
-    arg_periapsis_deg, mean_anomaly_epoch_deg, orbital_period_hours
+    a, e, inc_deg, lon_asc_node_deg, arg_periapsis_deg, mean_anomaly_0_deg,
+    period_hours, parent            (+ lat_deg, lon_deg for surface nodes)
 
-in the node's parent frame (hierarchical ParentBody frames: Sun, Earth, Moon,
-EarthMoonL1/L2/L4/L5, SunEarthL1/L2, Mars, Jupiter). Per /docs/physics:
+`a` is in AU when `parent` is "sun" (heliocentric nodes) and in km in every
+other frame. The pre-verification guesses (semi_major_axis_km, eccentricity,
+inclination_deg, mean_anomaly_epoch_deg, orbital_period_hours = ELEMENT_KEYS)
+are still accepted. Per /docs/physics:
 
     M(t) = M0 + 2*pi * t_hours / T_hours,   t_hours = tick * 8.64
     E - e sin E = M
     x_p = a (cos E - e),  y_p = a sqrt(1 - e^2) sin E
 
-then rotated by (inc, RAAN, argp). Note the sim advances the mean anomaly with
-the catalog period T, not sqrt(a^3/mu), so this module does the same.
+then rotated by (inc, RAAN, argp). The sim advances the mean anomaly with the
+catalog period T, not sqrt(a^3/mu), so this module does the same. The
+standard right-handed frame (z = north) is used here; the catalog's own
+state_vector is Y-up, catalog = (x, z, -y) of ours (see catalog.py).
 
-Parent lookup (ASSUMPTION): the catalog's parent-field name has not been
-verified (the endpoint needs auth). A node's parent is taken from the first of
-PARENT_KEYS present on the node (or inside its orbital_elements), unless you
-pass an explicit `parents` mapping {node_id: parent_id_or_None}. Parent values
-are matched to node ids exactly, then case-insensitively ignoring punctuation
-("EarthMoonL1" matches "earth_moon_l1"). A parent that matches no node ends
-the chain and becomes that chain's root frame (e.g. "Sun" at the origin). If
-a frame body such as "Earth" is not itself in .nodes[], append a synthetic
-node for it (with its heliocentric elements) so its children can be related
-to the rest of the system.
+Frames: `parent` names the frame body. Nodes of the Sun frame are exact (match
+the catalog state_vector to < 1 km). The catalog has NO elements for the
+centres of Earth, Moon or Jupiter (the `earth` / `moon` nodes are surface
+points whose parent is themselves), so a raw catalog cannot be chained to the
+Sun; use catalog.prepare_catalog() to get nodes that can. A self-parent is
+treated as a chain root. A period of 0 means a static node.
 """
 import math
 
@@ -36,6 +36,20 @@ from .vec import add, sub
 ELEMENT_KEYS = ("semi_major_axis_km", "eccentricity", "inclination_deg",
                 "lon_asc_node_deg", "arg_periapsis_deg",
                 "mean_anomaly_epoch_deg", "orbital_period_hours")
+
+# canonical key -> accepted names, tried in order. The live catalog uses the
+# short names ("a", "e", ...); "a" is AU for heliocentric nodes, km elsewhere.
+ELEMENT_ALIASES = {
+    "semi_major_axis_km": ("semi_major_axis_km", "a"),
+    "eccentricity": ("eccentricity", "e"),
+    "inclination_deg": ("inclination_deg", "inc_deg"),
+    "lon_asc_node_deg": ("lon_asc_node_deg",),
+    "arg_periapsis_deg": ("arg_periapsis_deg",),
+    "mean_anomaly_epoch_deg": ("mean_anomaly_epoch_deg",
+                               "mean_anomaly_0_deg"),
+    "orbital_period_hours": ("orbital_period_hours", "period_hours"),
+}
+AU_KM = 149597870.7
 
 # Tried in order on the node dict, then on its orbital_elements dict.
 PARENT_KEYS = ("parent", "parent_body", "parent_body_id", "parent_id",
@@ -98,19 +112,31 @@ def solve_kepler_E(M, e, tol=1e-13, max_iter=100):
 
 
 def _elem(elem, key):
-    if key not in elem or elem[key] is None:
-        raise ValueError("orbital_elements is missing %r" % key)
-    return finite(elem[key], "orbital_elements." + key)
+    for name in ELEMENT_ALIASES.get(key, (key,)):
+        if elem.get(name) is not None:
+            return finite(elem[name], "orbital_elements." + name)
+    raise ValueError("orbital_elements is missing %r (tried %s)"
+                     % (key, ELEMENT_ALIASES.get(key, (key,))))
 
 
-def elements_state(elem, t_hours, mu=None):
+def _semi_major_km(elem, heliocentric):
+    """a in km. The catalog's short key "a" is AU in the Sun frame, km
+    elsewhere; the explicit semi_major_axis_km key is always km."""
+    a = positive(_elem(elem, "semi_major_axis_km"), "a")
+    if elem.get("semi_major_axis_km") is None and heliocentric:
+        a *= AU_KM
+    return a
+
+
+def elements_state(elem, t_hours, mu=None, heliocentric=False):
     """(r_km, v_km_s) at sim time t_hours, in the node's parent frame.
 
-    elem : a catalog orbital_elements dict (see ELEMENT_KEYS).
-    mu   : only used when orbital_period_hours is missing/None, to derive
+    elem : a catalog orbital_elements dict (live names or ELEMENT_KEYS).
+    heliocentric : the node's parent is the Sun, so the catalog's `a` is AU.
+    mu   : only used when the period is missing, to derive
            T = 2 pi sqrt(a^3/mu). Otherwise the catalog period is used for the
            mean motion n = 2 pi / T, as the sim does, even if it disagrees
-           with sqrt(mu/a^3).
+           with sqrt(mu/a^3). A period of 0 means a static node (M = M0).
 
     Position is exactly the /docs/physics cookbook formula
     (kepler_position_km). Velocity is its analytic time derivative:
@@ -119,7 +145,7 @@ def elements_state(elem, t_hours, mu=None):
     if not isinstance(elem, dict):
         raise ValueError("orbital_elements must be a dict, got %r" % (elem,))
     t_hours = finite(t_hours, "t_hours")
-    a = positive(_elem(elem, "semi_major_axis_km"), "semi_major_axis_km")
+    a = _semi_major_km(elem, heliocentric)
     ecc = _elem(elem, "eccentricity")
     if not 0.0 <= ecc < 1.0:
         raise ValueError("eccentricity must be in [0, 1), got %r" % ecc)
@@ -127,23 +153,26 @@ def elements_state(elem, t_hours, mu=None):
     raan = math.radians(_elem(elem, "lon_asc_node_deg"))
     argp = math.radians(_elem(elem, "arg_periapsis_deg"))
     m0 = math.radians(_elem(elem, "mean_anomaly_epoch_deg"))
-    if elem.get("orbital_period_hours") is not None:
-        period_h = positive(elem["orbital_period_hours"],
-                            "orbital_elements.orbital_period_hours")
-    elif mu is not None:
-        mu = positive(mu, "mu")
-        period_h = 2.0 * math.pi * math.sqrt(a ** 3 / mu) / 3600.0
-    else:
-        raise ValueError("orbital_elements has no orbital_period_hours; pass "
-                         "mu to derive it")
-
-    m = m0 + 2.0 * math.pi * (t_hours / period_h)
+    period = None
+    for name in ELEMENT_ALIASES["orbital_period_hours"]:
+        if elem.get(name) is not None:
+            period = finite(elem[name], "orbital_elements." + name)
+            break
+    if period is None:
+        if mu is None:
+            raise ValueError("orbital_elements has no period; pass mu to "
+                             "derive it")
+        period = 2.0 * math.pi * math.sqrt(a ** 3 / positive(mu, "mu")) / 3600.0
+    if period < 0:
+        raise ValueError("period must be >= 0, got %r" % period)
+    static = period == 0.0
+    m = m0 if static else m0 + 2.0 * math.pi * (t_hours / period)
     E = solve_kepler_E(m, ecc)
     cE, sE = math.cos(E), math.sin(E)
     b = a * math.sqrt(max(0.0, 1.0 - ecc * ecc))
     x_p = a * (cE - ecc)
     y_p = b * sE
-    n = 2.0 * math.pi / (period_h * 3600.0)        # rad/s
+    n = 0.0 if static else 2.0 * math.pi / (period * 3600.0)   # rad/s
     Edot = n / (1.0 - ecc * cE)
     vx_p = -a * sE * Edot
     vy_p = b * cE * Edot
@@ -235,7 +264,15 @@ def node_chain(catalog_nodes, node_id, parents=None):
         if p is None:
             return chain
         pid = _resolve(index, p)
-        if pid is None:
+        if _norm_name(p) == "sun":
+            # "sun" as a frame is the Sun's centre (the origin), even though
+            # the live catalog also has a *node* called "sun" (a solar array
+            # at 0.22 AU, itself parented to the Sun frame).
+            pid = None
+        if pid is None or pid == nid:
+            # unknown frame, or a self-parent (the live catalog's `earth`,
+            # `moon` and `sun` nodes name their own body): the frame is the
+            # root of this chain and its centre is the origin.
             chain.append(p)
             return chain
         if pid in chain:
@@ -285,7 +322,9 @@ def node_state(catalog_nodes, node_id, tick=None, t_hours=None, parents=None,
         if mus is not None:
             p = chain[chain.index(c) + 1]
             mu = mus.get(p, mus.get(c))
-        dr, dv = elements_state(elem, th, mu=mu)
+        parent = chain[chain.index(c) + 1]
+        dr, dv = elements_state(elem, th, mu=mu,
+                                heliocentric=_norm_name(parent) == "sun")
         r, v = add(r, dr), add(v, dv)
     return r, v
 

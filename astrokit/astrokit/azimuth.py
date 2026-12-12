@@ -182,7 +182,11 @@ def corridor_azimuth(lat_deg, min_az_deg, max_az_deg, inc_deg, alt_km=400.0,
         vr = v_rot_ms(lat_deg, az)
         cost = dvp - vr
         if best is None or cost < best["cost_ms"] - 1e-12:
-            best = {"az_deg": az % 360.0, "inc_achieved_deg": inc_a,
+            best = {"az_deg": az % 360.0,
+                    # same heading written inside the literal [min, max]
+                    # (e.g. -10 for a [-25, 95] corridor instead of 350)
+                    "az_in_corridor_deg": az,
+                    "inc_achieved_deg": inc_a,
                     "v_rot_ms": vr, "dv_plane_ms": dvp, "cost_ms": cost,
                     "node": node}
     if best["node"] is None:
