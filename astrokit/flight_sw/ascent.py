@@ -52,7 +52,10 @@ PITCH_MAX = 25.0
 # S2 pitch schedule: seconds since stage separation -> pitch, deg (twin nominal
 # for bp-37389: S1 300 t, S2 60 t, 10 t payload; see tools/gen_s2_schedule.py)
 S2_T = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0, 230.0]
-S2_P = [-34.81, -30.08, -27.29, -24.71, -22.29, -20.04, -17.94, -15.99, -14.19, -12.53, -11.01, -9.64, -8.40, -7.30, -6.34, -5.51, -4.81, -4.24, -3.80, -3.49, -3.29, -3.21, -3.21, -3.21]
+S2_P = [-35.00, -34.12, -30.75, -27.66, -24.78, -22.12, -19.66, -17.38, -15.28, -13.35, -11.58, -9.99, -8.55, -7.27, -6.14, -5.17, -4.35, -3.67, -3.15, -2.77, -2.52, -2.41, -2.41, -2.41]
+S2_V = [1968, 1824, 1684, 1548, 1418, 1294, 1175, 1061, 953, 851, 754, 662, 577, 496, 422, 353, 290, 232, 181, 135, 94, 60, 30, 7]
+KR_TRIM = 0.06         # deg of pitch per m/s of radial-speed error vs the table
+TRIM_MAX = 12.0         # deg, trim limit
 Q_SOFT = 0.70           # start throttling at this fraction of max Q
 AOA_Q_FRAC = 0.22       # keep Q * sin(aoa) below this fraction of max Q
 G_MAX = 11.5            # g, axial-load target (RUD at 13 g)
@@ -81,18 +84,18 @@ def apsides(telem):
     return [a * (1.0 + e) - rb, a * (1.0 - e) - rb, e]
 
 
-def s2_pitch(ts):
-    """Open-loop upper-stage pitch (deg), piecewise linear in S2_T / S2_P."""
+def s2_interp(tab, ts):
+    """Piecewise-linear value of table `tab` (same grid as S2_T) at ts seconds."""
     n = len(S2_T)
     if ts <= S2_T[0]:
-        return S2_P[0]
+        return tab[0]
     i = 1
     while i < n:
         if ts <= S2_T[i]:
             f = (ts - S2_T[i - 1]) / (S2_T[i] - S2_T[i - 1])
-            return S2_P[i - 1] + (S2_P[i] - S2_P[i - 1]) * f
+            return tab[i - 1] + (tab[i] - tab[i - 1]) * f
         i = i + 1
-    return S2_P[n - 1]
+    return tab[n - 1]
 
 
 def step(telem, mem):
@@ -185,7 +188,10 @@ def step(telem, mem):
         if mem.get("t_sep", -1.0) < 0.0:
             pitch = clamp(fpa, PITCH_MIN, PITCH_MAX)    # never saw a separation
         else:
-            pitch = s2_pitch(telem["t"] - mem["t_sep"] - 0.5)
+            ts = telem["t"] - mem["t_sep"] - 0.5
+            pitch = s2_interp(S2_P, ts)
+            # trim: climbing too slowly -> pitch up, too fast -> down (vr only)
+            pitch = pitch + clamp(KR_TRIM * (s2_interp(S2_V, ts) - vr), -TRIM_MAX, TRIM_MAX)
         pitch = clamp(pitch, PITCH_MIN, PITCH_MAX)
     pitch = clamp(pitch, -90.0, 90.0)
     if guide:
