@@ -104,3 +104,28 @@ Only `gate.py`'s `ActionGate` sends actions to the sim (`DirectGate` by default)
 ## DSN metering guard (issue #16)
 
 `/v1/company/state` (and `/telemetry?compact=0`) is free once per 32 ticks; compact `/v1/company/telemetry` twice per 16 ticks; beyond that each pull bills DSN overage. Every metered pull is charged against `dsn_budget` (table `dsn_budget(kind, tick, n)` + `dsn_clock`) in the ledger DB (Postgres in Azure, SQLite locally) **before** it is sent, atomically, over a sliding window, so restarts, crash loops and parallel processes share one allowance. It fails closed: unknown tick (call `whoami` or run the stream first) or an unreachable budget DB refuses the call ($0 spent). Windows are configurable via `SPACERACE_{FULL,COMPACT}_{PER_WINDOW,WINDOW_TICKS}`. astrokit's client uses the same table through `SPACERACE_DSN_BUDGET_DB` (set both to one SQLite file to share locally). In live play agents read `/query/*` (see AGENTS.md), not MCP.
+
+### Strategy worker (issue 6)
+
+The existing supervisor reads SWARM_MODE. Default off. Shadow ranks proposals and records decisions without creating swarm missions. Live can create a one-step mission. The existing control loop still processes other team directives in all modes. Do not launch a second supervisor on the shared ledger for a shadow test.
+
+For an offline replay from ground-segment with the existing requirements installed, run
+```sh
+python -m pytest -q -s tests/test_orchestrator.py
+```
+The provider is mocked. SWARM_TEST_PG_URL enables the PostgreSQL replay only on an empty disposable database. Never point tests at the Azure database.
+
+For eventual shadow use, set ANTHROPIC_API_KEY and SWARM_CONFIG to the path of a protected JSON file. The keys are
+
+- `rates` — four verified USD prices per million tokens in order of ordinary input, output, five-minute cache writes, cache reads. No assumed prices.
+- `cap_usd` — worker lifetime allowance in this ledger. `external_usd` — known Claude spend outside this worker, refreshed by the operator. Both limits apply. Unknown charges retain the estimate. Alerts are log events at 50% and 80% of the shared $500. An external account cap remains necessary.
+- `static_specs` — stable public strategy rules for the cached prompt. Keep changing telemetry out. Check the provider's actual cache_read_input_tokens. Zero reads do not demonstrate a hit.
+- `proposals` — up to 16 reviewed entries. See Proposal in ground_segment/orchestrator.py and candidate() in tests/test_orchestrator.py. Use a unique id, epoch, trigger, expires_tick, maximum simulated cost in max_cost_usd, optional revenue_usd, and a MissionEngine spec with one step and no automatic retry under a new key. Bind crash and rfp to source_seq. Trusted operators supply the actual commands and price bounds. Reload on configuration changes. The model chooses an ID or WAIT.
+
+To pause new action batches and strategy calls, run the following from ground-segment with the same ledger settings as the supervisor. Check the reported flag. Existing in-flight requests cannot be recalled. Recording continues. Use resume only after checking outstanding orders.
+```sh
+PYTHONPATH=.:../astrokit python -m ground_segment.gate stop
+PYTHONPATH=.:../astrokit python -m ground_segment.gate resume
+```
+
+Use only one active supervisor. A local lock cannot prevent overlapping Azure revisions. Do not enable live mode until independent review concerns in ../docs/swarm-review.md are resolved. Shadow uses the Claude API when eligible proposals exist.

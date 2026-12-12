@@ -9,7 +9,7 @@ from typing import Any
 from .client import SpaceRaceAPIError, SpaceRaceClient
 from .config import Settings
 from .db import GroundStore
-from .gate import ActionGate, DirectGate
+from .gate import ActionGate, DirectGate, allow_dispatch
 from .log import log_event
 from .missions import MissionEngine
 
@@ -35,6 +35,7 @@ class ControlLoop:
         gate: ActionGate | None = None,
         missions: MissionEngine | None = None,
     ) -> None:
+        self.swarm_live = False
         self.settings = settings
         self.store = store
         self.client = client
@@ -98,12 +99,18 @@ class ControlLoop:
 
         for directive in pending:
             idem_key = str(directive["idempotency_key"])
+            if directive["mission_id"].startswith("swarm-") and not self.swarm_live:
+                held += 1
+                continue
             ready, reason = self.is_directive_ready(directive, telemetry)
             if not ready:
                 held += 1
                 continue
 
             try:
+                if not allow_dispatch(self.store, directive):
+                    held += 1
+                    continue
                 res = await self.gate.submit(
                     idempotency_key=idem_key,
                     actions=directive["actions"],

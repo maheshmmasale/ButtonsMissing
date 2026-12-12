@@ -13,6 +13,7 @@ from .control_loop import ControlLoop, ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState, StreamIngestor
 from .log import log_event
+from .orchestrator import configured
 
 
 async def run_supervisor() -> None:
@@ -54,13 +55,22 @@ async def run_supervisor() -> None:
     ingestor_task = asyncio.create_task(ingestor.run_forever(stop_event))
     control_task = asyncio.create_task(control_loop.run_forever(stop_event))
 
+    tasks = [ingestor_task, control_task]
+    try:
+        worker = configured(control_loop.missions, settings)
+        if worker:
+            control_loop.swarm_live = worker.live
+            tasks.append(asyncio.create_task(worker.run()))
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        log_event("swarm", "disabled", level="error", error=type(exc).__name__)
+
     try:
         await http_server.serve()
     finally:
         stop_event.set()
-        ingestor_task.cancel()
-        control_task.cancel()
-        await asyncio.gather(ingestor_task, control_task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await client.aclose()
         store.close()
         log_event("supervisor", "stopped")
