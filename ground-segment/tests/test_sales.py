@@ -9,6 +9,23 @@ from ground_segment.sales import cycle
 @pytest.fixture
 def scenario():
     data: dict = {
+        "/v1/leaderboard": {
+            "tick": 50,
+            "leaderboard": [
+                {
+                    "rank": 44,
+                    "score": {
+                        "company_id": "co-1",
+                        "net_economic_value": 100,
+                        "contracts_completed": 0,
+                    },
+                },
+                {
+                    "rank": 40,
+                    "score": {"company_id": "co-4", "net_economic_value": 140},
+                },
+            ],
+        },
         "/status": {
             "last_tick": 50,
             "company_id": "co-1",
@@ -31,9 +48,9 @@ def scenario():
         },
         "/v1/p2p/contracts": {"tick": 50, "contracts": []},
         "/directives": {"directives": []},
-        "/v1/comms": {
+        "/v1/company/events": {
             "tick": 50,
-            "messages": [
+            "comms": [
                 {
                     "sender_id": "co-2",
                     "recipient_id": None,
@@ -64,8 +81,8 @@ def scenario():
         httpx.Client(base_url="https://market", transport=transport) as market,
     ):
 
-        def run(live=True):
-            return cycle(gate, market, "lst-1", "gnc-3", live)
+        def run(live=True, **kwargs):
+            return cycle(gate, market, "lst-1", "gnc-3", live, **kwargs)
 
         yield data, posts, run
 
@@ -77,7 +94,7 @@ def test_campaign(scenario):
     run()
     run()
     run()
-    assert [p["recipient_id"] for p in posts] == [None, "co-2"]
+    assert [p["recipient_id"] for p in posts] == ["co-2", None]
     assert "Looking for" not in posts[-1]["body"]
 
 
@@ -95,8 +112,8 @@ def test_campaign(scenario):
 )
 def test_skip(scenario, change):
     data, posts, run = scenario
+    data["/v1/company/events"]["comms"][0].update(change)
     run()
-    data["/v1/comms"]["messages"][0].update(change)
     run()
     assert len(posts) == 1
 
@@ -115,4 +132,60 @@ def test_pause(scenario, path, change):
     data, posts, run = scenario
     data[path].update(change)
     assert run().startswith("paused")
+    assert not posts
+
+
+@pytest.fixture
+def products(scenario):
+    data, posts, run = scenario
+    data["/directives"]["directives"].append({"idempotency_key": "sales-lst-1-public"})
+    data["/v1/p2p/listings"]["listings"].append(
+        {
+            "id": "lst-2",
+            "company_id": "co-1",
+            "unit_price": 25000,
+            "capacity": 20,
+            "service_kind": "software_license",
+            "description": "Base survival (step_site edge-38545):",
+        }
+    )
+    data["/v1/company/events"]["comms"][0].update(
+        body="Need debris protection", recipient_id="co-1"
+    )
+    return data, posts, run
+
+
+def test_survival(products):
+    data, posts, run = products
+    opts = {"survival": ("lst-2", "edge-38545")}
+    preview = run(False, **opts)
+    assert "gap40=40" in preview and "$25,000" in preview and not posts
+    run(**opts)
+    data["/v1/company/events"]["comms"][0]["body"] = "Need ascent"
+    run(**opts)
+    run(**opts)
+    assert [p["recipient_id"] for p in posts] == ["co-2", None]
+    assert all("edge-38545" in p["body"] and "4/4" in p["body"] for p in posts)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"capacity": 0},
+        {"company_id": "co-2"},
+        {"description": "edge-385450"},
+        {"unit_price": 0},
+    ],
+)
+def test_invalid_offer(products, change):
+    data, posts, run = products
+    data["/v1/p2p/listings"]["listings"][1].update(change)
+    run(survival=("lst-2", "edge-38545"))
+    assert not posts
+
+
+def test_no_claim_for_other_program(products):
+    data, posts, run = products
+    data["/v1/p2p/listings"]["listings"][1]["description"] = "edge-4"
+    run(survival=("lst-2", "edge-4"))
     assert not posts

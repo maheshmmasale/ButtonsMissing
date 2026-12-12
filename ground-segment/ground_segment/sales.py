@@ -1,4 +1,4 @@
-"""One public offer and one reply per interested company. Dry run by default."""
+"""One public offer per product and one reply per interested company. Dry run by default."""
 
 import os
 import re
@@ -6,12 +6,19 @@ import time
 
 import httpx
 
+# Qualification evidence applies only to this exact program (issues 45 and 108).
+QUALIFIED_SURVIVAL = "edge-38545"
 POLL_SECONDS = 30
 FRESH_TICKS = 32
 REQUEST = re.compile(
-    r"\b(?:need|seeking|buying|looking for|want to buy|wtb)\b.{0,55}\b(?:ascent|autopilot|gnc)\b",
+    r"\b(?:need|seeking|buying|looking for|want to buy|wtb|interested in|how (?:do i|to) buy)\b",
     re.IGNORECASE,
 )
+SURVIVAL = re.compile(
+    r"\b(?:survival|step_site|debris|fdir|coolant|site autonomy|edge-\d+)\b",
+    re.IGNORECASE,
+)
+ASCENT = re.compile(r"\b(?:ascent|gnc|mk-i|autopilot)\b", re.IGNORECASE)
 DECLINE = re.compile(r"\b(?:no|not|don't|stop|selling|offering|sell)\b", re.IGNORECASE)
 
 
@@ -21,7 +28,24 @@ def read(client, path):
     return response.json()
 
 
-def cycle(gate, market, listing, program, live=False):
+def standings(board, company, tick):
+    if abs(board["tick"] - tick) > 3:
+        return "rank=stale"
+    scores = {
+        row["rank"]: row["score"]["net_economic_value"] for row in board["leaderboard"]
+    }
+    own = next(
+        row for row in board["leaderboard"] if row["score"]["company_id"] == company
+    )
+    rank = own["rank"]
+    value = scores[rank]
+    gaps = " ".join(
+        f"gap{n}={max(0, scores[n] - value):.0f}" for n in (40, 10) if n in scores
+    )
+    return f"rank={rank}/{len(scores)} value={value:.0f} {gaps} completed={own['score']['contracts_completed']}"
+
+
+def cycle(gate, market, listing, program, live=False, *, survival=None):
     status = read(gate, "/status")
     tick = status["last_tick"]
     company = status["company_id"]
@@ -32,62 +56,105 @@ def cycle(gate, market, listing, program, live=False):
     ):
         return "paused: ground segment offline"
     book = read(market, "/v1/p2p/listings")
-    offer = next((x for x in book["listings"] if x["id"] == listing), None)
-    if not (
-        offer
-        and offer["company_id"] == company
-        and offer["capacity"] == 1
-        and offer["service_kind"] == "software_license"
-        and program in offer["description"].replace(".", " ").split()
-        and abs(book["tick"] - tick) <= 3
-    ):
+    if abs(book["tick"] - tick) > 3:
+        return "paused: stale listings"
+    products = {"ascent": (listing, program)}
+    if survival and survival[1] == QUALIFIED_SURVIVAL:
+        products["survival"] = survival
+    offers = {}
+    for label, (lid, pid) in products.items():
+        offer = next((x for x in book["listings"] if x["id"] == lid), None)
+        if (
+            offer
+            and offer["company_id"] == company
+            and offer["capacity"] >= 1
+            and offer["service_kind"] == "software_license"
+            and offer["unit_price"] > 0
+            and re.search(r"\b" + re.escape(pid) + r"\b", offer["description"])
+        ):
+            offers[label] = offer
+    if not offers:
         return "paused: check listing"
+    rank = standings(read(market, "/v1/leaderboard"), company, tick)
     contracts = read(market, "/v1/p2p/contracts")
     if contracts["contracts"] != [] or abs(contracts["tick"] - tick) > 3:
-        return f"paused: human review required, contracts={len(contracts['contracts'])}"
+        return f"paused: {rank} human review required, contracts={len(contracts['contracts'])}"
     history = read(gate, "/directives?limit=500")["directives"]
     if len(history) >= 500:
         return "paused: incomplete history"
-    prefix = f"sales-{listing}-"
-    sent = {x["idempotency_key"] for x in history}
+    sent = {
+        x["idempotency_key"]
+        for x in history
+        if x["idempotency_key"].startswith("sales-")
+    }
+    feed = read(market, "/v1/company/events")
+    if abs(feed["tick"] - tick) > 3:
+        return "paused: stale feed"
+    chosen = None
     target = None
-    if prefix + "public" in sent:
-        feed = read(market, "/v1/comms")
-        if abs(feed["tick"] - tick) > 3:
-            return "paused: stale feed"
-        for msg in sorted(feed["messages"], key=lambda m: m["tick"], reverse=True):
-            sender = msg["sender_id"]
-            if (
-                sender != company
-                and re.fullmatch(r"co-\d+", sender)
-                and prefix + sender not in sent
-                and msg["recipient_id"] is None
-                and 0 <= feed["tick"] - msg["tick"] < FRESH_TICKS
-                and REQUEST.search(msg["body"])
-                and not DECLINE.search(msg["body"])
-            ):
-                target = sender
-                break
-        if target is None:
-            return f"monitoring tick={tick} outreach_directives={sum(k.startswith(prefix) for k in sent)}"
-    key = prefix + (target or "public")
+    seen = set()
+    for msg in sorted(feed["comms"], key=lambda m: m["tick"], reverse=True):
+        sender = msg["sender_id"]
+        if (
+            sender == company
+            or not re.fullmatch(r"co-\d+", sender)
+            or sender in seen
+            or msg["recipient_id"] not in (None, company)
+            or not 0 <= feed["tick"] - msg["tick"] < FRESH_TICKS
+            or any(k.endswith("-" + sender) for k in sent)
+        ):
+            continue
+        seen.add(sender)
+        text = msg["body"]
+        if DECLINE.search(text) or not REQUEST.search(text):
+            continue
+        label = (
+            "survival"
+            if SURVIVAL.search(text)
+            else "ascent"
+            if ASCENT.search(text)
+            else None
+        )
+        if label and label in offers:
+            chosen = label
+            target = sender
+            break
+    if chosen is None:
+        chosen = next(
+            (
+                label
+                for label, x in offers.items()
+                if f"sales-{x['id']}-public" not in sent
+            ),
+            None,
+        )
+    if chosen is None:
+        return f"monitoring tick={tick} {rank} outreach_directives={len(sent)}"
+    offer = offers[chosen]
+    listing, program = products[chosen]
+    key = f"sales-{listing}-{target or 'public'}"
+    pitch = (
+        f"Protect your orbital base. {program} passed 4/4 simulator tests including debris, heat and cryogenic boil-off. No survival guarantee."
+        if chosen == "survival"
+        else f"Starter Mk-I ascent only. See {listing} for flight evidence. No flight guarantee."
+    )
     body = (
-        f"Need help reaching orbit? {offer['description']} "
-        f"${offer['unit_price']:,.0f} for one license. See {listing}. Seller {company} reviews proposals."
+        f"{pitch} ${offer['unit_price']:,.0f}/license ({listing}). "
+        f"Propose software_license {program} to {company} for human review."
     )
     action = {
         "kind": "send_comms",
         "recipient_id": target,
-        "topic": "ascent_license",
+        "topic": f"{chosen}_license",
         "body": body,
     }
     if not live:
-        return f"preview {key} {body}"
+        return f"preview {rank} {key} {body}"
     response = gate.post(
         "/directives", json={"idempotency_key": key, "actions": [action]}
     )
     response.raise_for_status()
-    return f"{key} {response.json()['directive']['status']} tick={tick}"
+    return f"{rank} {key} {response.json()['directive']['status']} tick={tick}"
 
 
 def main():
@@ -107,7 +174,14 @@ def main():
             try:
                 print(
                     cycle(
-                        gate, market, env["SALES_LISTING"], env["SALES_PROGRAM"], live
+                        gate,
+                        market,
+                        env["SALES_LISTING"],
+                        env["SALES_PROGRAM"],
+                        live,
+                        survival=(env["SURVIVAL_LISTING"], env["SURVIVAL_PROGRAM"])
+                        if env.get("SURVIVAL_LISTING")
+                        else None,
                     ),
                     flush=True,
                 )

@@ -47,9 +47,15 @@ By default this previews one cycle. Only SALES_LIVE=1 enables delivery.
 Azure runs this command in the separate sales-agent Container App, one replica,
 no public ingress. To pause, deactivate the active sales-agent revision in Azure Container Apps.
 
-Every 30 seconds the worker checks the current listing and contracts. It queues
-one public offer per listing and replies once per company to matching public
-requests in the last 32 ticks. It does not read private replies. The shared
+Set SURVIVAL_LISTING and SURVIVAL_PROGRAM for the qualified base controller.
+The survival claim is restricted to the program tested in #45 and listed in #108.
+Every 30 seconds the worker checks ownership, availability, price and contracts.
+It logs rank, economic value, gaps to 40th and 10th and company-wide completed
+contracts. These counts do not measure license revenue. Verify settlement separately.
+
+It queues one public offer per configured listing and replies once per company
+across both products to matching public or private requests from the last 32
+ticks in /v1/company/events. It never copies buyer text into the ad. The shared
 gate deduplicates keys across restarts. A queued directive alone does not prove
 delivery. Check receipts and public comms. Any contract pauses outreach,
 including unrelated or historical contracts. Review proposals manually via
@@ -58,3 +64,6 @@ GET /v1/p2p/contracts. Never send an acceptance without Ayush's approval.
 Azure revision sales-agent--b1kvh76 sent public message msg-38535 at tick
 2369. Both the successful receipt and /v1/comms showed the $10,000 listing
 campaign (the message body is in the feed). No contracts at tick 2371.
+
+Revision sales-agent--0000001 sent the focused survival offer at tick 2685.
+Both receipt and public feed confirmed msg-38849 for lst-38609 ($25,000).
