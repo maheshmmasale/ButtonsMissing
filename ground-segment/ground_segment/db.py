@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .log import log_event
+
 
 SCHEMA_STATEMENTS = [
     """
@@ -201,11 +203,23 @@ class GroundStore:
             return sql.replace("?", "%s")
         return sql
 
+    def _drop_legacy_market_table(self, columns: set[str]) -> bool:
+        """An early recorder used market_snapshots(source,tick,captured_at,payload_json). Its shape is
+        incompatible with the ledger schema and CREATE TABLE IF NOT EXISTS would keep it, so drop it."""
+        return "captured_at" in columns and "epoch" not in columns
+
     def init_schema(self) -> None:
         now = _utc_now()
         if self.is_postgres:
             with self._pg_pool.connection() as conn:
                 with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'market_snapshots'"
+                    )
+                    if self._drop_legacy_market_table({r[0] for r in cur.fetchall()}):
+                        log_event("db", "dropping_legacy_market_snapshots", level="warning")
+                        cur.execute("DROP TABLE market_snapshots")
                     for stmt in SCHEMA_STATEMENTS:
                         cur.execute(stmt)
                     cur.execute(
@@ -221,6 +235,10 @@ class GroundStore:
             with self._lock:
                 assert self._sqlite_conn is not None
                 with self._sqlite_conn:
+                    cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(market_snapshots)")}
+                    if self._drop_legacy_market_table(cols):
+                        log_event("db", "dropping_legacy_market_snapshots", level="warning")
+                        self._sqlite_conn.execute("DROP TABLE market_snapshots")
                     for stmt in SCHEMA_STATEMENTS:
                         self._sqlite_conn.execute(stmt)
                     self._sqlite_conn.execute(
@@ -804,6 +822,10 @@ class GroundStore:
         for r in rows:
             r["data"] = json.loads(r.pop("payload_json"))
         return rows
+
+    def market_counts(self) -> dict[str, int]:
+        rows = self._fetchall("SELECT source, COUNT(*) AS cnt FROM market_snapshots GROUP BY source")
+        return {str(r["source"]): int(r["cnt"]) for r in rows}
 
     def query_flights(self, assembly_id: str = "", outcome: str = "", limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))

@@ -20,20 +20,17 @@ def test_history(tmp_path, monkeypatch):
     def respond(req):
         paths.append(req.url.path)
         key = next(k for p, k in SOURCES.values() if req.url.path == "/v1/" + p)
-        return httpx.Response(
-            200,
-            json={
-                "tick": store.get_cursor()["last_tick"],
-                key: {} if key == "macro_economy" else [],
-            },
-        )
+        body = {"tick": store.get_cursor()["last_tick"]}
+        if key is not None:
+            body[key] = {} if key == "macro_economy" else []
+        return httpx.Response(200, json=body)
 
     async def run(patch):
         async with httpx.AsyncClient(
             base_url="https://sim.example.com", transport=httpx.MockTransport(respond)
         ) as http:
             client = SpaceRaceClient(settings, http)
-            ticks = iter(range(10, 30))
+            ticks = iter(range(10, 10 + 2 * 2 * len(SOURCES)))
 
             async def advance(delay):
                 tick = next(ticks, None)
@@ -50,7 +47,9 @@ def test_history(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         asyncio.run(run(patch))
-    assert paths == ["/v1/" + p for p, k in SOURCES.values()] * 2 + ["/v1/market/macro"]
+    order = ["/v1/" + p for p, k in SOURCES.values()]
+    first = 5 % len(order)  # tick 10 -> slot 5
+    assert paths == (order[first:] + order[:first]) * 2 + ["/v1/market/macro"]
     for source in SOURCES:
         rows = store.market_history(source, limit=10)
         assert len(rows) == 2
@@ -65,7 +64,7 @@ def test_history(tmp_path, monkeypatch):
             api.get(url, headers={"X-Internal-Key": "testing"}).json()["snapshots"][0][
                 "tick"
             ]
-            == 20
+            == 28  # macro hits slot 14 (ticks 28-29) of its 7-slot cycle
         )
     store.close()
 
@@ -131,5 +130,6 @@ def test_new_opportunity_triggers_once_and_never_authorizes_dispatch(tmp_path):
     assert result["result"] == "wait" and not store.list_directives()
     assert asyncio.run(worker.step(None, now=3)) is None
     assert market_brief(store, 9)["rfps"]["facts"] == []
-    assert market_brief(store, 12) == {}
+    # freshness window is one full cycle: SLOT_TICKS * len(SOURCES) = 14 ticks
+    assert market_brief(store, 16) == {}
     store.close()

@@ -13,6 +13,9 @@ SOURCES = {
     "listings": ("p2p/listings", "listings"),
     "leaderboard": ("leaderboard", "leaderboard"),
     "comms": ("comms", "messages"),
+    # Audit additions on #26. Payload shape not documented here: only the container is unchecked.
+    "orderbook": ("market/orderbook", None),
+    "contracts": ("p2p/contracts", None),
 }
 SLOT_TICKS = 2
 
@@ -20,7 +23,12 @@ SLOT_TICKS = 2
 async def sample(store, client, epoch, source):
     path, field = SOURCES[source]
     data = await client._request_safe("GET", "/v1/" + path, allow_retry=False)
-    if type(data.get("tick")) is not int or not isinstance(
+    if field is None:  # orderbook/contracts: stamp with the stream tick if the server omits one
+        if not isinstance(data, dict):
+            raise ValueError("unexpected market response")
+        if type(data.get("tick")) is not int:
+            data = {**data, "tick": store.get_cursor()["last_tick"]}
+    elif type(data.get("tick")) is not int or not isinstance(
         data.get(field), dict if source == "macro" else list
     ):
         raise ValueError("unexpected market response")
