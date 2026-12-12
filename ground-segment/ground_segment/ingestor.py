@@ -10,7 +10,7 @@ from typing import Any
 
 import websockets
 
-from .client import SpaceRaceClient
+from .client import SpaceRaceClient, StateBudgetExceeded
 from .config import Settings
 from .db import GroundStore
 from .log import log_event
@@ -115,6 +115,8 @@ class StreamIngestor:
                 try:
                     cold_state = await self.client.get_cold_recovery_state()
                     self.store.set_cache("cold_recovery_state", cold_state)
+                except StateBudgetExceeded as exc:
+                    log_event("ingestor", "cold_recovery_skipped", level="warning", error=str(exc))
                 except Exception as exc:
                     log_event("ingestor", "cold_recovery_failed", level="warning", error=str(exc))
 

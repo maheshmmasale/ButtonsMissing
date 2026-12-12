@@ -34,7 +34,9 @@ from ground_segment.config import Config  # noqa: E402
 from ground_segment.daemon import (Daemon, ExampleOrbitMission,  # noqa: E402
                                    idempotency_key, plan_ascent_azimuth)
 from ground_segment.http_api import (ApiError, PreflightError,  # noqa: E402
-                                     SpaceRaceAPI, azimuth_in_corridor)
+                                     SpaceRaceAPI, StateBudgetExceeded,
+                                     azimuth_in_corridor,
+                                     is_full_state_request)
 from ground_segment.ingestor import Ingestor  # noqa: E402
 from ground_segment.store import Store  # noqa: E402
 
@@ -193,6 +195,7 @@ class FakeState:
         self.fail_actions_n = 0       # respond 503 to the next N posts
         self.stand_posts = []
         self.stand_status = 200
+        self.state_status = 200       # GET /v1/company/state response
 
     def wait_backfills(self, n, timeout=10.0):
         """Block the scenario until the client made n backfill requests (so
@@ -329,6 +332,12 @@ def make_handler(state):
                                         "queued": 0 if dup else
                                         len(body["actions"]),
                                         "deduplicated": dup})
+            if u.path in ("/v1/company/state", "/v1/company/telemetry"):
+                if state.state_status != 200:
+                    return self._send(state.state_status,
+                                      {"error": "unavailable"},
+                                      {"Retry-After": "0"})
+                return self._send(200, {"tick": 12, "cash_usd": 4e6})
             if u.path == "/v1/company/test-stand/flight" and method == "POST":
                 state.stand_posts.append(body)
                 if state.stand_status != 200:
@@ -654,6 +663,54 @@ def test_catalog_cache_and_public_endpoints():
         assert api.event()["retention_window_ticks"] == 16
         paths = [r[1] for r in st.requests]
         assert paths.count("/v1/catalog") == 1
+
+
+def test_full_state_pull_is_capped_and_never_retried():
+    assert is_full_state_request("/v1/company/state")
+    assert is_full_state_request("/v1/company/telemetry", {"compact": "0"})
+    assert is_full_state_request("/v1/company/telemetry", {"compact": 0})
+    assert not is_full_state_request("/v1/company/telemetry")
+    assert not is_full_state_request("/v1/company/telemetry", {"compact": 1})
+    assert not is_full_state_request("/v1/company/whoami")
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        api = SpaceRaceAPI(make_config(url, tmp))
+        assert api.cold_snapshot("full")[1]["cash_usd"] == 4e6
+        n = len(st.requests)
+        # a polling loop is refused locally: no request, $0
+        for refused in (lambda: api.cold_snapshot("full"),
+                        lambda: api.request("GET", "/v1/company/state"),
+                        lambda: api.request("GET", "/v1/company/telemetry",
+                                            query={"compact": 0})):
+            try:
+                refused()
+            except StateBudgetExceeded:
+                continue
+            raise AssertionError("full-state pull not refused")
+        assert len(st.requests) == n and api.full_state_calls == 1
+        # compact telemetry is not counted against the full-state cap
+        api.cold_snapshot("compact")
+        assert len(st.requests) == n + 1
+        # a 503 on a metered pull is not retried (it may be billed)
+        api2 = SpaceRaceAPI(make_config(url, tmp, max_full_state_calls=2))
+        st.state_status = 503
+        try:
+            api2.cold_snapshot("full")
+        except ApiError as exc:
+            assert exc.status == 503
+        else:
+            raise AssertionError("expected 503")
+        assert len(st.company_requests("/v1/company/state")) == 2
+        assert api2.full_state_calls == 1
+
+
+def test_cold_resync_survives_spent_state_budget():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        cfg = make_config(url, tmp, cold_resync="full",
+                          max_full_state_calls=0)
+        ing = Ingestor(cfg, store=Store(cfg.db_path))
+        ing._cold_resync("epoch_reset")          # logs, does not raise
+        assert st.company_requests("/v1/company/state") == []
+        ing.store.close()
 
 
 def _stand_api(tmp, url):

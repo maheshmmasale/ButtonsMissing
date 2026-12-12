@@ -10,7 +10,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from ground_segment.api import create_app
-from ground_segment.client import SpaceRaceClient
+from ground_segment.client import SpaceRaceClient, StateBudgetExceeded, is_full_state_request
 from ground_segment.config import Settings
 from ground_segment.control_loop import ControlLoop, ControlLoopRuntimeState
 from ground_segment.db import GroundStore
@@ -229,6 +229,51 @@ def test_ingestor_epoch_reset_and_lag_backfill(tmp_path: Path) -> None:
         assert cursor["company_id"] == "co_01"
     finally:
         store.close()
+
+
+def test_full_state_pull_is_capped_and_never_retried() -> None:
+    assert is_full_state_request("/v1/company/state")
+    assert is_full_state_request("/v1/company/telemetry", {"compact": 0})
+    assert not is_full_state_request("/v1/company/telemetry")
+    assert not is_full_state_request("/v1/company/whoami")
+    calls: list[str] = []
+    status = {"code": 200}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(status["code"], json={"tick": 5, "cash_usd": 4e6}, headers={"Retry-After": "0"})
+
+    async def _run() -> None:
+        settings = _make_settings()
+        mock_http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
+        client = SpaceRaceClient(settings, http_client=mock_http)
+        assert (await client.get_cold_recovery_state())["cash_usd"] == 4e6
+        # A polling loop is refused locally: no request goes out, $0 spent.
+        for _ in range(5):
+            try:
+                await client.get_cold_recovery_state()
+            except StateBudgetExceeded:
+                continue
+            raise AssertionError("full-state pull not refused")
+        try:
+            await client._request_safe("GET", "/v1/company/telemetry", params={"compact": 0})
+        except StateBudgetExceeded:
+            pass
+        else:
+            raise AssertionError("telemetry?compact=0 not refused")
+        assert calls == ["/v1/company/state"]
+
+        # A 503 on a metered pull is not retried (it may be billed).
+        status["code"] = 503
+        client2 = SpaceRaceClient(_make_settings(), http_client=mock_http)
+        try:
+            await client2.get_cold_recovery_state()
+        except Exception:
+            pass
+        assert calls == ["/v1/company/state"] * 2
+        await mock_http.aclose()
+
+    asyncio.run(_run())
 
 
 def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:

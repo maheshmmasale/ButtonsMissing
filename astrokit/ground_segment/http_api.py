@@ -4,7 +4,9 @@ Endpoints, headers and fields are from /docs/protocol (ICD), /docs/actions
 and /docs/flight-vm. Retry policy follows ICD section 2: GETs, ws-ticket
 minting and keyed action batches are retried on 429/502/503/504/connection
 reset with 0.35 -> 0.8 -> 1.6 s backoff (Retry-After honoured); unkeyed
-action batches and the metered test stands are NEVER retried.
+action batches, the metered test stands and full-state pulls are NEVER
+retried. Full-state pulls are also capped per process
+(Config.max_full_state_calls) so no loop can drain cash on DSN overage.
 """
 import gzip
 import http.client
@@ -29,6 +31,21 @@ RETRY_STATUSES = (429, 502, 503, 504)
 FLIGHT_PHASES = ("ascent", "booster_landing", "powered_descent",
                  "atmospheric_reentry", "orbital_docking")
 FLIGHT_STAND_FEE_USD = 2000
+FULL_STATE_PATH = "/v1/company/state"
+TELEMETRY_PATH = "/v1/company/telemetry"
+
+
+def is_full_state_request(path, query=None):
+    """True for the $2.5k-$25k metered full snapshot: /v1/company/state or
+    its alias /v1/company/telemetry?compact=0 (/docs/protocol 3)."""
+    path = urllib.parse.urlsplit(path).path.rstrip("/")
+    if path == FULL_STATE_PATH:
+        return True
+    if path == TELEMETRY_PATH and query:
+        compact = query.get("compact")
+        return compact is not None and str(compact).strip().lower() in (
+            "0", "false", "no", "off")
+    return False
 
 
 class ApiError(Exception):
@@ -47,6 +64,11 @@ class PreflightError(ValueError):
         super().__init__(message + ("".join("\n  - " + p for p in problems)
                                     if problems else ""))
         self.problems = list(problems)
+
+
+class StateBudgetExceeded(PreflightError):
+    """A full-state pull was refused locally: the per-process cap
+    (Config.max_full_state_calls) is spent. Read the stream instead."""
 
 
 _lint_mod = None
@@ -103,6 +125,7 @@ class SpaceRaceAPI:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
         self.sleep = time.sleep
+        self.full_state_calls = 0
 
     # ---------------------------------------------------------- transport
     def _url(self, path, query=None):
@@ -141,6 +164,9 @@ class SpaceRaceAPI:
         defaults to True for GET and False otherwise."""
         if retry is None:
             retry = method == "GET"
+        if is_full_state_request(path, query):
+            self._charge_full_state(path)
+            retry = False   # a retried 5xx may be billed twice
         data = json.dumps(body).encode("utf-8") if body is not None else None
         url = self._url(path, query)
         delays = list(self.config.http_retry_delays_s) if retry else []
@@ -179,6 +205,21 @@ class SpaceRaceAPI:
                     attempt += 1
                     continue
                 raise
+
+    def _charge_full_state(self, path):
+        cap = self.config.max_full_state_calls
+        if self.full_state_calls >= cap:
+            log.warning("refusing full-state pull %s: %d/%d used this "
+                        "session (overage $2.5k-$25k each); use the stream",
+                        path, self.full_state_calls, cap)
+            raise StateBudgetExceeded(
+                "full-state pull cap reached (%d/%d); read cash/inventory "
+                "from WS /ws/company/stream or raise "
+                "SPACERACE_MAX_FULL_STATE" % (self.full_state_calls, cap))
+        # counted before sending: a request that errors may still be billed
+        self.full_state_calls += 1
+        log.info("full-state pull %s (%d/%d this session)", path,
+                 self.full_state_calls, cap)
 
     # -------------------------------------------------- public / discovery
     def health(self):

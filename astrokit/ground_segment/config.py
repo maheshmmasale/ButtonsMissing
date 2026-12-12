@@ -67,6 +67,11 @@ class Config:
     # "compact" (GET /v1/company/telemetry, 2 free / 16 ticks) or "full"
     # (GET /v1/company/state, 1 free / 32 ticks, then metered $2.5k-$25k).
     cold_resync: str = "off"
+    # Hard cap on full-state pulls (GET /v1/company/state or
+    # /v1/company/telemetry?compact=0) per process. The free quota is 1 per
+    # 32 ticks; beyond it each pull bills $2.5k-$25k of DSN overage
+    # (/docs/protocol 3). Calls past the cap are refused locally ($0).
+    max_full_state_calls: int = 1
 
     # --- daemon ----------------------------------------------------------
     tick_period_s: float = 1.0               # ~1 s/tick (SKILL.md)
@@ -82,6 +87,8 @@ class Config:
             raise ValueError("auth_scheme must be 'bearer' or 'x-api-key'")
         if self.cold_resync not in ("off", "compact", "full"):
             raise ValueError("cold_resync must be off|compact|full")
+        if self.max_full_state_calls < 0:
+            raise ValueError("max_full_state_calls must be >= 0")
         if not 1 <= self.backfill_limit <= 1000:
             raise ValueError("backfill_limit must be in 1..1000")
 
@@ -98,6 +105,7 @@ class Config:
             http_timeout_s=_env_float("SPACERACE_HTTP_TIMEOUT", 15.0),
             backfill_on_seq_gap=_env_bool("SPACERACE_BACKFILL_ON_GAP", True),
             cold_resync=os.environ.get("SPACERACE_COLD_RESYNC", "off"),
+            max_full_state_calls=_env_int("SPACERACE_MAX_FULL_STATE", 1),
             tick_period_s=_env_float("SPACERACE_TICK_PERIOD", 1.0),
             home_spaceport_id=os.environ.get("SPACERACE_HOME_SPACEPORT", ""),
             idempotency_key_max_len=_env_int("SPACERACE_IDEM_KEY_MAX_LEN", 64),
