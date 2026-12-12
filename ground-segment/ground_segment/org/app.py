@@ -76,8 +76,8 @@ async def run() -> None:
     org = OrgStore(ledger)
     guidance.init(org)
     # one-off tidy: close follow-up tasks that were only about other overdue notices
-    ledger._execute("UPDATE org_tasks SET status='done' WHERE status='open' AND task_id LIKE 'att:task_overdue%'")
-    ledger._execute("UPDATE org_attention SET status='handled' WHERE status='open' AND item_id LIKE 'task_overdue:att:%'")
+    ledger._execute("UPDATE org_tasks SET status='done' WHERE status='open' AND task_id LIKE ?", ("att:task_overdue%",))
+    ledger._execute("UPDATE org_attention SET status='handled' WHERE status='open' AND item_id LIKE ?", ("task_overdue:att:%",))
     company = Company(org)
     executor = execute.Executor.from_env(org)
     driver = LaunchDriver(org, ledger, os.getenv("GROUND_SEGMENT_URL", ""), os.getenv("GROUND_SEGMENT_KEY", ""),
