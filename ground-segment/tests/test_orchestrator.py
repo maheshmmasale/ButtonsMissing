@@ -463,3 +463,23 @@ def test_assembly_required_even_without_link():
     assert not ControlLoop.is_directive_ready(
         {"require_assembly_id": "missing"}, {"assemblies": []}
     )[0]
+
+
+def test_resources_do_not_freeze_unrelated_repayment(world):
+    step(worker(world))
+    world._execute("UPDATE missions SET status='BLOCKED'")
+    spec = {
+        "steps": [{"name": "repay", "actions": [{"kind": "repay_credit", "amount": 5}]}]
+    }
+    w = worker(world, id="repay", spec=spec)
+    w.model.choose.return_value = Decision(choice="repay", reason="progress")
+    assert step(w, 62)["result"] == "enqueued"
+
+
+def test_human_order_conflict(world):
+    world.enqueue_directive(
+        idempotency_key="other", actions=candidate().spec["steps"][0]["actions"]
+    )
+    w = worker(world)
+    assert step(w) is None
+    w.model.choose.assert_not_awaited()

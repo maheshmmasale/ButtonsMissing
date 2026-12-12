@@ -318,8 +318,7 @@ class Trader:
                 {
                     "name": "repay",
                     "actions": [{"kind": "repay_credit", "amount": float(amount)}],
-                    # ASSUMED receipt wording (no id field to match); verify against the first real receipt.
-                    "receipt": {"contains": ["credit"]},
+                    # No verified text signature. Only accept an exact receipt key.
                 },
                 amount,
             )

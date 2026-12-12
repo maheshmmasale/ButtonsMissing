@@ -346,7 +346,7 @@ def test_shadow_database(monkeypatch):
         assert not store.market_history("macro")
         store.set_cache("probe", 1)
         assert not source.get_cache("probe")
-        assert not Orchestrator(MissionEngine(store), None, []).busy()
+        assert not MissionEngine(store).list_missions()
         assert verify(store)["ok"]
     finally:
         store.close()
@@ -481,3 +481,16 @@ def test_review_receipt_and_advisory_only(db):
     model.choose.assert_awaited_once()
     plan["epoch"] = 2
     assert not pool(db, 1, latest(db), {"heartbeat": []}) and pool.review is None
+
+
+def test_repeat_fuel_after_done(db):
+    pulse(db, 1)
+    pool = SpecialistPool(CFG)
+    p = pool(db, 1, latest(db), {"heartbeat": []})[0]
+    MissionEngine(db).create_mission(p.mid, p.spec)
+    db._execute("UPDATE missions SET status='DONE'")
+    pulse(db, 2)
+    model = AsyncMock()
+    model.choose.return_value = Decision(choice="WAIT", reason="risk")
+    rec = asyncio.run(Orchestrator(MissionEngine(db), model, pool).step(None, 1))
+    assert rec["summary"]["proposals"][0]["id"] == p.id + "-2"

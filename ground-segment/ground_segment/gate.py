@@ -91,6 +91,10 @@ def allow_dispatch(store, directive):
     approval = (store.get_cache("approval:" + mid) or {}).get("data")
     if not approval or approval["spec"] != spec:
         raise ValueError("Missing swarm approval")
+    from .resources import conflicts
+
+    if conflicts(store, spec, mid):
+        return False
     index = row["step_index"]
     if (
         row["status"] != "RUNNING"

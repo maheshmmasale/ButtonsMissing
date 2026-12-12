@@ -18,6 +18,7 @@ from .gate import check_funds, fresh_pulse, stopped
 from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
+from .resources import conflicts
 
 MODEL = "claude-fable-5-2"
 MESSAGES = "https://api.anthropic.com/v1/messages"
@@ -235,14 +236,6 @@ def signals(rows):
 
 
 class Orchestrator:
-    def busy(self):
-        return bool(
-            self.store._fetchone(
-                "SELECT 1 FROM missions WHERE status IN ('RUNNING','BLOCKED') LIMIT 1"
-            )
-            or self.store.get_directive_counts().get("PENDING", 0)
-        )
-
     def __init__(self, engine, model, proposals, live=False, audit=None):
         self.engine, self.store, self.model = engine, engine.store, model
         # proposals: a static list, or a callable provider (store, epoch, pulse, events) -> list
@@ -310,18 +303,27 @@ class Orchestrator:
         if "heartbeat" in events:
             state["next"] = now + HEARTBEAT
         # Commit consumption only after an outcome. Mission IDs survive a crash before checkpoint.
-        if self.busy():
-            return
 
         pool = (
             self.provider(db, epoch, pulse, events) if self.provider else self.proposals
         )
+        if self.provider:
+            from .specialists import pid
+
+            for proposal in pool:
+                if proposal.id.startswith(("fuel-", "repair-", "repay-")):
+                    prior = self.engine.get_mission(proposal.mid)
+                    if prior and prior["status"] == "DONE":
+                        proposal.id = pid(proposal.id, str(pulse["tick"]))
         ids = [p.id for p in pool]
         if len(ids) != len(set(ids)) or "WAIT" in ids or len(ids) > 16:
             raise ValueError("Provider returned invalid proposals")
+        available = [p for p in pool if not conflicts(db, p.spec)]
+        if pool and not available:
+            return
         candidates = {
             p.id: p
-            for p in pool
+            for p in available
             if p.eligible(pulse, events, epoch) and not self.engine.get_mission(p.mid)
         }
         summary = {
@@ -399,7 +401,8 @@ class Orchestrator:
                 or fresh.get("cash") != pulse.get("cash")
                 or db.get_cursor()["stream_epoch"] != epoch
                 or not selected.eligible(fresh, events, epoch)
-                or self.busy()
+                or conflicts(db, selected.spec)
+                or self.engine.get_mission(selected.mid)
             ):
                 result = "held"
             else:
