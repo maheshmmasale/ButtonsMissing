@@ -1,5 +1,7 @@
 # Systems of Intelligence Hackathon
 
+[Swarm demo and Azure evidence](docs/two-speed-boundary.md) · [Promotion and rollback](docs/swarm-promotion.md) · [Assigned issue review](docs/swarm-issues.md)
+
 A starter repository for teams participating in the [Systems of Intelligence hackathon](https://mntnview-hack.durableintel.com/). Use this template to give your team a shared workspace for collaboration, code, infrastructure, and project documentation.
 
 Select **Use this template** on GitHub to create your team's repository, then invite your teammates as collaborators. GitHub repository access is separate from the Azure access configured below.
