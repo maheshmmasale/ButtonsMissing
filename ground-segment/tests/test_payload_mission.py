@@ -394,3 +394,21 @@ def test_template_review_accepts_the_reordered_spec(tmp_path):
     moved = json.loads(json.dumps(_spec()))
     moved["steps"].insert(LAUNCH + 1, moved["steps"].pop(ORDER.index("upload_payload_fdir")))   # upload after launch
     assert review(w.store, moved) != []
+
+
+def test_shipyard_rejection_blocks_without_retry(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, 0)
+    w.engine.approve_step("p1", 1, "dan")
+    w.tick()
+    w.sim.pending.clear()
+    for name in ("other", "bm-power-leo-1"):
+        w.packet("action_receipt", {"ok": False, "summary": f"blueprint '{name}' requires Vacuum Orbital Shipyard assembly"})
+        w.tick()
+        if name == "other":
+            assert w.mission()["status"] == "RUNNING"
+    w.tick(18)
+    assert w.mission()["status"] == "BLOCKED"
+    assert "Vacuum Orbital Shipyard" in w.mission()["last_error"]
+    assert len(w.sim.calls) == 2
