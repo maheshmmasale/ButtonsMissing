@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mission chat · ButtonsMissing</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#edf6ff;--mint:#77ebce;--dim:#abc1d9;--line:#274459;--panel:#102337}
+body{margin:0;background:#081321;color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main{width:min(960px,100%);margin:auto;padding:0 28px;min-height:100dvh;display:flex;flex-direction:column}
+header,nav,.bar,form,.actions{display:flex;align-items:center;gap:12px}
+header,.bar{justify-content:space-between}header{border-bottom:1px solid var(--line);padding:23px 0}
+nav{gap:18px}nav button,a{background:none;padding:4px 0;border:none;color:var(--mint);text-decoration:none;font-size:14px}
+.brand,.meta,small{font:12px/1.5 ui-monospace,monospace;letter-spacing:.07em;color:var(--dim)}
+.brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:600}
+svg{color:var(--mint);flex:none}h1{font-size:clamp(32px,5vw,48px);letter-spacing:-.045em;line-height:1.1;margin:0}
+h2{font-size:20px;letter-spacing:-.02em;margin:0}p{margin:10px 0 20px;color:var(--dim)}
+.bar{margin:34px 0 24px;flex-wrap:wrap}.meta{color:var(--mint)}
+.box{border-radius:16px;padding:clamp(18px,4vw,34px);background:var(--panel);border:1px solid var(--line)}
+#access{margin:4vh auto;width:min(100%,640px)}
+button,input,textarea{font:inherit;border-radius:10px}
+button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}a:hover,nav button:hover{text-decoration:underline}
+button:focus-visible,a:focus-visible,input:focus,textarea:focus{outline:2px solid var(--mint);outline-offset:3px}
+input,textarea{background:#081827;border:1px solid #406079;padding:13px;color:var(--ink);min-width:0;width:100%}
+.primary{background:var(--mint);color:#092029;font-weight:650;white-space:nowrap;border:0;padding:13px 20px}
+.primary:hover{background:#a6f9e6}
+summary{cursor:pointer;color:var(--dim);margin-top:22px;font-size:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:var(--mint)}
+#conversation{flex:1;display:flex;flex-direction:column}#welcome{margin:auto 0;padding:36px 0}
+#suggestions{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:22px}
+#suggestions button{background:var(--panel);color:var(--ink);text-align:left;padding:18px;border:1px solid var(--line)}
+#suggestions button:hover{border-color:var(--mint)}#suggestions span{display:block;color:var(--mint);margin-bottom:10px}
+article{max-width:88%;margin:15px 0;padding:17px 20px;background:var(--panel);border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere}
+article small{display:block;margin-bottom:7px;color:var(--mint)}
+article.me{margin-left:auto;width:fit-content;background:#173751}
+article.me small{color:#c7dcee}
+footer{position:sticky;bottom:0;background:#081321;padding:12px 0 20px;margin-top:auto}
+#compose{background:var(--panel);border:1px solid #406079;padding:10px;border-radius:15px;align-items:flex-end}
+textarea{background:none;border:none;resize:vertical;padding:9px;max-height:25vh}
+label{display:block;font-weight:600;margin:0 0 9px}
+.actions{justify-content:space-between;flex-wrap:wrap;margin-top:12px}
+.error{color:#ffc8ab;margin:12px 0 0}.error:empty{margin:0}
+[hidden]{display:none!important}
+@media(max-width:640px){main{padding:0 16px}header{flex-wrap:wrap;padding:15px 0}nav{gap:14px}#suggestions{grid-template-columns:1fr}#suggestions button{padding:12px 15px}#suggestions span{margin-bottom:2px}#access form{flex-direction:column;align-items:stretch}.bar{margin:24px 0 16px}article{max-width:97%}#welcome{padding:12px 0}#access{margin:8px auto}.primary{padding:12px 16px}}
+</style></head>
+<body><main>
+<header><div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="16" cy="16" r="9"/><ellipse cx="16" cy="16" rx="16" ry="5" transform="rotate(-34 16 16)"/><circle cx="27" cy="5" r="2" fill="currentColor" stroke="none"/></svg>BUTTONSMISSING</div>
+<nav><a href="/status">Decisions</a><button id="clear" hidden>New chat</button><button id="lock" hidden>Sign out</button></nav></header>
+<div class="bar"><h1>Mission chat</h1><span class="meta" id="tick">SHADOW &nbsp; / &nbsp; READ ONLY</span></div>
+<section class="box" id="access"><h2>Connect to the team swarm</h2>
+<p>Ask Claude about recorded decisions, flight readiness and contract costs. Chat cannot send game commands.</p>
+<label for="key">Team chat key</label>
+<form id="connect"><input id="key" type="password" placeholder="Paste your team chat key" autocomplete="off" required><button class="primary">Connect</button></form>
+<div class="error" id="loginError" role="alert"></div>
+<details><summary>How do I get the key?</summary><p>Sign in to the team's Azure subscription. Run this in Azure Cloud Shell or a terminal with Azure CLI, then paste the result above.</p>
+<pre id="command">az containerapp secret show -g hack-rg -n swarm-shadow --secret-name team-chat --query value -o tsv</pre>
+<button class="primary" id="copy">Copy command</button><p>Keep the result private. Never enter an Anthropic key or an operator key here.</p></details></section>
+<section id="conversation" hidden>
+<div id="welcome"><h2>What should we check?</h2><p>Each answer uses a fresh read of the team recorder.</p>
+<div id="suggestions">
+<button><span class="meta">01 / DECISIONS</span>What did Claude last decide?</button>
+<button><span class="meta">02 / FLIGHT</span>What’s blocking the next mission?</button>
+<button><span class="meta">03 / FINANCE</span>How much cash and debt do we have?</button>
+</div></div>
+<div id="messages" role="log" aria-live="polite"></div>
+<footer><div id="progress" role="status"></div>
+<form id="compose"><textarea id="question" rows="2" required maxlength="2000" placeholder="Ask about the mission…" aria-label="Message Claude"></textarea><button class="primary">Send ↑</button></form>
+<div id="error" class="error" role="alert"></div>
+<div class="actions"><small>CLAUDE FABLE 5.2 · READ ONLY</small><small>Last 4 exchanges in context · Cleared on reload</small></div>
+</footer></section></main>
+<script src="/chat.js"></script></body></html>

@@ -75,9 +75,15 @@ async def observe():
             worker = configured(MissionEngine(store), settings)
             if worker is None or worker.live:
                 raise RuntimeError("Shadow configuration required")
+            active = asyncio.Event()
             server = uvicorn.Server(
                 uvicorn.Config(
-                    observer_app(store, settings.internal_api_key),
+                    observer_app(
+                        store,
+                        settings.internal_api_key,
+                        worker.model,
+                        lambda: active.is_set() and not lock.closed,
+                    ),
                     host=settings.host,
                     port=settings.port,
                     access_log=False,
@@ -97,7 +103,11 @@ async def observe():
                     tick=store.get_cursor()["last_tick"],
                     dispatch=False,
                 )
-                await worker.run()
+                active.set()
+                try:
+                    await worker.run()
+                finally:
+                    active.clear()
 
             task = asyncio.create_task(schedule())
             try:
