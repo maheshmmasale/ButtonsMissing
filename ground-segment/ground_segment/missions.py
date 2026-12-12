@@ -484,6 +484,17 @@ class MissionEngine:
                         and r["seq"] > sent["data"]]
             for r in rows:
                 data = json.loads(r["payload_json"])
+                # A rejected packed build can name only the registered blueprint,
+                # without the kit label or request key (receipt 4362). Never
+                # treat an unkeyed rejection as success or authorize a retry.
+                if (data.get("ok") is False and data.get("idempotency_key") is None
+                        and m["step_index"] > 0 and len(step["actions"]) == 1
+                        and step["actions"][0].get("kind") == "build_assembly"):
+                    previous = m["spec"]["steps"][m["step_index"] - 1].get("actions", [])
+                    if len(previous) == 1 and previous[0].get("kind") == "register_blueprint":
+                        name = previous[0].get("name")
+                        if name and (data.get("summary") or "").startswith(f"blueprint '{name}' requires "):
+                            return self._block(m, tick, f"Possible build rejection at seq={r['seq']}: {data['summary']}")
                 if not self._receipt_matches(step, key, data):
                     continue
                 if self._claim(m, "receipt", r["stream_epoch"], r["seq"], r["tick"], "action_receipt", data):
