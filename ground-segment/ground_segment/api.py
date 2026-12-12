@@ -12,6 +12,12 @@ from .config import Settings
 from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
+from .missions import MissionEngine
+
+
+class MissionCreateRequest(BaseModel):
+    mission_id: str = Field(..., min_length=1)
+    spec: dict[str, Any] = Field(..., description="{'steps': [{name, actions?, evidence?, ...}]}; see missions.py")
 
 
 class DirectiveCreateRequest(BaseModel):
@@ -168,5 +174,33 @@ def create_app(
             require_link_tier=req.require_link_tier,
         )
         return {"ok": True, "directive": record}
+
+    missions = MissionEngine(store)  # stateless view over the missions tables; the control loop advances them
+
+    @app.post("/missions", dependencies=[Depends(verify_internal_key)])
+    def create_mission(req: MissionCreateRequest) -> dict[str, Any]:
+        try:
+            return {"ok": True, "mission": missions.create_mission(req.mission_id, req.spec)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/missions", dependencies=[Depends(verify_internal_key)])
+    def list_missions(status: str = "") -> dict[str, Any]:
+        rows = missions.list_missions(status.upper())
+        return {"count": len(rows), "missions": rows}
+
+    @app.get("/missions/{mission_id}", dependencies=[Depends(verify_internal_key)])
+    def get_mission(mission_id: str) -> dict[str, Any]:
+        m = missions.get_mission(mission_id)
+        if m is None:
+            raise HTTPException(status_code=404, detail="unknown mission")
+        return {"mission": m, "verifications": missions.verifications(mission_id)}
+
+    @app.post("/missions/{mission_id}/unblock", dependencies=[Depends(verify_internal_key)])
+    def unblock_mission(mission_id: str) -> dict[str, Any]:
+        if missions.get_mission(mission_id) is None:
+            raise HTTPException(status_code=404, detail="unknown mission")
+        missions.unblock(mission_id)
+        return {"ok": True}
 
     return app

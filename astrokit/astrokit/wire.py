@@ -174,3 +174,26 @@ def check_idempotency_key(key, max_len=IDEMPOTENCY_KEY_MAX_LEN):
     if len(key) > max_len:
         return ["idempotency_key is %d chars > %d" % (len(key), max_len)]
     return []
+
+
+# --- action_receipt correlation -------------------------------------------
+# The ICD's action_receipt has no idempotency_key or action index
+# (/docs/protocol 5.1), so correlation is ASSUMED, in this order:
+#   1. exact idempotency_key match if the server ever includes one;
+#   2. otherwise some *_id / *_node / *spaceport string value of the
+#      dispatched actions appears in the receipt summary or created_id.
+def receipt_matches_actions(idempotency_key, actions, receipt):
+    """Does `receipt` (an action_receipt `data` dict) answer this batch?"""
+    key = receipt.get("idempotency_key")
+    if key is not None:
+        return key == idempotency_key
+    text = "%s %s" % (receipt.get("summary") or "",
+                      receipt.get("created_id") or "")
+    for a in actions:
+        for k, v in a.items():
+            if isinstance(v, str) and v and (k.endswith("_id") or
+                                             k.endswith("_node") or
+                                             k.endswith("spaceport")):
+                if v in text:
+                    return True
+    return False
