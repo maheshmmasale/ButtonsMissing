@@ -20,7 +20,10 @@ ASM = "asm-38246"
 class FakeGame:
     """Free endpoints + a gate. Executes actions on the next 'tick' and emits receipts like the live server."""
 
-    def __init__(self, weather=None, fuel=0.0, launch_outcome="success", refuse=None, launch_weather=None):
+    def __init__(self, weather=None, fuel=0.0, launch_outcome="success", refuse=None, launch_weather=None, frozen=False):
+        self.frozen = frozen
+        self.foreign_refusal: set[str] = set()   # kinds after which ANOTHER writer's refusal arrives instead of ours
+        self.foreign_launch = False              # someone else's orbit receipt + flight, ours never comes
         self.launch_weather = list(launch_weather or [])
         self.seq, self.tick, self.packets, self.posts = 100, 2000, [], []
         self.weather = list(weather or [{"clearance": "clear", "wind_shear_ms": 7.0, "lightning_risk": 0.0}])
@@ -41,6 +44,8 @@ class FakeGame:
         u = urllib.parse.urlparse(req.full_url)
         self.paths.append(u.path)
         if u.path == "/v1/company/whoami":
+            if not self.frozen:
+                self.tick += 4  # ~10 s of 2.5 s ticks between polls
             if self.launch_weather and len(self.posts) >= 8:  # all pre-launch steps sent: weather for the launch gate
                 wx = self.launch_weather.pop(0) if len(self.launch_weather) > 1 else self.launch_weather[0]
             else:
@@ -59,11 +64,20 @@ class FakeGame:
         if key in {k for k, _ in self.posts}:
             return {"queued": 0, "deduplicated": True}
         self.posts.append((key, actions))
-        self.tick += 1
+        if not self.frozen:
+            self.tick += 1
         a = actions[0]
         k = a["kind"]
+        if k in self.foreign_refusal:
+            self._emit("action_receipt", {"ok": False, "summary": "post_market_order refused: limit price out of band"})
+            return {"queued": 1}
+        if k == "launch_transit" and self.foreign_launch:
+            self._emit("action_receipt", {"ok": True, "summary": "ORBIT ACHIEVED (flt-9): Orbit achieved for asm-other"})
+            self._emit("flight_playback", {"id": "flt-9", "assembly_id": "asm-other", "phase": "ascent", "outcome": "success"})
+            return {"queued": 1}
         if k in self.refuse:
-            self._emit("action_receipt", {"ok": False, "summary": f"{k} refused: insufficient funds"})
+            who = a.get("assembly_id") or a.get("name") or a.get("commodity")
+            self._emit("action_receipt", {"ok": False, "summary": f"{k} refused for {who}: insufficient funds"})
             return {"queued": 1}
         if k == "spot_trade":
             s = f"bought {a['delta_tonnes']:.2f}t {a['commodity']} at earth_pacific_sea_alpha for $1 ($1/t)"
@@ -109,7 +123,7 @@ def _args(tmp_path, **kw):
     f = tmp_path / "fdir.py"
     f.write_text(FDIR)
     a = dict(assembly=ASM, payload="0", kit=[], fdir=str(f), fdir_sha=sha12(FDIR), weather="dan", wait_weather=1.0,
-             go=False, yes=True)
+             go=False, yes=True, allow_unqualified_fdir=True, skip_buy=False, retry_step=[])
     a.update(kw)
     return argparse.Namespace(**a)
 
@@ -176,7 +190,7 @@ def test_refused_step_stops_and_resume_skips_done_steps(tmp_path):
         L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)
     assert [a[0]["kind"] for _, a in game.posts][-1] == "upload_site_autonomy"
     state = json.loads((L.STATE_DIR / f"launch-{ASM}.json").read_text())
-    assert set(state["done"]) == {"buy_lox", "buy_lch4", "buy_lh2", "refuel"}
+    assert {k.split(":")[0] for k in state["done"]} == {"buy_lox", "buy_lch4", "buy_lh2", "refuel"}
     game.refuse.clear()
     before = len(game.posts)
     out = []
@@ -235,3 +249,100 @@ def test_default_path_uses_the_qualified_repo_fdir_and_refuses_a_bad_bind(tmp_pa
     with pytest.raises(L.Stop, match="bind_fdir was refused"):
         L.run(_args(tmp_path, go=True, fdir="", fdir_sha=""), _api(game), game, out=lambda *_: None)
     assert "launch_transit" not in [a[0]["kind"] for _, a in game.posts]
+
+
+def test_unattributable_refusal_stops_without_bumping_the_key(tmp_path):
+    game = FakeGame()
+    game.foreign_refusal = {"upload_site_autonomy"}
+    with pytest.raises(L.Stop, match="doesn't name this step"):
+        L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)
+    state = json.loads((L.STATE_DIR / f"launch-{ASM}.json").read_text())
+    assert state["attempts"] == {}  # never auto-retried under a new key
+    assert "upload_fdir" not in {k.split(":")[0] for k in state["done"]}
+
+
+def test_someone_elses_orbit_is_not_ours(tmp_path):
+    game = FakeGame()
+    game.foreign_launch = True
+    L.FLIGHT_TIMEOUT_S, saved = 30.0, L.FLIGHT_TIMEOUT_S
+    try:
+        with pytest.raises(L.Stop, match=f"no flight_playback for {ASM}"):
+            L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)
+    finally:
+        L.FLIGHT_TIMEOUT_S = saved
+    step = {"name": "launch", "actions": [{"kind": "launch_transit", "assembly_id": ASM}]}
+    pk = [{"seq": 1, "kind": "action_receipt", "data": {"ok": True, "summary": "flt-2 something else"}}]
+    assert L.match_receipt(pk, step) is None  # "flt-" alone is not a launch receipt
+
+
+def test_changed_fdir_is_uploaded_again_not_skipped(tmp_path):
+    game = FakeGame()
+    assert L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None) == 0
+    f2 = tmp_path / "fdir2.py"
+    f2.write_text(FDIR + "# v2\n")
+    n = len(game.posts)
+    L.run(_args(tmp_path, go=True, fdir=str(f2), fdir_sha=sha12(f2.read_text())), _api(game), game, out=lambda *_: None)
+    resent = [a[0]["kind"] for _, a in game.posts[n:]]
+    assert resent[:2] == ["upload_site_autonomy", "bind_site_autonomy"] and "spot_trade" not in resent
+
+
+def test_unqualified_fdir_needs_the_extra_flag(tmp_path):
+    game = FakeGame()
+    with pytest.raises(L.Stop, match="allow-unqualified-fdir"):
+        L.run(_args(tmp_path, go=True, allow_unqualified_fdir=False), _api(game), game, out=lambda *_: None)
+    out = []
+    L.run(_args(tmp_path), _api(game), game, out=out.append)
+    assert "WARNING: flying a site-autonomy program that did NOT pass" in "\n".join(out)
+
+
+def test_stale_weather_holds(tmp_path):
+    game = FakeGame(frozen=True)
+    with pytest.raises(L.Stop, match="stale"):
+        L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)
+    assert "launch_transit" not in [a[0]["kind"] for _, a in game.posts]
+
+
+def test_live_end_to_end_over_real_keepalive_http(tmp_path, monkeypatch):
+    """All 9 steps through the PRODUCTION gate (DirectGate + httpx AsyncClient) against a local HTTP/1.1 server."""
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    game = FakeGame()
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # keep-alive: the client reuses its connection across POSTs
+
+        def _send(self, body):
+            raw = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            class R:
+                full_url = "http://x" + self.path
+            self._send(json.loads(game(R()).read()))
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path.startswith("/v1/company/actions")
+            self._send(asyncio.run(game.submit(body["idempotency_key"], body["actions"])))
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    monkeypatch.setattr(L, "WHOAMI_MIN_INTERVAL_S", 0.0)
+    monkeypatch.setattr(L, "STREAM_POLL_S", 0.01)
+    try:
+        out = []
+        assert L.run(_args(tmp_path, go=True), L.Api(url, "sr-test"), L.make_gate(url, "sr-test"), out=out.append) == 0
+    finally:
+        srv.shutdown()
+    assert len(game.posts) == 9 and game.posts[-1][1][0]["kind"] == "launch_transit"
+    assert "ORBIT: flt-1" in "\n".join(out)

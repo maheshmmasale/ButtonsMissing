@@ -12,8 +12,9 @@ Lessons from the first orbit (flt-38077, tick 1682) and its loss (tick 1766, #24
   * refuel amounts come from the blueprint stages and never exceed the tank
     capacity (the live "522 t exceeds 520 t" refusal); buys are rounded up and
     the leftover stays in node inventory;
-  * the launch receipt reads "ORBIT ACHIEVED (flt-...)" with no assembly id, so it
-    is matched on "flt-" (and the flight_playback evidence), not on the assembly.
+  * the launch receipt reads "ORBIT ACHIEVED (flt-...)" with no assembly id, so it is
+    matched on that text AND the flight_playback evidence for this assembly; every other
+    receipt must name the step's specifics (tonnes+commodity, program name, assembly).
 
 CLI (dry run by default; nothing is sent):
   python -m ground_segment.orbit_mission --assembly asm-38246 --ascent astrokit/flight_sw/ascent_starter_0t.py \
@@ -205,20 +206,20 @@ def first_orbit_mission(
         launch["kits"] = list(kits)
 
     steps = [
-        _step(f"buy_{c}", [{"kind": "spot_trade", "node_id": "earth", "commodity": c, "delta_tonnes": t}], ["bought", c])
+        _step(f"buy_{c}", [{"kind": "spot_trade", "node_id": "earth", "commodity": c, "delta_tonnes": t}], [f"bought {t:.2f}t {c}"])
         for c, t in buy.items()
     ]
     steps += [
         _step("refuel", [{"kind": "refuel_assembly", "assembly_id": assembly_id,
                           **{f"{c}_tonnes": t for c, t in refuel.items()}}], ["refueled", assembly_id]),
-        _step("upload_fdir", [{"kind": "upload_site_autonomy", "name": fdir_name, "source": fdir_source}], [fdir_name]),
+        _step("upload_fdir", [{"kind": "upload_site_autonomy", "name": fdir_name, "source": fdir_source}], ["uploaded", f"'{fdir_name}'"]),
         _step("bind_fdir", [{"kind": "bind_site_autonomy", "assembly_id": assembly_id, "program_id": fdir_name}],
-              ["bound", fdir_name]),
+              ["bound", f"'{fdir_name}'", assembly_id]),
         _step("upload_ascent", [{"kind": "upload_flight_software", "name": asc_name, "phase": "ascent",
-                                 "source": ascent_source}], [asc_name]),
+                                 "source": ascent_source}], ["uploaded", f"'{asc_name}'"]),
         _step("bind_ascent", [{"kind": "bind_flight_software", "assembly_id": assembly_id, "phase": "ascent",
-                               "program_id": asc_name}], ["bound", asc_name]),
-        {**launch_step([launch], assembly_id), "receipt": {"contains": ["flt-"]}, "require_weather": weather.directive()},
+                               "program_id": asc_name}], ["bound", f"'{asc_name}'", assembly_id]),
+        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]}, "require_weather": weather.directive()},
     ]
     spec = {"name": "orbit", "ascent_sha12": asc, "fdir_sha12": fdir_sha12, "steps": steps}
     problems = validate_spec(spec) + [p for s in steps for a in s["actions"] for p in check_action_fields(a)]

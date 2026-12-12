@@ -45,7 +45,9 @@ def test_exact_ordered_batches_all_fields_valid():
     launch = spec["steps"][-1]
     assert launch["actions"][0] == {"kind": "launch_transit", "assembly_id": "asm-38246", "destination_node": "leo_equatorial",
                                     "launch_azimuth_deg": 87.5, "weather_override": False}
-    assert launch["receipt"] == {"contains": ["flt-"]}  # "ORBIT ACHIEVED (flt-38077): ..." has no assembly id
+    assert launch["receipt"] == {"contains": ["ORBIT ACHIEVED (flt-"]}  # live text; no assembly id in it
+    assert spec["steps"][0]["receipt"] == {"contains": ["bought 414.00t lox"]}
+    assert spec["steps"][5]["receipt"]["contains"][-1] == "asm-38246"
     assert launch["evidence"]["kind"] == "flight_playback" and launch["evidence"]["success"] == {"outcome": "success"}
     assert launch["require_weather"] == "clear;max_shear_ms=30;max_lightning=0.15"
     assert spec["steps"][5]["actions"][0] == {"kind": "bind_site_autonomy", "assembly_id": "asm-38246",

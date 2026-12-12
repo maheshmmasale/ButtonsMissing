@@ -1,7 +1,7 @@
 # Launching a Starter Lifter to orbit
 
-One command, or one GitHub button. Both run `scripts/launch.py` (code: `ground-segment/ground_segment/launch.py`).
-**Dry run is the default.** Nothing is sent unless you add `--go` (or tick the live options in GitHub).
+One command: `scripts/launch.py` (code: `ground-segment/ground_segment/launch.py`).
+**Dry run is the default.** Nothing is sent unless you add `--go`.
 
 ## What it does
 
@@ -27,31 +27,33 @@ python3 scripts/launch.py --assembly asm-38246 --payload 0         # dry run: ch
 python3 scripts/launch.py --assembly asm-38246 --payload 0 --go    # live: type LAUNCH when asked
 ```
 
-## From GitHub (no laptop setup)
-
-Actions → **Launch** → *Run workflow*. Fill in the assembly and payload. For a live run, untick *dry run* and type `LAUNCH` in
-*confirm*. The live job runs in the `launch` environment, so a reviewer approves it before anything is sent.
-One-time setup: add the repo secret `SPACERACE_API_TOKEN`, and add a required reviewer under Settings → Environments → `launch`.
-
 ## Stop messages
 
 | Message | Meaning / what to do |
 |---|---|
-| `FDIR program not found` / `not in QUALIFIED_FDIR` | The FDIR file is missing or changed. The qualified one is `site_fdir_orbital.py` `ad14d67d30fd` (#45, 4/4 on the autonomy stand). Pull main; only pass `--fdir-sha` for a deliberate hand assertion. |
+| `FDIR program not found` / `not in QUALIFIED_FDIR` / `not autonomy-stand qualified` | The FDIR file is missing or changed. The qualified one is `site_fdir_orbital.py` `ad14d67d30fd` (#45, 4/4 on the autonomy stand). Pull main. Flying any other FDIR needs both `--fdir-sha` and `--allow-unqualified-fdir` (loud warning). |
 | `refused: ascent sha12 ... not HITL-qualified` | The ascent file changed since qualification. Don't fly it. |
 | `is not in recent telemetry` | Wrong assembly id, or it isn't on the pad. Check the dashboard Fleet panel. |
 | `partly fueled` | Per-propellant levels aren't visible for free. Top it up by hand or ask the team. |
 | `HOLD: ...` (while waiting) | Weather isn't good enough yet. It keeps polling for `--wait-weather` minutes (default 30). |
 | `weather never cleared` | Re-run later. Finished steps are kept. |
-| `... was refused by the server: ...` | That action failed (cash, capacity...). Fix the cause and re-run; that step gets a new key automatically. |
+| `... was refused by the server: ...` | That action failed (cash, capacity...) and the refusal names this step. Nothing executed. Fix the cause and re-run; that step gets a new key automatically. |
+| `a refusal appeared right after X that doesn't name this step` | Possibly another writer's refusal. Check `/events`. If it was yours, re-run with `--retry-step X`; otherwise re-run as is. |
+| `weather data is stale` | The server tick hasn't advanced for 30 s. Wait, or check the server status. |
+| `is not ready: node=... in_transit=... health=...` | The vehicle isn't idle and healthy on `earth_pacific_sea_alpha`. |
+| `home spaceport is ...` | Wrong team token. |
 | `no receipt ... within` | The action may have run. Check `/events`, then re-run: same keys, so the server won't double-execute. |
-| `already ran in an earlier attempt ... can't be proven` | Re-run without the resume file and the old receipt has left the 16-tick window. Check `/events` and continue by hand. |
+| `already ran in an earlier attempt ... can't be proven` | Re-run without the resume file and the old receipt has left the 16-tick window. Check `/events`; if it really failed, `--retry-step NAME`. |
 | `flight ... ended 'X'` | The launch happened and failed. Read the diagnostic and don't re-run blindly. |
 
-## Resume
+## Resume and flags
 
-Progress is saved in `~/.buttonsmissing/launch-<assembly>.json` (the GitHub job caches it between runs). Re-running the same
-command skips finished steps. Idempotency keys are deterministic, so a retried POST never executes twice.
+- `--skip-buy`: the propellant is already in node inventory (e.g. bought in an earlier run on another machine). Refuels without buying.
+- `--retry-step NAME`: deliberately retry one step under a new key, only after you've confirmed it did not execute.
+
+
+Progress is saved in `~/.buttonsmissing/launch-<assembly>.json`. Re-running the same
+command skips finished steps. Steps are keyed by their exact contents, so a changed FDIR or ascent file is uploaded again. Idempotency keys are deterministic, so a retried POST never executes twice.
 
 ## Mission-engine path (#6 gate)
 
