@@ -152,11 +152,11 @@ def main() -> int:
             "flexible-server",
             "firewall-rule",
             "create",
-            "-g",
+            "--resource-group",
             rg,
-            "-n",
+            "--server-name",
             server,
-            "--rule-name",
+            "--name",
             "AllowAzureServices",
             "--start-ip-address",
             "0.0.0.0",
@@ -165,27 +165,32 @@ def main() -> int:
         ]
     )
     pub_ip = get_public_ip()
-    if pub_ip:
+    if pub_ip and "." in pub_ip:
+        octets = pub_ip.split(".")
+        start_ip = f"{octets[0]}.{octets[1]}.{octets[2]}.0"
+        end_ip = f"{octets[0]}.{octets[1]}.{octets[2]}.255"
         fw_res = run_az(
             [
                 "postgres",
                 "flexible-server",
                 "firewall-rule",
                 "create",
-                "-g",
+                "--resource-group",
                 rg,
-                "-n",
+                "--server-name",
                 server,
-                "--rule-name",
+                "--name",
                 "AllowHackathonVenue",
                 "--start-ip-address",
-                pub_ip,
+                start_ip,
                 "--end-ip-address",
-                pub_ip,
+                end_ip,
             ]
         )
         if fw_res.returncode == 0:
-            print(f"      Allowed venue public IP: {pub_ip}", flush=True)
+            print(f"      Allowed venue public subnet: {start_ip} - {end_ip}", flush=True)
+        else:
+            sys.stderr.write(f"Firewall rule warning: {fw_res.stderr}\n")
 
     print(f"[3/4] Ensuring database '{db_name}' exists...", flush=True)
     db_res = run_az(
@@ -198,7 +203,7 @@ def main() -> int:
             rg,
             "--server-name",
             server,
-            "--database-name",
+            "--name",
             db_name,
         ]
     )
