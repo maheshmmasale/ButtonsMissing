@@ -1,0 +1,159 @@
+"""Architecture 2 specialists + hash-chained agent audit. Synthetic ledger only, no live calls."""
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from ground_segment.audit import AuditLog, check_decision, redact, verify
+from ground_segment.db import GroundStore
+from ground_segment.missions import MissionEngine
+from ground_segment.orchestrator import Decision, Orchestrator
+from ground_segment.specialists import SpecialistPool
+
+SITE = {"id": "earth_pacific_sea_alpha", "lat_deg": 0.05, "min_azimuth_deg": 0.0, "max_azimuth_deg": 180.0}
+CFG = {"home_site": SITE, "target_shell": "leo_equatorial", "fuel_cost_usd": 160000}
+STARTER = "asm_starter_lifter_1"
+
+
+def pulse(db, seq, cash=3_900_000, debt=0.0, fuel=0.0, weather="clear", **asm):
+    a = dict({"assembly_id": STARTER, "node_id": SITE["id"], "in_transit": False, "health": 1.0,
+              "fuel_t": fuel, "has_fault": False}, **asm)
+    db.persist_packet(1, {"tick": seq, "seq": seq, "kind": "telemetry_pulse", "data": {
+        "tick": seq, "cash": cash, "credit_debt": debt, "command_queue_len": 0,
+        "home_weather": {"clearance": weather}, "assemblies": [a]}})
+
+
+def packet(db, seq, kind, **data):
+    db.persist_packet(1, {"tick": seq, "seq": seq, "kind": kind, "data": dict(data, tick=seq)})
+
+
+@pytest.fixture
+def db(tmp_path):
+    store = GroundStore(db_path=str(tmp_path / "swarm.db"))
+    store.reset_epoch(1)
+    yield store
+    store.close()
+
+
+def latest(db):
+    from ground_segment.gate import fresh_pulse
+    return fresh_pulse(db, 1)
+
+
+def ids(db, cfg=CFG):
+    return [p.id for p in SpecialistPool(cfg)(db, 1, latest(db), {"heartbeat": []})]
+
+
+def test_mission_planner_fuels_empty_starter(db):
+    pulse(db, 1, fuel=0.0)
+    props = SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})
+    fuel = [p for p in props if p.id.startswith("fuel")]
+    assert len(fuel) == 1
+    kinds = [a["kind"] for a in fuel[0].spec["steps"][0]["actions"]]
+    assert kinds == ["spot_trade", "spot_trade", "spot_trade", "refuel_assembly"]
+    assert not any(i.startswith("launch") for i in ids(db))  # no launch while empty
+
+
+def test_launch_needs_human_qualification_and_uses_corridor_azimuth(db):
+    pulse(db, 1, fuel=520.0)
+    assert not any(i.startswith("launch") for i in ids(db))
+    db.set_cache("flight_qualified", {"assembly_id": STARTER, "program": "ascent_v1", "bound": True, "set_at_seq": 1})
+    props = SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})
+    launch = [p for p in props if p.id.startswith("launch")][0]
+    step = launch.spec["steps"][0]
+    act = step["actions"][0]
+    assert step["require_weather"] == "clear" and "weather_override" not in act
+    assert act["destination_node"] == "leo_equatorial"
+    assert abs(act["launch_azimuth_deg"] - 87.5) < 0.6 or abs(act["launch_azimuth_deg"] - 92.5) < 0.6
+    assert step["evidence"] == {"kind": "flight_playback", "match": {"assembly_id": STARTER, "phase": "ascent"}}
+
+
+def test_flight_engineer_grounds_launches_after_failure_until_requalified(db):
+    pulse(db, 1, fuel=520.0)
+    db.set_cache("flight_qualified", {"assembly_id": STARTER, "program": "ascent_v1", "bound": True, "set_at_seq": 1})
+    packet(db, 2, "flight_playback", id="flt-1", assembly_id=STARTER, phase="ascent", outcome="failed",
+           diagnostic="max-Q exceeded")
+    pulse(db, 3, fuel=520.0)
+    pool = SpecialistPool(CFG)
+    assert not any(p.id.startswith("launch") for p in pool(db, 1, latest(db), {"heartbeat": []}))
+    assert pool.last_report["grounded"]["flight_id"] == "flt-1"
+    assert pool.last_report["vetoed"][0]["by"] == "flight_engineer"
+    db.set_cache("flight_qualified", {"assembly_id": STARTER, "program": "ascent_v2", "bound": True, "set_at_seq": 3})
+    assert any(p.id.startswith("launch") for p in pool(db, 1, latest(db), {"heartbeat": []}))
+
+
+def test_trader_and_fdir(db):
+    pulse(db, 1, cash=2_000_000, debt=400_000, fuel=520.0, has_fault=True)
+    props = {p.id: p for p in SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})}
+    repay = [p for i, p in props.items() if i.startswith("repay")][0]
+    assert repay.spec["steps"][0]["actions"][0] == {"kind": "repay_credit", "amount": 400000.0}
+    assert any(i.startswith("repair") for i in props)
+    pulse(db, 2, cash=520_000, debt=400_000, fuel=520.0)  # cash - reserve below minimum
+    assert not any(i.startswith("repay") for i in ids(db))
+
+
+def test_strategist_directive_filters_and_caps(db):
+    pulse(db, 1, cash=2_000_000, debt=400_000, fuel=0.0, has_fault=True)
+    db.set_cache("swarm_directive", {"enabled": ["mission_planner", "fdir"], "risk_cap_usd": 100_000})
+    pool = SpecialistPool(CFG)
+    got = [p.id for p in pool(db, 1, latest(db), {"heartbeat": []})]
+    assert not any(i.startswith("repay") for i in got)          # trader disabled
+    assert not any(i.startswith("fuel") for i in got)           # 160k > 100k cap
+    assert any(v["by"] == "strategist" for v in pool.last_report["vetoed"])
+    assert any(i.startswith("repair") for i in got)
+
+
+def run_cycle(db, choice):
+    model = AsyncMock()
+    model.choose.return_value = Decision(choice=choice, reason="progress")
+    audit = AuditLog(db)
+    orch = Orchestrator(MissionEngine(db), model, SpecialistPool(CFG), live=True, audit=audit)
+    return orch, asyncio.run(orch.step(None, 1)), audit
+
+
+def test_orchestrator_with_specialists_enqueues_and_audits(db):
+    pulse(db, 1, fuel=0.0)
+    choice = [p.id for p in SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})][0]
+    orch, rec, audit = run_cycle(db, choice)
+    assert rec["result"] == "enqueued"
+    assert orch.engine.get_mission(f"swarm-1-{choice}")
+    rows = audit.rows()
+    assert [r["kind"] for r in rows] == ["decision"]
+    body = json.loads(rows[0]["record_json"])
+    assert body["candidates"][0]["spec"]["steps"][0]["actions"]  # full spec kept for offline re-checks
+    assert body["specialists"]["generated"]["mission_planner"] == [choice]
+    report = verify(db)
+    assert report["ok"], report
+
+
+def test_audit_detects_tampering_and_deletion(db):
+    a = AuditLog(db)
+    for i in range(3):
+        a.append("swarm", "note", {"i": i})
+    assert verify(db)["ok"]
+    db._execute("UPDATE agent_audit SET record_json=? WHERE audit_id=2", ('{"i":99}',))
+    assert any("hash mismatch" in p for p in verify(db)["problems"])
+    db._execute("DELETE FROM agent_audit WHERE audit_id=2")
+    assert any("breaks the chain" in p for p in verify(db)["problems"])
+
+
+def test_check_decision_flags_inconsistent_choices():
+    bad = {"candidates": [{"id": "a", "max_cost_usd": 10, "spec": {"steps": []}}],
+           "decision": {"choice": "zzz"}, "summary": {"cash": 100}, "result": "enqueued"}
+    assert any("not an offered candidate" in p for p in check_decision(bad))
+    assert check_decision({"candidates": [], "decision": {"choice": "WAIT"}, "summary": {}, "result": "wait"}) == []
+
+
+def test_audit_redacts_secrets():
+    r = redact({"api_key": "x", "nested": {"note": "token sr-abcdef1234567890 here", "x-api-key": "y"}})
+    assert r["api_key"] == "[REDACTED]" and r["nested"]["x-api-key"] == "[REDACTED]"
+    assert "sr-abc" not in r["nested"]["note"]
+
+
+def test_audit_not_exposed_via_api():
+    api = (Path(__file__).resolve().parents[1] / "ground_segment" / "api.py").read_text()
+    assert "agent_audit" not in api and "audit" not in re.findall(r'@app\.\w+\("([^"]+)"', api)

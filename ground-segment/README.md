@@ -129,3 +129,58 @@ PYTHONPATH=.:../astrokit python -m ground_segment.gate resume
 ```
 
 Use only one active supervisor. A local lock cannot prevent overlapping Azure revisions. Do not enable live mode until independent review concerns in ../docs/swarm-review.md are resolved. Shadow uses the Claude API when eligible proposals exist.
+
+## Architecture 2 specialists (swarm proposal generators)
+
+`ground_segment/specialists.py` turns the static `proposals` list of the #6 orchestrator into
+**live proposals generated every decision cycle from our own ledger** (never the match server).
+Claude still only picks one eligible proposal id or WAIT, and the MissionEngine + gate remain the
+only writer.
+
+| Diagram box | Code |
+|---|---|
+| Event Router | `orchestrator.signals()` (crash / rfp / milestone / heartbeat) |
+| Strategist | Claude chooser + `swarm_directive` cache (`enabled`, `reserve_usd`, `risk_cap_usd`) |
+| Mission Planner | fuel the starter (buy + refuel, one batch); launch to the target shell at the corridor azimuth, `require_weather: clear`, evidence `flight_playback` |
+| Flight Engineer | **veto**: a failed `flight_playback` grounds every launch until a human records a newer `flight_qualified` |
+| Trader | `repay_credit` when cash − reserve ≥ min |
+| FDIR | `repair_assembly` for faulted / low-health idle assemblies |
+
+Enable it with `"specialists"` in `SWARM_CONFIG` (instead of `"proposals"`):
+
+```json
+{"rates": [8, 40, 10, 0.2], "external_usd": 250, "cap_usd": 200, "static_specs": "...",
+ "specialists": {"home_site": {"id": "earth_pacific_sea_alpha", "lat_deg": 0.05,
+                               "min_azimuth_deg": 0.0, "max_azimuth_deg": 180.0},
+                 "target_shell": "leo_equatorial", "fuel_cost_usd": 160000}}
+```
+
+Human-only facts (set by P3 after a passing HITL run; agents never set these):
+
+```bash
+python - <<'PY'
+from ground_segment.config import load_settings
+from ground_segment.db import GroundStore
+s = load_settings(); db = GroundStore(s.database_url, s.db_path)
+db.set_cache("flight_qualified", {"assembly_id": "asm_starter_lifter_1", "program": "ascent_v1",
+                                  "bound": True, "set_at_seq": db.get_cursor()["last_seq"]})
+PY
+```
+
+## Agent audit log (operators only)
+
+Every orchestrator decision and every Claude call is appended to `agent_audit`: the full summary
+sent, all candidate proposals with full specs, specialist report (generated / vetoed / grounded),
+raw model text, token usage, reservation vs. cost, choice and dispatch result. Credentials are
+redacted before writing. Rows are **hash-chained** (`sha256(prev_hash + record)`).
+
+The model never sees this table (it receives only the compact summary and has no tools) and no
+`/query` route exposes it. On PostgreSQL also run `REVOKE ALL ON agent_audit FROM <agent role>`.
+
+Periodic validation (run occasionally by a human):
+
+```bash
+python -m ground_segment.audit verify     # chain intact? every choice offered? no WAIT enqueued?
+                                          # no candidate above cash or with weather_override? cost <= reservation?
+python -m ground_segment.audit tail -n 20
+```

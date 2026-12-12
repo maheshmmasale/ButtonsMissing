@@ -89,6 +89,7 @@ class Claude:
             }
         ]
         self.budget = budget
+        self.last_call = None
 
     async def choose(self, summary, client):
         payload = {
@@ -120,6 +121,14 @@ class Claude:
             cost_microusd=cost,
             **{name: usage.get(name, 0) for name in FIELDS},
         )
+        self.last_call = {
+            "model": MODEL,
+            "stop_reason": data.get("stop_reason"),
+            "text": (data.get("content") or [{}])[-1].get("text", ""),
+            "usage": {name: usage.get(name, 0) for name in FIELDS},
+            "reserved_microusd": reserved,
+            "cost_microusd": cost,
+        }
         if data.get("stop_reason") != "end_turn":
             raise ValueError("Incomplete decision")
         return Decision.model_validate_json(data["content"][-1]["text"])
@@ -153,12 +162,15 @@ class Orchestrator:
             or self.store.get_directive_counts().get("PENDING", 0)
         )
 
-    def __init__(self, engine, model, proposals, live=False):
+    def __init__(self, engine, model, proposals, live=False, audit=None):
         self.engine, self.store, self.model = engine, engine.store, model
-        self.proposals = proposals
+        # proposals: a static list, or a callable provider (store, epoch, pulse, events) -> list
+        self.provider = proposals if callable(proposals) else None
+        self.proposals = [] if self.provider else proposals
+        self.audit = audit
         self._lock = asyncio.Lock()
         self.live = live
-        ids = [p.id for p in proposals]
+        ids = [p.id for p in self.proposals]
         if len(ids) != len(set(ids)) or "WAIT" in ids or len(ids) > 16:
             raise ValueError("Expected up to 16 unique, non-WAIT proposals")
 
@@ -205,9 +217,13 @@ class Orchestrator:
         if self.busy():
             return
 
+        pool = self.provider(db, epoch, pulse, events) if self.provider else self.proposals
+        ids = [p.id for p in pool]
+        if len(ids) != len(set(ids)) or "WAIT" in ids or len(ids) > 16:
+            raise ValueError("Provider returned invalid proposals")
         candidates = {
             p.id: p
-            for p in self.proposals
+            for p in pool
             if p.eligible(pulse, events, epoch) and not self.engine.get_mission(p.mid)
         }
         summary = {
@@ -221,6 +237,7 @@ class Orchestrator:
             "proposals": [p.model_dump(exclude={"spec"}) for p in candidates.values()],
         }
         decision = Decision(choice="WAIT", reason="risk")
+        call = None
         if candidates:
             best = max(
                 candidates.values(), key=lambda p: p.revenue_usd - p.max_cost_usd
@@ -228,7 +245,12 @@ class Orchestrator:
             summary["margin_baseline"] = (
                 best.id if best.revenue_usd > best.max_cost_usd else "WAIT"
             )
-            decision = await self.model.choose(summary, client)
+            try:
+                decision = await self.model.choose(summary, client)
+            finally:
+                call = getattr(self.model, "last_call", None)
+                if self.audit and isinstance(call, dict):
+                    self.audit.append("swarm", "model_call", dict(call, summary=summary))
         if decision.choice != "WAIT" and decision.choice not in candidates:
             raise ValueError("Unknown proposal")
         selected = candidates.get(decision.choice)
@@ -255,6 +277,14 @@ class Orchestrator:
             "result": result,
         }
         db.set_cache("swarm_last_decision", record)
+        if self.audit:
+            self.audit.append("swarm", "decision", dict(
+                record,
+                candidates=[p.model_dump() for p in candidates.values()],
+                offered_by_provider=ids,
+                specialists=getattr(self.provider, "last_report", None),
+                model_call=call if isinstance(call, dict) else None,
+            ))
         if result != "held":
             db.set_cache("swarm_cursor", state)
         log_event("swarm", "decision", **record)
@@ -301,9 +331,12 @@ def configured(engine, settings):
         Decimal(str(cfg["cap_usd"])),
     )
     model = Claude(settings.anthropic_api_key, cfg["static_specs"], budget)
-    return Orchestrator(
-        engine,
-        model,
-        [Proposal.model_validate(p) for p in cfg["proposals"]],
-        mode == "live",
-    )
+    from .audit import AuditLog
+
+    if cfg.get("specialists"):
+        from .specialists import SpecialistPool
+
+        proposals = SpecialistPool(cfg["specialists"])
+    else:
+        proposals = [Proposal.model_validate(p) for p in cfg["proposals"]]
+    return Orchestrator(engine, model, proposals, mode == "live", audit=AuditLog(engine.store))
