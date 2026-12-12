@@ -69,11 +69,14 @@ class Config:
     # "compact" (GET /v1/company/telemetry, 2 free / 16 ticks) or "full"
     # (GET /v1/company/state, 1 free / 32 ticks, then metered $2.5k-$25k).
     cold_resync: str = "off"
-    # Hard cap on full-state pulls (GET /v1/company/state or
-    # /v1/company/telemetry?compact=0) per process. The free quota is 1 per
-    # 32 ticks; beyond it each pull bills $2.5k-$25k of DSN overage
-    # (/docs/protocol 3). Calls past the cap are refused locally ($0).
-    max_full_state_calls: int = wire.DEFAULT_MAX_FULL_STATE_CALLS
+    # Metered state pulls (/docs/protocol 3): free allowance per window of
+    # ticks, persisted in a SQLite ledger shared by every process (and by
+    # ground-segment when it points at the same file). Fail closed.
+    dsn_policy: wire.DsnPolicy = dataclasses.field(
+        default_factory=wire.DsnPolicy)
+    # "" -> use db_path. Set SPACERACE_DSN_BUDGET_DB to the same file in both
+    # packages to share one budget.
+    dsn_budget_db: str = ""
 
     # Single-writer rule: the deployed ground-segment/ service (ActionGate) is
     # the only thing that POSTs /v1/company/actions. This sync client refuses
@@ -95,8 +98,6 @@ class Config:
             raise ValueError("auth_scheme must be 'bearer' or 'x-api-key'")
         if self.cold_resync not in ("off", "compact", "full"):
             raise ValueError("cold_resync must be off|compact|full")
-        if self.max_full_state_calls < 0:
-            raise ValueError("max_full_state_calls must be >= 0")
         wire.check_stream_limit(self.backfill_limit)
 
     @classmethod
@@ -113,8 +114,8 @@ class Config:
             backfill_on_seq_gap=_env_bool("SPACERACE_BACKFILL_ON_GAP", True),
             cold_resync=os.environ.get("SPACERACE_COLD_RESYNC", "off"),
             allow_legacy_writer=_env_bool("SPACERACE_ALLOW_LEGACY_WRITER", False),
-            max_full_state_calls=wire.parse_max_full_state_calls(
-                os.environ.get(wire.FULL_STATE_ENV)),
+            dsn_policy=wire.DsnPolicy.from_env(os.environ),
+            dsn_budget_db=os.environ.get("SPACERACE_DSN_BUDGET_DB", ""),
             tick_period_s=_env_float("SPACERACE_TICK_PERIOD", 1.0),
             home_spaceport_id=os.environ.get("SPACERACE_HOME_SPACEPORT", ""),
             idempotency_key_max_len=_env_int("SPACERACE_IDEM_KEY_MAX_LEN", 64),

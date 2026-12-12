@@ -58,6 +58,8 @@ class Ingestor:
                       "lagged": 0, "gaps": 0, "epoch_resets": 0,
                       "connections": 0}
         self.last_snapshot_tick = None
+        if getattr(self.api, "tick_fn", 1) is None:
+            self.api.tick_fn = lambda: self.store.latest_tick(self.epoch)
 
     # ----------------------------------------------------------- packets
     def _persist(self, epoch, pkt):

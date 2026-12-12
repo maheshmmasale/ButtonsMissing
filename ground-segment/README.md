@@ -99,3 +99,8 @@ or failed evidence BLOCKS the mission (never auto-resent: an unknown outcome cou
 
 Only `gate.py`'s `ActionGate` sends actions to the sim (`DirectGate` by default), so the single-writer gate (#6) can wrap it.
 `astrokit/ground_segment` (sync ingestor/daemon) is now a dev/offline library and CLI; deploy only this service.
+
+
+## DSN metering guard (issue #16)
+
+`/v1/company/state` (and `/telemetry?compact=0`) is free once per 32 ticks; compact `/v1/company/telemetry` twice per 16 ticks; beyond that each pull bills DSN overage. Every metered pull is charged against `dsn_budget` (table `dsn_budget(kind, tick, n)` + `dsn_clock`) in the ledger DB (Postgres in Azure, SQLite locally) **before** it is sent, atomically, over a sliding window, so restarts, crash loops and parallel processes share one allowance. It fails closed: unknown tick (call `whoami` or run the stream first) or an unreachable budget DB refuses the call ($0 spent). Windows are configurable via `SPACERACE_{FULL,COMPACT}_{PER_WINDOW,WINDOW_TICKS}`. astrokit's client uses the same table through `SPACERACE_DSN_BUDGET_DB` (set both to one SQLite file to share locally). In live play agents read `/query/*` (see AGENTS.md), not MCP.

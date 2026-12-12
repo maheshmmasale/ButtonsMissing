@@ -10,6 +10,7 @@ no I/O, standard library only.
   * stream backfill page size
   * action batch limits and idempotency keys
 """
+import contextlib
 import hashlib
 import logging
 import re
@@ -56,73 +57,234 @@ def check_stream_limit(limit):
     return limit
 
 
-# --- metered full-state pulls (/docs/protocol 3, issue #2) ---------------
+# --- metered state pulls (/docs/protocol 3, /docs/skill; issues #2, #16) ---
 # GET /v1/company/state (alias /v1/company/telemetry?compact=0) is free once
-# per 32 ticks; each pull beyond that bills $2.5k-$25k DSN overage.
+# per 32 ticks; GET /v1/company/telemetry (compact, the default) is free twice
+# per 16 ticks. Every pull beyond that bills DSN overage ($2.5k-$25k full,
+# $150-$5k compact). Budgets are persisted in a DB shared by every process.
 FULL_STATE_PATH = "/v1/company/state"
 TELEMETRY_PATH = "/v1/company/telemetry"
-FULL_STATE_ENV = "SPACERACE_MAX_FULL_STATE"
-DEFAULT_MAX_FULL_STATE_CALLS = 1
+FULL, COMPACT = "full", "compact"
 _FALSY = ("0", "false", "no", "off")
 
 
-def is_full_state_request(path, query=None):
-    """True for the $2.5k-$25k metered snapshot: /v1/company/state, or
-    /v1/company/telemetry with compact=0 in `query` or in the path's own
-    query string."""
+def metered_kind(path, query=None):
+    """"full" for /v1/company/state or /telemetry?compact=0, "compact" for
+    /v1/company/telemetry (compact is its default), else None. compact=0 may
+    be in `query` or in the path's own query string."""
     parts = urllib.parse.urlsplit(path)
     clean = parts.path.rstrip("/")
     if clean == FULL_STATE_PATH:
-        return True
+        return FULL
     if clean != TELEMETRY_PATH:
-        return False
+        return None
     merged = dict(urllib.parse.parse_qsl(parts.query))
     merged.update(query or {})
     compact = merged.get("compact")
-    return compact is not None and str(compact).strip().lower() in _FALSY
+    if compact is not None and str(compact).strip().lower() in _FALSY:
+        return FULL
+    return COMPACT
 
 
-def parse_max_full_state_calls(value):
-    """Env value -> non-negative int cap; blank means the default."""
-    if value is None or str(value).strip() == "":
-        return DEFAULT_MAX_FULL_STATE_CALLS
+def is_full_state_request(path, query=None):
+    return metered_kind(path, query) == FULL
+
+
+def _env_int(env, name, default):
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
     try:
-        cap = int(str(value).strip())
+        val = int(str(raw).strip())
     except ValueError:
         raise ValueError("%s must be a non-negative integer, got %r"
-                         % (FULL_STATE_ENV, value)) from None
-    if cap < 0:
-        raise ValueError("%s must be >= 0, got %d" % (FULL_STATE_ENV, cap))
-    return cap
+                         % (name, raw)) from None
+    if val < 0:
+        raise ValueError("%s must be >= 0, got %d" % (name, val))
+    return val
+
+
+class DsnPolicy:
+    """Free allowance per sliding window of ticks. Defaults are the docs':
+    1 full pull per 32 ticks, 2 compact pulls per 16 ticks. Sliding (not
+    aligned) windows are the strict reading: they stay inside the allowance
+    whichever way the server aligns its own windows."""
+
+    ENV = {"full_limit": "SPACERACE_FULL_PER_WINDOW",
+           "full_window": "SPACERACE_FULL_WINDOW_TICKS",
+           "compact_limit": "SPACERACE_COMPACT_PER_WINDOW",
+           "compact_window": "SPACERACE_COMPACT_WINDOW_TICKS"}
+
+    def __init__(self, full_limit=1, full_window=32, compact_limit=2,
+                 compact_window=16):
+        self.full_limit, self.full_window = int(full_limit), int(full_window)
+        self.compact_limit = int(compact_limit)
+        self.compact_window = int(compact_window)
+        if min(self.full_limit, self.compact_limit) < 0 or \
+                min(self.full_window, self.compact_window) < 1:
+            raise ValueError("DSN limits must be >= 0 and windows >= 1 tick")
+
+    @classmethod
+    def from_env(cls, env):
+        d = cls()
+        return cls(**{k: _env_int(env, name, getattr(d, k))
+                      for k, name in cls.ENV.items()})
+
+    def for_kind(self, kind):
+        if kind == FULL:
+            return self.full_limit, self.full_window
+        return self.compact_limit, self.compact_window
+
+    def __repr__(self):
+        return ("DsnPolicy(full=%d/%dt, compact=%d/%dt)"
+                % (self.full_limit, self.full_window, self.compact_limit,
+                   self.compact_window))
 
 
 class StateBudgetExceeded(RuntimeError):
-    """A full-state pull was refused locally ($0): the per-process cap is
-    spent. Read cash/inventory from WS /ws/company/stream instead."""
+    """A metered pull was refused locally ($0): the window allowance is
+    spent. Read cash/inventory from WS /ws/company/stream or the $0 /query
+    endpoints instead."""
 
 
-class FullStateBudget:
-    """Per-process counter for metered full-state pulls. charge() before
-    sending: a request that errors may still be billed, so it counts."""
+class BudgetUnavailable(StateBudgetExceeded):
+    """Fail closed: the budget could not be verified (tick unknown or the
+    shared DB unreachable), so the metered call is refused."""
 
-    def __init__(self, cap=DEFAULT_MAX_FULL_STATE_CALLS):
-        if int(cap) < 0:
-            raise ValueError("max full-state calls must be >= 0")
-        self.cap = int(cap)
-        self.used = 0
 
-    def charge(self, path):
-        if self.used >= self.cap:
-            log.warning("refusing full-state pull %s: %d/%d used this "
-                        "session (overage $2.5k-$25k each); use the stream",
-                        path, self.used, self.cap)
+DSN_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS dsn_budget ("
+    "kind TEXT NOT NULL, tick INTEGER NOT NULL, n INTEGER NOT NULL, "
+    "updated_at TEXT NOT NULL, PRIMARY KEY (kind, tick))",
+    "CREATE TABLE IF NOT EXISTS dsn_clock ("
+    "id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, updated_at TEXT NOT NULL)",
+)
+
+
+class SqliteDsnBackend:
+    """Shared budget ledger in a SQLite file. A fresh connection per call and
+    BEGIN IMMEDIATE make check-and-increment atomic across threads and
+    processes (WAL, busy timeout)."""
+
+    def __init__(self, path, timeout_s=5.0):
+        if not path:
+            raise ValueError("DSN budget DB path is not configured")
+        self.path, self.timeout_s = str(path), float(timeout_s)
+        with contextlib.closing(self._conn()) as c:
+            for stmt in DSN_SCHEMA:
+                c.execute(stmt)
+
+    def _conn(self):
+        import sqlite3
+        c = sqlite3.connect(self.path, timeout=self.timeout_s,
+                            isolation_level=None)
+        return c
+
+    @staticmethod
+    def _now():
+        import datetime
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    def clock(self):
+        with contextlib.closing(self._conn()) as c:
+            row = c.execute("SELECT tick FROM dsn_clock WHERE id = 1"
+                            ).fetchone()
+        return int(row[0]) if row else None
+
+    def observe(self, tick):
+        with contextlib.closing(self._conn()) as c:
+            c.execute(
+                "INSERT INTO dsn_clock (id, tick, updated_at) VALUES "
+                "(1, ?, ?) ON CONFLICT(id) DO UPDATE SET tick = "
+                "MAX(tick, excluded.tick), updated_at = excluded.updated_at",
+                (int(tick), self._now()))
+
+    def try_charge(self, kind, tick, limit, window):
+        """Atomically: if fewer than `limit` pulls of `kind` were made in
+        ticks (tick-window, ...), record one at `tick`. -> (ok, used)."""
+        c = self._conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            used = c.execute(
+                "SELECT COALESCE(SUM(n), 0) FROM dsn_budget "
+                "WHERE kind = ? AND tick > ?", (kind, tick - window)
+            ).fetchone()[0]
+            if used >= limit:
+                c.execute("ROLLBACK")
+                return False, int(used)
+            c.execute(
+                "INSERT INTO dsn_budget (kind, tick, n, updated_at) VALUES "
+                "(?, ?, 1, ?) ON CONFLICT(kind, tick) DO UPDATE SET "
+                "n = n + 1, updated_at = excluded.updated_at",
+                (kind, tick, self._now()))
+            c.execute("COMMIT")
+            return True, int(used) + 1
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001 - no transaction open
+                pass
+            raise
+        finally:
+            c.close()
+
+
+class DsnBudget:
+    """charge() before sending any metered pull; counted even if the request
+    later errors (it may still be billed). Fails closed."""
+
+    def __init__(self, backend, policy=None, tick_fn=None):
+        self.backend = backend
+        self.policy = policy or DsnPolicy()
+        self.tick_fn = tick_fn        # e.g. latest stream tick; may be None
+
+    def observe_tick(self, tick):
+        """Record a server tick seen on a $0 call (whoami/health) so the very
+        first metered pull has a clock. Best effort; charge() still fails
+        closed without one."""
+        try:
+            if tick is not None and int(tick) > 0:
+                self.backend.observe(int(tick))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not record server tick: %s", exc)
+
+    def current_tick(self):
+        ticks = []
+        try:
+            if self.tick_fn is not None:
+                ticks.append(self.tick_fn())
+            ticks.append(self.backend.clock())
+        except Exception as exc:  # noqa: BLE001
+            raise BudgetUnavailable("DSN budget DB unreachable: %s" % exc
+                                    ) from exc
+        ticks = [int(t) for t in ticks if t is not None and int(t) > 0]
+        return max(ticks) if ticks else None
+
+    def charge(self, kind, path=""):
+        limit, window = self.policy.for_kind(kind)
+        tick = self.current_tick()
+        if tick is None:
+            log.warning("refusing %s pull %s: current tick unknown", kind,
+                        path)
+            raise BudgetUnavailable(
+                "current tick unknown; call whoami or start the stream "
+                "first (metered %s pull refused, $0 spent)" % kind)
+        try:
+            ok, used = self.backend.try_charge(kind, tick, limit, window)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("refusing %s pull %s: budget DB error %s", kind,
+                        path, exc)
+            raise BudgetUnavailable("DSN budget DB error: %s" % exc) from exc
+        if not ok:
+            log.warning("refusing %s pull %s: %d/%d used in the last %d "
+                        "ticks (overage would be billed); use the stream",
+                        kind, path, used, limit, window)
             raise StateBudgetExceeded(
-                "full-state pull cap reached (%d/%d); read cash/inventory "
-                "from WS /ws/company/stream or raise %s"
-                % (self.used, self.cap, FULL_STATE_ENV))
-        self.used += 1
-        log.info("full-state pull %s (%d/%d this session)", path, self.used,
-                 self.cap)
+                "%s-state allowance spent (%d/%d in the last %d ticks, "
+                "tick %d); read from WS /ws/company/stream or /query "
+                "instead" % (kind, used, limit, window, tick))
+        log.info("%s pull %s charged (%d/%d in the last %d ticks, tick %d)",
+                 kind, path, used, limit, window, tick)
 
 
 # --- actions (/docs/actions 1) -------------------------------------------

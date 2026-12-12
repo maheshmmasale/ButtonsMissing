@@ -4,9 +4,11 @@ Endpoints, headers and fields are from /docs/protocol (ICD), /docs/actions
 and /docs/flight-vm. Retry policy follows ICD section 2: GETs, ws-ticket
 minting and keyed action batches are retried on 429/502/503/504/connection
 reset with 0.35 -> 0.8 -> 1.6 s backoff (Retry-After honoured); unkeyed
-action batches, the metered test stands and full-state pulls are NEVER
-retried. Full-state pulls are also capped per process
-(Config.max_full_state_calls) so no loop can drain cash on DSN overage.
+action batches, the metered test stands and metered state pulls are NEVER
+retried. State pulls (/v1/company/state, /telemetry) are also charged against
+a per-window allowance in a shared SQLite ledger (Config.dsn_policy,
+wire.DsnBudget) before sending, so no loop or restart can drain cash on DSN
+overage; unverifiable budgets fail closed.
 """
 import gzip
 import http.client
@@ -22,7 +24,8 @@ import urllib.request
 
 from astrokit import wire
 from astrokit.wire import (FULL_STATE_PATH, RETRY_STATUSES,  # noqa: F401
-                           StateBudgetExceeded, is_full_state_request)
+                           BudgetUnavailable, StateBudgetExceeded,
+                           is_full_state_request)
 
 from .config import Config
 
@@ -110,8 +113,9 @@ class SpaceRaceAPI:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
         self.sleep = time.sleep
-        self.full_state_budget = wire.FullStateBudget(
-            self.config.max_full_state_calls)
+        # Returns the newest stream tick, or None; set by the ingestor/daemon.
+        self.tick_fn = None
+        self._budget = None
 
     # ---------------------------------------------------------- transport
     def _url(self, path, query=None):
@@ -156,8 +160,9 @@ class SpaceRaceAPI:
                 "refusing live POST %s: ground-segment's ActionGate is the "
                 "only writer; set SPACERACE_ALLOW_LEGACY_WRITER=1 to opt in"
                 % ACTIONS_PATH)
-        if is_full_state_request(path, query):
-            self.full_state_budget.charge(path)
+        kind = wire.metered_kind(path, query)
+        if kind is not None:
+            self._charge(kind, path)
             retry = False   # a retried 5xx may be billed twice
         data = json.dumps(body).encode("utf-8") if body is not None else None
         url = self._url(path, query)
@@ -196,20 +201,45 @@ class SpaceRaceAPI:
                 raise
 
     @property
-    def full_state_calls(self):
-        return self.full_state_budget.used
+    def budget(self):
+        if self._budget is None:
+            path = self.config.dsn_budget_db or self.config.db_path
+            self._budget = wire.DsnBudget(
+                wire.SqliteDsnBackend(path), self.config.dsn_policy,
+                lambda: self.tick_fn() if self.tick_fn else None)
+        return self._budget
+
+    def _charge(self, kind, path):
+        try:
+            budget = self.budget
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise BudgetUnavailable(
+                "DSN budget DB unavailable: %s" % exc) from exc
+        budget.charge(kind, path)
+
+    def _observe_tick(self, resp):
+        """Remember the server tick from a $0 reply so the first metered pull
+        has a clock (best effort)."""
+        tick = resp.get("tick") if isinstance(resp, dict) else None
+        if tick is not None:
+            try:
+                self.budget.observe_tick(tick)
+            except Exception:  # noqa: BLE001
+                pass
+        return resp
 
     # -------------------------------------------------- public / discovery
     def health(self):
         """GET /v1/health -> {status, world_id, tick, tick_ms, ...}."""
-        return self.request("GET", "/v1/health")
+        return self._observe_tick(self.request("GET", "/v1/health"))
 
     def event(self):
         """GET /v1/event -> match metadata (retention_window_ticks, ...)."""
         return self.request("GET", "/v1/event")
 
     def whoami(self):
-        return self.request("GET", "/v1/company/whoami")
+        return self._observe_tick(
+            self.request("GET", "/v1/company/whoami"))
 
     def catalog(self, refresh=False, offline=False):
         """GET /v1/catalog, cached on disk at config.catalog_cache_path.
