@@ -65,13 +65,13 @@ fi
 LOGIN_SERVER="$(az acr show -g "$RG" -n "$ACR" --query loginServer -o tsv)"
 FULL_IMAGE="$LOGIN_SERVER/$APP_NAME:$IMAGE_TAG"
 
-pushd "$PROJECT_ROOT" >/dev/null
+pushd "$PROJECT_ROOT/.." >/dev/null   # repo root: image also needs astrokit/
 if [[ "$USE_ACR_BUILD" == "1" ]]; then
   echo "==> Building image via ACR Tasks ($FULL_IMAGE)..."
-  az acr build -r "$ACR" -t "$APP_NAME:$IMAGE_TAG" .
+  az acr build -r "$ACR" -t "$APP_NAME:$IMAGE_TAG" -f ground-segment/Dockerfile .
 else
   echo "==> Building linux/amd64 image locally via Docker ($FULL_IMAGE)..."
-  docker build --platform linux/amd64 --tag "$FULL_IMAGE" .
+  docker build --platform linux/amd64 -f ground-segment/Dockerfile --tag "$FULL_IMAGE" .
   az acr login --name "$ACR"
   docker push "$FULL_IMAGE"
 fi

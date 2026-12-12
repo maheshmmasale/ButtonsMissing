@@ -4,7 +4,11 @@ Endpoints, headers and fields are from /docs/protocol (ICD), /docs/actions
 and /docs/flight-vm. Retry policy follows ICD section 2: GETs, ws-ticket
 minting and keyed action batches are retried on 429/502/503/504/connection
 reset with 0.35 -> 0.8 -> 1.6 s backoff (Retry-After honoured); unkeyed
-action batches and the metered test stands are NEVER retried.
+action batches, the metered test stands and metered state pulls are NEVER
+retried. State pulls (/v1/company/state, /telemetry) are also charged against
+a per-window allowance in a shared SQLite ledger (Config.dsn_policy,
+wire.DsnBudget) before sending, so no loop or restart can drain cash on DSN
+overage; unverifiable budgets fail closed.
 """
 import gzip
 import http.client
@@ -18,6 +22,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from astrokit import wire
+from astrokit.wire import (FULL_STATE_PATH, RETRY_STATUSES,  # noqa: F401
+                           BudgetUnavailable, StateBudgetExceeded,
+                           is_full_state_request)
+
 from .config import Config
 
 log = logging.getLogger("ground_segment.http")
@@ -25,10 +34,10 @@ log = logging.getLogger("ground_segment.http")
 PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINT_VM_PATH = os.path.join(PACKAGE_ROOT, "tools", "lint_vm.py")
 
-RETRY_STATUSES = (429, 502, 503, 504)
 FLIGHT_PHASES = ("ascent", "booster_landing", "powered_descent",
                  "atmospheric_reentry", "orbital_docking")
 FLIGHT_STAND_FEE_USD = 2000
+ACTIONS_PATH = "/v1/company/actions"
 
 
 class ApiError(Exception):
@@ -47,6 +56,7 @@ class PreflightError(ValueError):
         super().__init__(message + ("".join("\n  - " + p for p in problems)
                                     if problems else ""))
         self.problems = list(problems)
+
 
 
 _lint_mod = None
@@ -68,15 +78,16 @@ def load_lint_vm(path=LINT_VM_PATH):
 
 
 def azimuth_in_corridor(az, lo, hi):
-    """Literal check of the documented [min_azimuth_deg, max_azimuth_deg]
-    corridor. If max < min the corridor is taken to wrap through north
-    (ASSUMED; the docs only say [min, max])."""
+    """Check [min_azimuth_deg, max_azimuth_deg]. The live catalog has corridors
+    with negative or >180 bounds (e.g. [-25, 95], [10, 195]), so az counts as
+    inside if az, az-360 or az+360 lies in [lo, hi] (ASSUMED: the sim treats
+    azimuth modulo 360). If max < min the corridor wraps through north."""
     az, lo, hi = float(az), float(lo), float(hi)
     if az != az:
         return False
-    if lo <= hi:
-        return lo <= az <= hi
-    return az >= lo or az <= hi
+    if lo > hi:
+        hi += 360.0
+    return any(lo <= a <= hi for a in (az, az - 360.0, az + 360.0))
 
 
 def find_spaceport(catalog_or_list, spaceport_id):
@@ -103,6 +114,9 @@ class SpaceRaceAPI:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
         self.sleep = time.sleep
+        # Returns the newest stream tick, or None; set by the ingestor/daemon.
+        self.tick_fn = None
+        self._budget = None
 
     # ---------------------------------------------------------- transport
     def _url(self, path, query=None):
@@ -141,6 +155,16 @@ class SpaceRaceAPI:
         defaults to True for GET and False otherwise."""
         if retry is None:
             retry = method == "GET"
+        if method == "POST" and path.split("?", 1)[0].rstrip("/") == ACTIONS_PATH \
+                and not self.config.allow_legacy_writer:
+            raise PreflightError(
+                "refusing live POST %s: ground-segment's ActionGate is the "
+                "only writer; set SPACERACE_ALLOW_LEGACY_WRITER=1 to opt in"
+                % ACTIONS_PATH)
+        kind = wire.metered_kind(path, query)
+        if kind is not None:
+            self._charge(kind, path)
+            retry = False   # a retried 5xx may be billed twice
         data = json.dumps(body).encode("utf-8") if body is not None else None
         url = self._url(path, query)
         delays = list(self.config.http_retry_delays_s) if retry else []
@@ -158,12 +182,9 @@ class SpaceRaceAPI:
                 payload = self._decode(exc.read() or b"",
                                        exc.headers.get("Content-Encoding"))
                 if exc.code in RETRY_STATUSES and attempt < len(delays):
-                    wait = delays[attempt]
-                    ra = exc.headers.get("Retry-After")
-                    try:
-                        wait = max(wait, float(ra)) if ra else wait
-                    except ValueError:
-                        pass
+                    wait = wire.retry_delay(attempt,
+                                            exc.headers.get("Retry-After"),
+                                            delays)
                     log.warning("%s %s -> %s, retry in %.2fs", method, path,
                                 exc.code, wait)
                     attempt += 1
@@ -180,17 +201,46 @@ class SpaceRaceAPI:
                     continue
                 raise
 
+    @property
+    def budget(self):
+        if self._budget is None:
+            path = self.config.dsn_budget_db or self.config.db_path
+            self._budget = wire.DsnBudget(
+                wire.SqliteDsnBackend(path), self.config.dsn_policy,
+                lambda: self.tick_fn() if self.tick_fn else None)
+        return self._budget
+
+    def _charge(self, kind, path):
+        try:
+            budget = self.budget
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise BudgetUnavailable(
+                "DSN budget DB unavailable: %s" % exc) from exc
+        budget.charge(kind, path)
+
+    def _observe_tick(self, resp):
+        """Remember the server tick from a $0 reply so the first metered pull
+        has a clock (best effort)."""
+        tick = resp.get("tick") if isinstance(resp, dict) else None
+        if tick is not None:
+            try:
+                self.budget.observe_tick(tick)
+            except Exception:  # noqa: BLE001
+                pass
+        return resp
+
     # -------------------------------------------------- public / discovery
     def health(self):
         """GET /v1/health -> {status, world_id, tick, tick_ms, ...}."""
-        return self.request("GET", "/v1/health")
+        return self._observe_tick(self.request("GET", "/v1/health"))
 
     def event(self):
         """GET /v1/event -> match metadata (retention_window_ticks, ...)."""
         return self.request("GET", "/v1/event")
 
     def whoami(self):
-        return self.request("GET", "/v1/company/whoami")
+        return self._observe_tick(
+            self.request("GET", "/v1/company/whoami"))
 
     def catalog(self, refresh=False, offline=False):
         """GET /v1/catalog, cached on disk at config.catalog_cache_path.
@@ -252,22 +302,9 @@ class SpaceRaceAPI:
 
     # --------------------------------------------------------- actions
     def validate_actions(self, actions):
-        problems = []
-        if not isinstance(actions, list) or not actions:
-            problems.append("actions must be a non-empty list")
-            return problems
-        if len(actions) > self.config.max_actions_per_batch:
-            problems.append("%d actions > batch cap %d" % (
-                len(actions), self.config.max_actions_per_batch))
-        for i, a in enumerate(actions):
-            if not isinstance(a, dict) or not a.get("kind"):
-                problems.append("action %d has no 'kind'" % i)
-        n_launch = sum(1 for a in actions if isinstance(a, dict)
-                       and a.get("kind") == "launch_transit")
-        if n_launch > self.config.max_launch_transit_per_tick:
-            problems.append("%d launch_transit > %d per tick" % (
-                n_launch, self.config.max_launch_transit_per_tick))
-        return problems
+        return wire.validate_actions(
+            actions, self.config.max_actions_per_batch,
+            self.config.max_launch_transit_per_tick)
 
     def post_actions(self, actions, idempotency_key, allow_unkeyed=False):
         """POST /v1/company/actions {"actions": [...], "idempotency_key"}.

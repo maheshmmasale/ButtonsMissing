@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from .config import Settings
@@ -14,7 +15,16 @@ from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
 from .market_trend import compute_macro_trend
-from .market_poller import MarketPollerRuntimeState
+from .missions import MissionEngine
+from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
+from .events import ALL_KINDS, query_events, render_events_html, to_csv
+from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
+from .status import StatusTracker, build_snapshot, render_html
+
+
+class MissionCreateRequest(BaseModel):
+    mission_id: str = Field(..., min_length=1)
+    spec: dict[str, Any] = Field(..., description="{'steps': [{name, actions?, evidence?, ...}]}; see missions.py")
 
 
 class DirectiveCreateRequest(BaseModel):
@@ -33,7 +43,8 @@ def create_app(
     store: GroundStore,
     ingestor_state: IngestorRuntimeState,
     control_state: ControlLoopRuntimeState,
-    market_state: MarketPollerRuntimeState | None = None,
+    leaderboard: Leaderboard | None = None,
+    launch_log: LaunchLog | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Space Race Ground Segment",
@@ -52,7 +63,7 @@ def create_app(
     @app.get("/public/feed")
     def public_feed() -> dict[str, Any]:
         return {
-            "macro_trend": compute_macro_trend(store.query_market_snapshots(source="macro", limit=20)),
+            "macro_trend": compute_macro_trend(store.market_history("macro", 0, 20)),
             "recent_flights": store.query_flights(limit=10),
             "recent_receipts": [
                 {
@@ -69,8 +80,58 @@ def create_app(
     def healthz() -> dict[str, Any]:
         return {"ok": True, "storage_backend": store.backend_name}
 
-    @app.get("/status")
-    def status() -> dict[str, Any]:
+    tracker = StatusTracker()
+    if launch_log is None:
+        launch_log = LaunchLog(
+            os.environ.get("HITL_RESULTS_DIR", DEFAULT_RESULTS_DIR),
+            default_launches_db(settings.db_path) if settings.db_path else "",
+        )
+
+    def snapshot_fn() -> dict[str, Any]:
+        snap = build_snapshot(store, tracker, ingestor_state, control_state)
+        snap["launches"] = launch_log.summary(store)
+        snap["recent_events"] = query_events(store, launch_log.hitl_entries(), limit=8)["events"]
+        return snap
+
+    def _events(kind: str, category: str, milestones: str, before_tick: int | None, limit: int) -> dict[str, Any]:
+        kinds = tuple(k for k in kind.split(",") if k in ALL_KINDS) or ALL_KINDS
+        return query_events(store, launch_log.hitl_entries(), kinds=kinds, category=category,
+                            milestones_only=milestones not in ("", "0", "false"), before_tick=before_tick, limit=limit)
+
+    @app.get("/events", response_model=None)
+    def events_page(kind: str = "", category: str = "", milestones: str = "", before_tick: int | None = None,
+                    limit: int = Query(default=200, ge=1, le=500), format: str = "") -> Any:
+        """Read-only event record from the ledger (+ HITL runs). ?format=json for machines."""
+        result = _events(kind, category, milestones, before_tick, limit)
+        if format == "json":
+            return result
+        params = {"kind": kind, "category": category, "milestones": milestones, "before_tick": before_tick,
+                  "limit": limit if limit != 200 else None}
+        return HTMLResponse(render_events_html(result, params), headers={"Cache-Control": "no-store"})
+
+    @app.get("/events.csv", response_model=None)
+    def events_csv(kind: str = "", category: str = "", milestones: str = "", before_tick: int | None = None,
+                   limit: int = Query(default=500, ge=1, le=500)) -> Any:
+        return Response(to_csv(_events(kind, category, milestones, before_tick, limit)), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="buttonsmissing-events.csv"'})
+    if leaderboard is None:
+        leaderboard = Leaderboard(settings.spacerace_api_url, default_ranks_db(settings.db_path) if settings.db_path else "")
+
+    @app.get("/ranks", response_model=None)
+    def ranks(format: str = Query(default="")) -> Any:
+        """Leaderboard page from the public $0 GET /v1/leaderboard (throttled, no token)."""
+        leaderboard.refresh()
+        snap = build_ranks(leaderboard, store.get_cursor()["company_id"])
+        if format == "json":
+            return HTMLResponse(board_json(snap), media_type="application/json")
+        return HTMLResponse(render_ranks_html(snap), headers={"Cache-Control": "no-store"})
+
+    @app.get("/status", response_model=None)
+    def status(request: Request, format: str = Query(default=""), view: str = Query(default="floor")) -> Any:
+        """Browsers (Accept: text/html) get the mission-control page; everything else gets JSON."""
+        if format == "html" or (not format and "text/html" in request.headers.get("accept", "")):
+            snapshot = snapshot_fn()
+            return HTMLResponse(render_html(snapshot, view=view), headers={"Cache-Control": "no-store"})
         cursor = store.get_cursor()
         telem_entry = store.get_cache("latest_telemetry")
         telem = telem_entry["data"] if telem_entry else {}
@@ -112,14 +173,8 @@ def create_app(
                 "last_error": control_state.last_error,
             },
             "last_ingestor_error": ingestor_state.last_error,
-            "market_poller": {
-                "snapshot_counts": store.get_market_snapshot_counts(),
-                "polls": market_state.polls if market_state else 0,
-                "last_polled_tick": market_state.last_polled_tick if market_state else None,
-                "errors": market_state.errors if market_state else 0,
-                "rate_limited": market_state.rate_limited if market_state else 0,
-                "last_error": market_state.last_error if market_state else "",
-            },
+            "market_snapshot_counts": store.market_counts(),
+            "mission_control": snapshot_fn(),
         }
 
     @app.get("/query/telemetry", dependencies=[Depends(verify_internal_key)])
@@ -135,6 +190,14 @@ def create_app(
         if not cached:
             raise HTTPException(status_code=404, detail="Catalog not cached yet")
         return cached
+
+    @app.get("/query/market", dependencies=[Depends(verify_internal_key)])
+    def query_market(source: str, since_tick: int = Query(0, ge=0),
+                     limit: int = Query(1, ge=1, le=100)) -> dict:
+        if not settings.internal_api_key:
+            raise HTTPException(503, "Market data requires internal authentication")
+        rows = store.market_history(source, since_tick, limit)
+        return {"count": len(rows), "stream_tick": store.get_cursor()["last_tick"], "snapshots": rows}
 
     @app.get("/query/packets", dependencies=[Depends(verify_internal_key)])
     def query_packets(
@@ -179,29 +242,11 @@ def create_app(
         rows = store.query_receipts(limit=limit)
         return {"count": len(rows), "receipts": rows}
 
-    @app.get("/query/market", dependencies=[Depends(verify_internal_key)])
-    def query_market(
-        source: str = Query(default="", description="macro|rfps|listings|leaderboard|comms|orderbook|contracts"),
-        since_tick: int = Query(default=0, ge=0),
-        limit: int = Query(default=100, ge=1, le=1000),
-    ) -> dict[str, Any]:
-        rows = store.query_market_snapshots(source=source, since_tick=since_tick, limit=limit)
-        return {"count": len(rows), "counts_by_source": store.get_market_snapshot_counts(), "snapshots": rows}
-
-    @app.get("/query/market/latest", dependencies=[Depends(verify_internal_key)])
-    def query_market_latest() -> dict[str, Any]:
-        latest: dict[str, Any] = {}
-        for src in ("macro", "rfps", "listings", "leaderboard", "comms", "orderbook", "contracts"):
-            rows = store.query_market_snapshots(source=src, limit=1)
-            if rows:
-                latest[src] = rows[0]
-        return {"latest": latest}
-
     @app.get("/query/market/macro_trend", dependencies=[Depends(verify_internal_key)])
     def query_macro_trend(
         window_snapshots: int = Query(default=20, ge=2, le=1000, description="most recent macro snapshots to fit"),
     ) -> dict[str, Any]:
-        rows = store.query_market_snapshots(source="macro", limit=window_snapshots)
+        rows = store.market_history("macro", 0, window_snapshots)
         return compute_macro_trend(rows)
 
     @app.get("/directives", dependencies=[Depends(verify_internal_key)])
@@ -225,6 +270,34 @@ def create_app(
             require_link_tier=req.require_link_tier,
         )
         return {"ok": True, "directive": record}
+
+    missions = MissionEngine(store)  # stateless view over the missions tables; the control loop advances them
+
+    @app.post("/missions", dependencies=[Depends(verify_internal_key)])
+    def create_mission(req: MissionCreateRequest) -> dict[str, Any]:
+        try:
+            return {"ok": True, "mission": missions.create_mission(req.mission_id, req.spec)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/missions", dependencies=[Depends(verify_internal_key)])
+    def list_missions(status: str = "") -> dict[str, Any]:
+        rows = missions.list_missions(status.upper())
+        return {"count": len(rows), "missions": rows}
+
+    @app.get("/missions/{mission_id}", dependencies=[Depends(verify_internal_key)])
+    def get_mission(mission_id: str) -> dict[str, Any]:
+        m = missions.get_mission(mission_id)
+        if m is None:
+            raise HTTPException(status_code=404, detail="unknown mission")
+        return {"mission": m, "verifications": missions.verifications(mission_id)}
+
+    @app.post("/missions/{mission_id}/unblock", dependencies=[Depends(verify_internal_key)])
+    def unblock_mission(mission_id: str) -> dict[str, Any]:
+        if missions.get_mission(mission_id) is None:
+            raise HTTPException(status_code=404, detail="unknown mission")
+        missions.unblock(mission_id)
+        return {"ok": True}
 
     return app
 
@@ -336,10 +409,9 @@ DASHBOARD_HTML = """<!doctype html>
           ? pkEntries.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${v}</td></tr>`).join('')
           : '<tr><td colspan="2" class="sub">No packets ingested yet</td></tr>';
 
-        const mp = st.market_poller || {};
-        document.getElementById('mkt-sub').textContent =
-          `polls: ${mp.polls ?? 0} · last tick: ${mp.last_polled_tick ?? '—'} · errors: ${mp.errors ?? 0} · rate-limited (429): ${mp.rate_limited ?? 0}` + (mp.last_error ? ` · last error: ${mp.last_error}` : '');
-        const mc = Object.entries(mp.snapshot_counts || {});
+        const mc0 = st.market_snapshot_counts || {};
+        document.getElementById('mkt-sub').textContent = `recorded sources: ${Object.keys(mc0).length} · ~1 request / 2 ticks, each source every ${Object.keys(mc0).length ? 14 : '—'} ticks`;
+        const mc = Object.entries(mc0);
         document.getElementById('mkt-counts').innerHTML = mc.length
           ? mc.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${v}</td></tr>`).join('')
           : '<tr><td colspan="2" class="sub">No snapshots yet</td></tr>';

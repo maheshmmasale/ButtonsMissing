@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .log import log_event
+
 
 SCHEMA_STATEMENTS = [
     """
@@ -124,24 +126,18 @@ SCHEMA_STATEMENTS = [
         ON action_directives (status, created_at)
     """,
     """
+    CREATE TABLE IF NOT EXISTS market_snapshots (
+        epoch INTEGER NOT NULL, source TEXT NOT NULL, tick INTEGER NOT NULL,
+        recorded_at TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (epoch, source, tick)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS kv_cache (
         cache_key   TEXT PRIMARY KEY,
         value_json  TEXT NOT NULL,
         updated_at  TEXT NOT NULL
     )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS market_snapshots (
-        source       TEXT    NOT NULL,
-        tick         INTEGER NOT NULL,
-        captured_at  TEXT    NOT NULL,
-        payload_json TEXT    NOT NULL,
-        PRIMARY KEY (source, tick, captured_at)
-    )
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_market_source_tick
-        ON market_snapshots (source, tick DESC)
     """,
 ]
 
@@ -207,11 +203,23 @@ class GroundStore:
             return sql.replace("?", "%s")
         return sql
 
+    def _drop_legacy_market_table(self, columns: set[str]) -> bool:
+        """An early recorder used market_snapshots(source,tick,captured_at,payload_json). Its shape is
+        incompatible with the ledger schema and CREATE TABLE IF NOT EXISTS would keep it, so drop it."""
+        return "captured_at" in columns and "epoch" not in columns
+
     def init_schema(self) -> None:
         now = _utc_now()
         if self.is_postgres:
             with self._pg_pool.connection() as conn:
                 with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'market_snapshots'"
+                    )
+                    if self._drop_legacy_market_table({r[0] for r in cur.fetchall()}):
+                        log_event("db", "dropping_legacy_market_snapshots", level="warning")
+                        cur.execute("DROP TABLE market_snapshots")
                     for stmt in SCHEMA_STATEMENTS:
                         cur.execute(stmt)
                     cur.execute(
@@ -227,6 +235,10 @@ class GroundStore:
             with self._lock:
                 assert self._sqlite_conn is not None
                 with self._sqlite_conn:
+                    cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(market_snapshots)")}
+                    if self._drop_legacy_market_table(cols):
+                        log_event("db", "dropping_legacy_market_snapshots", level="warning")
+                        self._sqlite_conn.execute("DROP TABLE market_snapshots")
                     for stmt in SCHEMA_STATEMENTS:
                         self._sqlite_conn.execute(stmt)
                     self._sqlite_conn.execute(
@@ -768,6 +780,21 @@ class GroundStore:
         rows = self._fetchall("SELECT status, COUNT(*) AS cnt FROM action_directives GROUP BY status")
         return {str(r["status"]): int(r["cnt"]) for r in rows}
 
+    def record_market(self, epoch: int, source: str, data: dict) -> None:
+        self._execute(
+            "INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (epoch, source, data["tick"], _utc_now(), json.dumps(data)),
+        )
+
+    def market_history(self, source: str, since_tick: int = 0, limit: int = 1) -> list[dict]:
+        rows = self._fetchall(
+            "SELECT * FROM market_snapshots WHERE epoch=(SELECT stream_epoch FROM stream_cursor WHERE id=1) "
+            "AND source=? AND tick>=? ORDER BY tick DESC LIMIT ?", (source, since_tick, limit)
+        )
+        for row in rows:
+            row["payload"] = json.loads(row["payload"])
+        return rows
+
     def query_packets(self, kind: str = "", since_tick: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 1000))
         if kind:
@@ -796,43 +823,9 @@ class GroundStore:
             r["data"] = json.loads(r.pop("payload_json"))
         return rows
 
-    def insert_market_snapshot(self, source: str, tick: int, payload: Any) -> None:
-        self._execute(
-            "INSERT INTO market_snapshots (source, tick, captured_at, payload_json) VALUES (?, ?, ?, ?)",
-            (source, int(tick), _utc_now(), json.dumps(payload)),
-        )
-
-    def get_market_snapshot_counts(self) -> dict[str, int]:
+    def market_counts(self) -> dict[str, int]:
         rows = self._fetchall("SELECT source, COUNT(*) AS cnt FROM market_snapshots GROUP BY source")
         return {str(r["source"]): int(r["cnt"]) for r in rows}
-
-    def query_market_snapshots(self, source: str = "", since_tick: int = 0, limit: int = 100) -> list[dict[str, Any]]:
-        limit = max(1, min(limit, 1000))
-        if source:
-            rows = self._fetchall(
-                """
-                SELECT source, tick, captured_at, payload_json
-                  FROM market_snapshots
-                 WHERE source = ? AND tick >= ?
-                 ORDER BY tick DESC, captured_at DESC
-                 LIMIT ?
-                """,
-                (source, since_tick, limit),
-            )
-        else:
-            rows = self._fetchall(
-                """
-                SELECT source, tick, captured_at, payload_json
-                  FROM market_snapshots
-                 WHERE tick >= ?
-                 ORDER BY tick DESC, captured_at DESC
-                 LIMIT ?
-                """,
-                (since_tick, limit),
-            )
-        for r in rows:
-            r["data"] = json.loads(r.pop("payload_json"))
-        return rows
 
     def query_flights(self, assembly_id: str = "", outcome: str = "", limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))

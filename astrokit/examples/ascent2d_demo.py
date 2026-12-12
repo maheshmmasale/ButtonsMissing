@@ -9,6 +9,8 @@ with the server's azimuth convention and corridor check.
   python3 examples/ascent2d_demo.py --inc 97.6 --alt 620 --lat 34.7 \\
       --node descending --corridor 150,210                 # sso_polar
   python3 examples/ascent2d_demo.py --plot                 # trajectory table
+  python3 examples/ascent2d_demo.py --vehicle starter --seeds 24 --shear 30
+      # the real Starter Lifter (astrokit.vehicles) from earth_pacific_sea_alpha
 
 Replace VEHICLE with your design_parametric_vehicle stages, and set N_STAGES
 in the flight script to match.
@@ -55,12 +57,20 @@ def main(argv=None):
                     help="also run N dispersion cases")
     ap.add_argument("--script", default=os.path.join(ROOT, "flight_sw",
                                                      "ascent.py"))
+    ap.add_argument("--vehicle", choices=["demo", "starter"], default="demo",
+                    help="starter = bp_starter_lifter_mk1 at its real pad/azimuth")
     ap.add_argument("--plot", action="store_true",
                     help="print a trajectory table")
     a = ap.parse_args(argv)
 
     veh = flight2d.build_vehicle(VEHICLE["stages"], VEHICLE["fairing"],
                                  VEHICLE["payload_mass_t"])
+    if a.vehicle == "starter":
+        from astrokit import vehicles
+        veh = vehicles.starter_lifter(extra_dry_t=vehicles.unexplained_dry_t())
+        VEHICLE.update(stages=vehicles.STARTER_LIFTER["stages"], payload_mass_t=0.0)
+        a.lat, a.alt, a.elevation, a.inc = 0.05, 400.0, 22.0, 2.5
+        a.corridor = "0,180"
     lo, hi = (float(x) for x in a.corridor.split(","))
     best = ak.corridor_azimuth(a.lat, lo, hi, a.inc, alt_km=a.alt)
     az = best["az_deg"]

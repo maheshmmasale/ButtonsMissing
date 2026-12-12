@@ -11,6 +11,8 @@ import dataclasses
 import os
 import urllib.parse
 
+from astrokit import wire
+
 DEFAULT_BASE_URL = "https://mntnview-hack.durableintel.com"
 
 
@@ -43,7 +45,7 @@ class Config:
     source: str = "custom"
     http_timeout_s: float = 15.0
     # Safe-retry backoff on 429/502/503/504/reset (/docs/protocol 2)
-    http_retry_delays_s: tuple = (0.35, 0.8, 1.6)
+    http_retry_delays_s: tuple = wire.RETRY_DELAYS_S
     use_env_proxy: bool = True
 
     # --- storage ---------------------------------------------------------
@@ -55,7 +57,7 @@ class Config:
     # --- stream ingestor -------------------------------------------------
     # Reconnect backoff 0.5 -> 1 -> 2 -> 5 s, capped (/docs/protocol 4.1)
     ws_backoff_s: tuple = (0.5, 1.0, 2.0, 5.0)
-    backfill_limit: int = 1000               # limit 1..=1000 (/docs/protocol 3.2)
+    backfill_limit: int = wire.BACKFILL_LIMIT  # 1..=1000 (/docs/protocol 3.2)
     # ASSUMED: seq is contiguous per (company, epoch); a jump triggers an
     # HTTP backfill. Set False if the server turns out to skip seqs.
     backfill_on_seq_gap: bool = True
@@ -67,14 +69,28 @@ class Config:
     # "compact" (GET /v1/company/telemetry, 2 free / 16 ticks) or "full"
     # (GET /v1/company/state, 1 free / 32 ticks, then metered $2.5k-$25k).
     cold_resync: str = "off"
+    # Metered state pulls (/docs/protocol 3): free allowance per window of
+    # ticks, persisted in a SQLite ledger shared by every process (and by
+    # ground-segment when it points at the same file). Fail closed.
+    dsn_policy: wire.DsnPolicy = dataclasses.field(
+        default_factory=wire.DsnPolicy)
+    # "" -> use db_path. Set SPACERACE_DSN_BUDGET_DB to the same file in both
+    # packages to share one budget.
+    dsn_budget_db: str = ""
+
+    # Single-writer rule: the deployed ground-segment/ service (ActionGate) is
+    # the only thing that POSTs /v1/company/actions. This sync client refuses
+    # live action POSTs unless explicitly opted in (SPACERACE_ALLOW_LEGACY_WRITER=1);
+    # dry runs never POST at all.
+    allow_legacy_writer: bool = False
 
     # --- daemon ----------------------------------------------------------
     tick_period_s: float = 1.0               # ~1 s/tick (SKILL.md)
     home_spaceport_id: str = ""              # SPACERACE_HOME_SPACEPORT
     # ASSUMED: server does not document a max idempotency_key length
-    idempotency_key_max_len: int = 64
-    max_actions_per_batch: int = 64          # /docs/actions 1
-    max_launch_transit_per_tick: int = 4     # /docs/actions 1
+    idempotency_key_max_len: int = wire.IDEMPOTENCY_KEY_MAX_LEN
+    max_actions_per_batch: int = wire.MAX_ACTIONS_PER_BATCH  # /docs/actions 1
+    max_launch_transit_per_tick: int = wire.MAX_LAUNCH_TRANSIT_PER_TICK  # /docs/actions 1
 
     def __post_init__(self):
         self.base_url = self.base_url.rstrip("/")
@@ -82,8 +98,7 @@ class Config:
             raise ValueError("auth_scheme must be 'bearer' or 'x-api-key'")
         if self.cold_resync not in ("off", "compact", "full"):
             raise ValueError("cold_resync must be off|compact|full")
-        if not 1 <= self.backfill_limit <= 1000:
-            raise ValueError("backfill_limit must be in 1..1000")
+        wire.check_stream_limit(self.backfill_limit)
 
     @classmethod
     def from_env(cls, **overrides):
@@ -98,6 +113,9 @@ class Config:
             http_timeout_s=_env_float("SPACERACE_HTTP_TIMEOUT", 15.0),
             backfill_on_seq_gap=_env_bool("SPACERACE_BACKFILL_ON_GAP", True),
             cold_resync=os.environ.get("SPACERACE_COLD_RESYNC", "off"),
+            allow_legacy_writer=_env_bool("SPACERACE_ALLOW_LEGACY_WRITER", False),
+            dsn_policy=wire.DsnPolicy.from_env(os.environ),
+            dsn_budget_db=os.environ.get("SPACERACE_DSN_BUDGET_DB", ""),
             tick_period_s=_env_float("SPACERACE_TICK_PERIOD", 1.0),
             home_spaceport_id=os.environ.get("SPACERACE_HOME_SPACEPORT", ""),
             idempotency_key_max_len=_env_int("SPACERACE_IDEM_KEY_MAX_LEN", 64),

@@ -23,12 +23,12 @@ CLI (repo root):  python3 -m ground_segment.daemon [--dry-run] [--example]
 """
 import argparse
 import dataclasses
-import hashlib
 import json
 import logging
-import re
 import sys
 import time
+
+from astrokit import wire
 
 from .config import Config
 from .http_api import ApiError, PreflightError, SpaceRaceAPI, find_spaceport
@@ -37,19 +37,7 @@ from .store import Store
 log = logging.getLogger("ground_segment.daemon")
 
 ACTIVE = ("queued", "confirmed")
-_KEY_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def idempotency_key(mission_id, step_name, target_tick, max_len=64):
-    """Deterministic idempotency_key from (mission_id, step_name,
-    target_tick) (hybrid-swarm cookbook). Readable when short; long keys
-    keep a readable prefix plus a sha256 suffix so they stay unique."""
-    raw = "%s.%s.t%d" % (mission_id, step_name, int(target_tick))
-    key = _KEY_SAFE.sub("-", raw)
-    if len(key) > max_len or key != raw:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-        key = key[:max(1, max_len - 17)] + "-" + digest
-    return key
+idempotency_key = wire.idempotency_key   # shared rule, see astrokit.wire
 
 
 @dataclasses.dataclass
@@ -71,20 +59,9 @@ def default_receipt_match(dispatch, receipt):
     or action index): exact key match if the server ever includes
     idempotency_key; otherwise any *_id / *_node / spaceport value of the
     dispatched actions appearing in the receipt summary or created_id."""
-    key = receipt.get("idempotency_key")
-    if key is not None:
-        return key == dispatch["idempotency_key"]
-    actions = json.loads(dispatch["actions_json"])
-    text = "%s %s" % (receipt.get("summary") or "",
-                      receipt.get("created_id") or "")
-    for a in actions:
-        for k, v in a.items():
-            if isinstance(v, str) and v and (k.endswith("_id") or
-                                             k.endswith("_node") or
-                                             k.endswith("spaceport")):
-                if v in text:
-                    return True
-    return False
+    return wire.receipt_matches_actions(
+        dispatch["idempotency_key"], json.loads(dispatch["actions_json"]),
+        receipt)
 
 
 @dataclasses.dataclass
@@ -131,6 +108,9 @@ class Daemon:
         self.sleep = sleep or time.sleep
         self.receipt_timeout_ticks = receipt_timeout_ticks
         self.last_tick = None
+        if getattr(self.api, "tick_fn", 1) is None:
+            self.api.tick_fn = lambda: self.store.latest_tick(
+                self.store.cursor()[0])
         self.matchers = {}            # idempotency_key -> fn
         self.stop_requested = False
 

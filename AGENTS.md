@@ -33,3 +33,8 @@ Use the following primary references when working in this repository (Systems of
   - Contains all hackathon APIs, MCP server specifications, wire protocols, and platform documentation.
 - **Design Decisions Doc (Google Doc):** https://docs.google.com/document/d/16MfdkhKIu2Gqpx2w4zxzt2DfFvKy0uZz1dkuSejZEi4/edit?tab=t.tbldt3y8l8tw
   - Records team architecture and design decisions (`doc_id`: `16MfdkhKIu2Gqpx2w4zxzt2DfFvKy0uZz1dkuSejZEi4`, `tab`: `t.tbldt3y8l8tw`; use the `gdocs` skill to read or update it).
+## Live play: read via ground-segment, not MCP (DSN metering)
+- `/v1/company/state` and `/v1/company/telemetry` are metered (1 full pull per 32 ticks, 2 compact per 16, then $150-$25k each). Official spacerace MCP tools (hosted `/mcp`) hit the API directly and bypass our budget guard.
+- In live play agents read state from ground-segment: the WS stream ledger and its $0 `GET /query/*` endpoints (`/query/telemetry`, `/query/packets`, `/query/receipts`, ...), and send actions only through the control loop / `POST /directives` / `POST /missions`.
+- Official MCP is for **development only** (read ICD resources, `/v1/catalog`, `whoami`, smoke checks). Never call its state/telemetry tools from a running agent.
+- Code that must pull metered endpoints goes through `astrokit.wire.DsnBudget` (shared ledger, per-window, fails closed). Env: `SPACERACE_FULL_PER_WINDOW`/`_FULL_WINDOW_TICKS` (1/32), `SPACERACE_COMPACT_PER_WINDOW`/`_COMPACT_WINDOW_TICKS` (2/16), `SPACERACE_DSN_BUDGET_DB` (SQLite file shared by astrokit and ground-segment).

@@ -15,17 +15,47 @@ import math
 # Throttle: Max-Q bucket from dyn_pressure_pa, and an axial-g limit that
 # drops engines when the 0.32 throttle floor is not enough.
 # Staging when the stage runs dry; fairing jettison above the atmosphere.
+# HITL #5 lessons (runs 1-4): the upper-stage closed-loop law (flight_sw/ascent_peg.py,
+# twin-only) flew fine in the twin, whose S1/S2 trajectory matches the server to <1%,
+# but on the server its S2 pitch came out as +25 (PITCH_MAX) for the first ~60 s and
+# then -35, i.e. as if its thrust-acceleration / target inputs were several times
+# off; the cause could not be pinned from the 9-row trace. So the upper stage now
+# flies an OPEN-LOOP pitch schedule S2_T/S2_P (seconds since separation -> deg),
+# generated in the twin by tools/gen_s2_schedule.py from that law, and the ONLY
+# closed loop left is SECO on the vehicle's own apsides (r, vr, vt only). Nothing
+# in the upper stage depends on max_thrust_kn, isp_eff_s, g_load or target_alt_m.
+# Regenerate S2_T/S2_P for any other vehicle (different stages / propellant).
+# Only the actual stage_sep step holds the last pitch (throttle 1.0, no
+# active_engines key, so the new stage lights).
 
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
 KICK_SPEED = 60.0       # m/s surface speed at which the pitch kick starts
-KICK_DEG = 5.0          # pitch kick size, deg
+KICK_MAX = 5.0          # deg, kick at or above TWR_FULL (bp-37389)
+TWR_FULL = 1.74         # liftoff TWR (telem max_thrust_kn / weight, sea level) of bp-37389
+KICK_PER_TWR = 7.65     # deg less kick per unit of TWR below TWR_FULL: a low-TWR vehicle
+KICK_MIN = 1.0          # (Starter Lifter 1.22 -> 1 deg) turns over sooner under gravity
 GUIDE_ALT = 25000.0     # m, leave the zero-aoa gravity turn above this
-S1_BEND = 5.0           # deg below prograde for lower stages above GUIDE_ALT
+TARGET_ALT = 280000.0   # m, the orbit this script flies to. It IGNORES telem
+                        # target_alt_m: HITL #5 runs 2-3 showed the guidance
+                        # swinging with that key (pitch pinned at -35 / +25 as if
+                        # the target were 220 km, then 400 km). Success only needs
+                        # periapsis >= 145 km, e < 0.22, apoapsis < 4 x the
+                        # server's target (>= 580 km), so any 200-350 km orbit
+                        # passes. Raise it for a higher parking orbit.
+S1_BEND = 12.0          # deg below prograde for lower stages above GUIDE_ALT
+                        # (5 deg, tuned for 400 km, left the stack too high for
+                        # a 220-280 km orbit: run 2 suborbital)
 S1_PITCH_MIN = 0.0      # deg, lower-stage pitch floor
-T_GO_MIN = 15.0         # s, stop re-solving the law closer to burnout than this
 PITCH_MIN = -35.0       # deg, final-stage pitch limits
 PITCH_MAX = 25.0
+# S2 pitch schedule: seconds since stage separation -> pitch, deg (twin nominal
+# for bp-37389: S1 300 t, S2 60 t, 10 t payload; see tools/gen_s2_schedule.py)
+S2_T = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0, 230.0]
+S2_P = [-35.00, -34.12, -30.75, -27.66, -24.78, -22.12, -19.66, -17.38, -15.28, -13.35, -11.58, -9.99, -8.55, -7.27, -6.14, -5.17, -4.35, -3.67, -3.15, -2.77, -2.52, -2.41, -2.41, -2.41]
+S2_V = [1968, 1824, 1684, 1548, 1418, 1294, 1175, 1061, 953, 851, 754, 662, 577, 496, 422, 353, 290, 232, 181, 135, 94, 60, 30, 7]
+KR_TRIM = 0.06         # deg of pitch per m/s of radial-speed error vs the table
+TRIM_MAX = 12.0         # deg, trim limit
 Q_SOFT = 0.70           # start throttling at this fraction of max Q
 AOA_Q_FRAC = 0.22       # keep Q * sin(aoa) below this fraction of max Q
 G_MAX = 11.5            # g, axial-load target (RUD at 13 g)
@@ -54,6 +84,20 @@ def apsides(telem):
     return [a * (1.0 + e) - rb, a * (1.0 - e) - rb, e]
 
 
+def s2_interp(tab, ts):
+    """Piecewise-linear value of table `tab` (same grid as S2_T) at ts seconds."""
+    n = len(S2_T)
+    if ts <= S2_T[0]:
+        return tab[0]
+    i = 1
+    while i < n:
+        if ts <= S2_T[i]:
+            f = (ts - S2_T[i - 1]) / (S2_T[i] - S2_T[i - 1])
+            return tab[i - 1] + (tab[i] - tab[i - 1]) * f
+        i = i + 1
+    return tab[n - 1]
+
+
 def step(telem, mem):
     alt = telem["alt_m"]
     q = telem["dyn_pressure_pa"]
@@ -65,11 +109,15 @@ def step(telem, mem):
     n_eng = telem["engine_count"]
     f_max = telem["max_thrust_kn"]
     v_air = telem["v_air_ms"]
-    target = max(telem["target_alt_m"], ATM_TOP + 35000.0)
+    target = TARGET_ALT
     min_peri = ATM_TOP + 35000.0
 
     if mem.get("seps", -1) == -1:
         mem["seps"] = 0
+        mem["kick"] = KICK_MAX              # no thrust key at liftoff: biggest kick
+        if f_max > 0.0 and mass > 0.0:
+            mem["kick"] = clamp(KICK_MAX - KICK_PER_TWR * (TWR_FULL - f_max / (mass * telem["local_g_ms2"])),
+                                KICK_MIN, KICK_MAX)
 
     ap = apsides(telem)
     apo = ap[0]
@@ -95,6 +143,12 @@ def step(telem, mem):
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
+    # Lower-stage thrust acceleration (kN / t = m/s^2) for the g limit only;
+    # the upper stage never reads max_thrust_kn / isp_eff_s / g_load.
+    a_cat = 0.0
+    if f_max > 0.0 and mass > 0.0:
+        a_cat = f_max / mass
+    guide = not stage_sep and mass > 0.0
     # (on the separation step stage_fuel_t still describes the empty stage)
     if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
         mem["last_dregs"] = True
@@ -111,53 +165,46 @@ def step(telem, mem):
     fpa_air = fpa
     if v_air > 15.0:
         fpa_air = degrees(atan2(vr, v_rel_t - telem["wind_shear_ms"]))
-    if v_surf < KICK_SPEED:
+    if stage_sep:
+        pitch = fpa                         # prograde if nothing is held yet
+        if mem.get("pitch_ok", False):
+            pitch = mem["pitch"]            # hold the last good pitch
+    elif v_surf < KICK_SPEED:
         pitch = 90.0
     elif not mem.get("kicked", False):
-        pitch = 90.0 - KICK_DEG             # hold the kick until the turn
-        if fpa <= 90.0 - KICK_DEG:          # has actually developed
+        pitch = 90.0 - mem["kick"]          # hold the kick until the turn
+        if fpa <= 90.0 - mem["kick"]:       # has actually developed
             mem["kicked"] = True
     elif alt < GUIDE_ALT:
         pitch = fpa
     elif not last_stage:
         # lower stages: open-loop bent gravity turn, flatter than prograde
         pitch = clamp(fpa - S1_BEND, S1_PITCH_MIN, 90.0)
-        if q > 500.0:
+        if q > 500.0 and max_q > 0.0:
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     else:
-        # Linear radial-acceleration law (PEG-like): pick a_r(t) = A + B t so
-        # that over the time to go T the radial speed reaches 0 exactly at
-        # the target altitude. T comes from the rocket equation for the
-        # horizontal speed still missing.
-        g_net = telem["local_g_ms2"] - vt * vt / r
-        dh = target - alt
-        a_thr = f_max * 1000.0 / (mass * 1000.0)
-        if a_thr < 0.1:
-            a_thr = 0.1
-        v_circ = sqrt(telem["body_mu_m3_s2"] / (telem["body_radius_m"] + target))
-        ve = telem["isp_eff_s"] * 9.80665
-        dv = max(0.0, v_circ - vt)
-        t_go = mass * 1000.0 * ve / (f_max * 1000.0) * (1.0 - exp(-dv / ve))
-        t_go = max(T_GO_MIN, t_go)
-        b = (6.0 * vr * t_go - 12.0 * dh) / (t_go * t_go * t_go)
-        a_net = -vr / t_go - 0.5 * b * t_go
-        a_r = a_net + g_net
-        pitch = degrees(asin(clamp(a_r / a_thr, -0.95, 0.95)))
+        # Open-loop schedule from stage separation (twin-generated).
+        if mem.get("t_sep", -1.0) < 0.0:
+            pitch = clamp(fpa, PITCH_MIN, PITCH_MAX)    # never saw a separation
+        else:
+            ts = telem["t"] - mem["t_sep"] - 0.5
+            pitch = s2_interp(S2_P, ts)
+            # trim: climbing too slowly -> pitch up, too fast -> down (vr only)
+            pitch = pitch + clamp(KR_TRIM * (s2_interp(S2_V, ts) - vr), -TRIM_MAX, TRIM_MAX)
         pitch = clamp(pitch, PITCH_MIN, PITCH_MAX)
-        # stay inside the Q * sin(aoa) envelope while the air still matters
-        if q > 500.0:
-            allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
-            pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     pitch = clamp(pitch, -90.0, 90.0)
+    if guide:
+        mem["pitch"] = pitch
+        mem["pitch_ok"] = True
 
     # ---- throttle ----------------------------------------------------------
     thr = 1.0
-    if q > Q_SOFT * max_q:
+    if max_q > 0.0 and q > Q_SOFT * max_q:
         thr = 1.0 - (q - Q_SOFT * max_q) / ((0.95 - Q_SOFT) * max_q)
-    a_full = f_max * 1000.0 / (mass * 1000.0) / 9.80665
+    a_full = a_cat / 9.80665                # g at full throttle
     engines = n_eng
-    if a_full * thr > G_MAX:
+    if not last_stage and a_full * thr > G_MAX:
         thr = G_MAX / a_full
         if thr < 0.32:
             engines = int(floor(n_eng * G_MAX / (a_full * 0.32)))
@@ -168,7 +215,9 @@ def step(telem, mem):
 
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
-    if not stage_sep:
+    if stage_sep:
+        mem["t_sep"] = telem["t"]           # the upper-stage schedule starts here
+    else:
         # engine_count still describes the old stage on the separation step
         cmd["active_engines"] = engines
     return cmd

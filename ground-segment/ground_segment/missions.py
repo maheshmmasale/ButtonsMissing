@@ -1,0 +1,471 @@
+"""Durable mission state machines that advance only on verified stream packets.
+
+A mission is an ordered list of steps (e.g. pad_build -> fueling -> launch ->
+arrival -> deploy). All state lives in the database (tables `missions`,
+`mission_verifications`, `mission_log`), never in process memory, so a killed
+process resumes at the last verified state without re-issuing orders.
+
+Step lifecycle (one step in flight per mission):
+
+  ENQUEUE         record the stream baseline (epoch, seq, tick); no action yet
+  SENT            enqueue the step's directive under a deterministic
+                  idempotency key (idempotent), wait for the control loop to
+                  submit it, then for a matching action_receipt
+  AWAIT_EVIDENCE  (optional) wait for a flight_playback / assay_discovery /
+                  event packet that proves the outcome
+  -> next step, or DONE
+
+RECEIPT MATCHING RULE. action_receipt packets do not echo the idempotency key
+(/docs/protocol 5.1), so a receipt verifies a step iff ALL hold:
+  1. it is on the stream after the step's baseline (epoch, seq) and the
+     directive has been submitted (status SUBMITTED);
+  2. its idempotency_key equals the step's key if the server ever sends one,
+     else the step's `receipt.contains` strings all appear in
+     summary + created_id, else (no `receipt` spec) an id/node/spaceport
+     value of the step's actions appears there (wire.receipt_matches_actions);
+  3. it has not already verified another step (unique per packet and role).
+Evidence packets use the same baseline, equality `match` on the packet data
+and the same one-packet-one-step rule.
+
+FAILURE POLICY (no duplicate orders, no unbounded spend):
+  * receipt ok=false  -> the order did not execute: retry under a NEW key up
+    to `max_attempts` (default 1 = none), then BLOCK;
+  * no receipt / evidence within the timeout, rejected directive, or an
+    evidence packet that matches but is not a success -> BLOCK. A timeout is
+    ambiguous (the order may have run), so it is never re-sent automatically.
+A BLOCKED mission needs `unblock()` by a human or the orchestrator.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from astrokit import wire
+
+from .db import GroundStore
+from .log import log_event
+
+EVIDENCE_KINDS = ("flight_playback", "assay_discovery", "event")
+DEFAULT_RECEIPT_TIMEOUT_TICKS = 16  # the server retains only 16 ticks of stream
+DEFAULT_EVIDENCE_TIMEOUT_TICKS = 64
+
+SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS missions (
+        mission_id     TEXT    PRIMARY KEY,
+        spec_json      TEXT    NOT NULL,
+        status         TEXT    NOT NULL DEFAULT 'RUNNING',
+        step_index     INTEGER NOT NULL DEFAULT 0,
+        phase          TEXT    NOT NULL DEFAULT 'ENQUEUE',
+        attempt        INTEGER NOT NULL DEFAULT 0,
+        baseline_epoch INTEGER NOT NULL DEFAULT 0,
+        baseline_seq   INTEGER NOT NULL DEFAULT 0,
+        baseline_tick  INTEGER NOT NULL DEFAULT 0,
+        ref_tick       INTEGER,
+        last_error     TEXT    NOT NULL DEFAULT '',
+        created_at     TEXT    NOT NULL,
+        updated_at     TEXT    NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mission_verifications (
+        mission_id   TEXT    NOT NULL,
+        step_index   INTEGER NOT NULL,
+        attempt      INTEGER NOT NULL,
+        role         TEXT    NOT NULL,
+        stream_epoch INTEGER NOT NULL,
+        seq          INTEGER NOT NULL,
+        tick         INTEGER NOT NULL,
+        kind         TEXT    NOT NULL,
+        detail_json  TEXT    NOT NULL,
+        created_at   TEXT    NOT NULL,
+        PRIMARY KEY (mission_id, step_index, attempt, role)
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mission_verif_packet
+        ON mission_verifications (stream_epoch, seq, role)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mission_log (
+        mission_id TEXT    NOT NULL,
+        step_index INTEGER NOT NULL,
+        attempt    INTEGER NOT NULL,
+        phase      TEXT    NOT NULL,
+        tick       INTEGER NOT NULL,
+        detail     TEXT    NOT NULL DEFAULT '',
+        created_at TEXT    NOT NULL,
+        PRIMARY KEY (mission_id, step_index, attempt, phase)
+    )
+    """,
+]
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def validate_spec(spec: dict[str, Any]) -> list[str]:
+    """Problems with a mission spec (empty when valid). Checked before anything is stored."""
+    steps = spec.get("steps") if isinstance(spec, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return ["spec.steps must be a non-empty list"]
+    problems: list[str] = []
+    seen: set[str] = set()
+    for i, st in enumerate(steps):
+        name = st.get("name") if isinstance(st, dict) else None
+        if not name or not isinstance(name, str):
+            problems.append(f"step {i} has no name")
+            continue
+        if name in seen:
+            problems.append(f"duplicate step name {name!r}")
+        seen.add(name)
+        actions, ev = st.get("actions") or [], st.get("evidence")
+        if not actions and not ev:
+            problems.append(f"step {name!r} needs actions and/or evidence")
+        if actions:
+            problems += [f"step {name!r}: {p}" for p in wire.validate_actions(actions)]
+        if ev is not None:
+            if ev.get("kind") not in EVIDENCE_KINDS:
+                problems.append(f"step {name!r}: evidence.kind must be one of {EVIDENCE_KINDS}")
+            if not ev.get("match"):
+                problems.append(f"step {name!r}: evidence.match is required (else any packet would verify)")
+        if int(st.get("max_attempts", 1)) < 1:
+            problems.append(f"step {name!r}: max_attempts must be >= 1")
+    return problems
+
+
+def _fields_match(data: dict[str, Any], want: dict[str, Any]) -> bool:
+    return all(k in data and data[k] == v for k, v in want.items())
+
+
+class MissionEngine:
+    """Advances DB-persisted missions from verified packets. Single-writer: one instance per store."""
+
+    def __init__(self, store: GroundStore) -> None:
+        self.store = store
+        for stmt in SCHEMA_STATEMENTS:
+            store._execute(stmt)
+
+    # ------------------------------------------------------------ helpers
+    def _insert_ignore(self, table: str, row: dict[str, Any]) -> None:
+        cols = ", ".join(row)
+        marks = ", ".join("?" for _ in row)
+        if self.store.is_postgres:
+            sql = f"INSERT INTO {table} ({cols}) VALUES ({marks}) ON CONFLICT DO NOTHING"
+        else:
+            sql = f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({marks})"
+        self.store._execute(sql, tuple(row.values()))
+
+    def _cursor(self) -> tuple[int, int, int]:
+        c = self.store.get_cursor()
+        return int(c["stream_epoch"]), int(c["last_seq"]), int(c["last_tick"])
+
+    def _update(self, mission_id: str, **fields: Any) -> None:
+        fields["updated_at"] = _now()
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.store._execute(f"UPDATE missions SET {sets} WHERE mission_id = ?", (*fields.values(), mission_id))
+
+    def _log(self, m: dict[str, Any], phase: str, tick: int, detail: str = "", level: str = "info") -> None:
+        self._insert_ignore(
+            "mission_log",
+            {
+                "mission_id": m["mission_id"],
+                "step_index": m["step_index"],
+                "attempt": m["attempt"],
+                "phase": phase,
+                "tick": tick,
+                "detail": detail[:500],
+                "created_at": _now(),
+            },
+        )
+        log_event(
+            "missions",
+            "mission_" + phase.lower(),
+            level=level,
+            mission_id=m["mission_id"],
+            step_index=m["step_index"],
+            attempt=m["attempt"],
+            tick=tick,
+            detail=detail[:500],
+        )
+
+    @staticmethod
+    def step_key(mission_id: str, step_index: int, step_name: str, attempt: int) -> str:
+        return wire.idempotency_key(mission_id, f"{step_index:02d}-{step_name}", attempt)
+
+    # ------------------------------------------------------------ public API
+    def create_mission(self, mission_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+        """Persist a mission (idempotent on mission_id; an existing mission is returned unchanged)."""
+        problems = validate_spec(spec)
+        if not mission_id or problems:
+            raise ValueError("invalid mission: " + "; ".join(problems or ["mission_id is required"]))
+        now = _now()
+        self._insert_ignore(
+            "missions",
+            {"mission_id": mission_id, "spec_json": json.dumps(spec), "created_at": now, "updated_at": now},
+        )
+        m = self.get_mission(mission_id)
+        assert m is not None
+        return m
+
+    def get_mission(self, mission_id: str) -> dict[str, Any] | None:
+        row = self.store._fetchone("SELECT * FROM missions WHERE mission_id = ?", (mission_id,))
+        if row:
+            row["spec"] = json.loads(row.pop("spec_json"))
+        return row
+
+    def list_missions(self, status: str = "") -> list[dict[str, Any]]:
+        sql, params = "SELECT * FROM missions", ()
+        if status:
+            sql, params = sql + " WHERE status = ?", (status,)
+        rows = self.store._fetchall(sql + " ORDER BY created_at ASC", params)
+        for r in rows:
+            r["spec"] = json.loads(r.pop("spec_json"))
+        return rows
+
+    def verifications(self, mission_id: str) -> list[dict[str, Any]]:
+        return self.store._fetchall(
+            "SELECT * FROM mission_verifications WHERE mission_id = ? ORDER BY step_index, attempt, role",
+            (mission_id,),
+        )
+
+    def unblock(self, mission_id: str) -> None:
+        """Human/orchestrator decision to continue a BLOCKED mission; timeouts restart from now."""
+        _, _, tick = self._cursor()
+        self._update(mission_id, status="RUNNING", last_error="", ref_tick=tick)
+
+    def resume(self) -> list[dict[str, Any]]:
+        """Call once at process start: log where each unfinished mission continues from."""
+        resumed = []
+        for m in self.list_missions("RUNNING"):
+            ver = self.verifications(m["mission_id"])
+            last = ver[-1] if ver else None
+            self._log(
+                m,
+                "RESUMED",
+                self._cursor()[2],
+                f"phase={m['phase']} last_verified="
+                + (f"step{last['step_index']}/{last['role']}@epoch{last['stream_epoch']}:seq{last['seq']}" if last else "none"),
+            )
+            resumed.append(m)
+        return resumed
+
+    def step_all(self) -> int:
+        """One pass over every RUNNING mission; returns the number of state transitions made."""
+        n = 0
+        for m in self.list_missions("RUNNING"):
+            for _ in range(8):  # a step may chain (e.g. receipt then evidence already on the stream)
+                if not self._advance(m["mission_id"]):
+                    break
+                n += 1
+        return n
+
+    # ------------------------------------------------------------ state machine
+    def _advance(self, mission_id: str) -> bool:
+        m = self.get_mission(mission_id)
+        if m is None or m["status"] != "RUNNING":
+            return False
+        step = m["spec"]["steps"][m["step_index"]]
+        epoch, seq, tick = self._cursor()
+        phase = m["phase"]
+
+        if phase == "ENQUEUE":
+            nxt = "SENT" if step.get("actions") else "AWAIT_EVIDENCE"
+            self._update(
+                mission_id,
+                phase=nxt,
+                baseline_epoch=epoch,
+                baseline_seq=seq,
+                baseline_tick=tick,
+                ref_tick=None if nxt == "SENT" else tick,
+            )
+            self._log({**m, "phase": nxt}, nxt, tick, f"baseline=epoch{epoch}:seq{seq} step={step['name']}")
+            return True
+
+        if phase == "SENT":
+            return self._advance_sent(m, step, tick)
+        if phase == "AWAIT_EVIDENCE":
+            return self._advance_evidence(m, step, tick)
+        return False
+
+    def _after(self, m: dict[str, Any]) -> tuple[str, tuple[int, ...]]:
+        return (
+            "(stream_epoch > ? OR (stream_epoch = ? AND seq > ?))",
+            (m["baseline_epoch"], m["baseline_epoch"], m["baseline_seq"]),
+        )
+
+    def _claim(self, m: dict[str, Any], role: str, epoch: int, seq: int, tick: int, kind: str, detail: dict[str, Any]) -> bool:
+        """Record a packet as this step's proof. False if another step already owns that packet."""
+        self._insert_ignore(
+            "mission_verifications",
+            {
+                "mission_id": m["mission_id"],
+                "step_index": m["step_index"],
+                "attempt": m["attempt"],
+                "role": role,
+                "stream_epoch": epoch,
+                "seq": seq,
+                "tick": tick,
+                "kind": kind,
+                "detail_json": json.dumps(detail),
+                "created_at": _now(),
+            },
+        )
+        mine = self._own_verification(m, role)
+        return mine is not None and (mine["stream_epoch"], mine["seq"]) == (epoch, seq)
+
+    def _own_verification(self, m: dict[str, Any], role: str) -> dict[str, Any] | None:
+        return self.store._fetchone(
+            "SELECT * FROM mission_verifications WHERE mission_id = ? AND step_index = ? AND attempt = ? AND role = ?",
+            (m["mission_id"], m["step_index"], m["attempt"], role),
+        )
+
+    def _block(self, m: dict[str, Any], tick: int, reason: str) -> bool:
+        self._update(m["mission_id"], status="BLOCKED", last_error=reason[:500])
+        self._log(m, "BLOCKED", tick, reason, level="error")
+        return True
+
+    def _finish_step(self, m: dict[str, Any], tick: int) -> bool:
+        last = m["step_index"] + 1 >= len(m["spec"]["steps"])
+        if last:
+            self._update(m["mission_id"], status="DONE", phase="DONE", ref_tick=None)
+            self._log(m, "DONE", tick, "all steps verified")
+        else:
+            self._update(m["mission_id"], step_index=m["step_index"] + 1, phase="ENQUEUE", attempt=0, ref_tick=None)
+            self._log(m, "STEP_VERIFIED", tick, f"step {m['step_index']} ({m['spec']['steps'][m['step_index']]['name']}) verified")
+        return True
+
+    def _advance_sent(self, m: dict[str, Any], step: dict[str, Any], tick: int) -> bool:
+        key = self.step_key(m["mission_id"], m["step_index"], step["name"], m["attempt"])
+        d = self.store._fetchone("SELECT status, last_error FROM action_directives WHERE idempotency_key = ?", (key,))
+        if d is None:
+            # Safe to repeat after a crash: same key, INSERT OR IGNORE.
+            self.store.enqueue_directive(
+                idempotency_key=key,
+                actions=step["actions"],
+                mission_id=m["mission_id"],
+                step_name=step["name"],
+                min_tick=int(step.get("min_tick", 0)),
+                require_weather=step.get("require_weather", ""),
+                require_assembly_id=step.get("require_assembly_id", ""),
+                require_link_tier=step.get("require_link_tier", ""),
+            )
+            return True
+        if d["status"] == "FAILED":
+            return self._block(m, tick, f"directive_rejected: {d['last_error']}")
+        if d["status"] != "SUBMITTED":
+            return False  # held by weather/tick/pass conditions, or awaiting the control loop
+
+        if m["ref_tick"] is None:
+            self._update(m["mission_id"], ref_tick=tick)
+            m["ref_tick"] = tick
+        done = self._own_verification(m, "receipt")
+        if done is None:
+            clause, params = self._after(m)
+            rows = self.store._fetchall(
+                f"SELECT * FROM action_receipts WHERE {clause} ORDER BY stream_epoch, seq", params
+            )
+            if m["mission_id"].startswith("swarm-"):
+                sent = self.store.get_cache("dispatch:" + key)
+                rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]
+                        and r["seq"] > sent["data"]]
+            for r in rows:
+                data = json.loads(r["payload_json"])
+                if not self._receipt_matches(step, key, data):
+                    continue
+                if self._claim(m, "receipt", r["stream_epoch"], r["seq"], r["tick"], "action_receipt", data):
+                    done = self._own_verification(m, "receipt")
+                    break
+        if done is None:
+            limit = int(step.get("receipt_timeout_ticks", DEFAULT_RECEIPT_TIMEOUT_TICKS))
+            if tick - int(m["ref_tick"]) > limit:
+                return self._block(
+                    m, tick, f"receipt_timeout after {limit} ticks: outcome unknown, not re-sending (could duplicate the order)"
+                )
+            return False
+
+        data = json.loads(done["detail_json"])
+        if not data.get("ok"):
+            if m["attempt"] + 1 < int(step.get("max_attempts", 1)):
+                self._update(m["mission_id"], attempt=m["attempt"] + 1, phase="ENQUEUE", ref_tick=None)
+                self._log(m, "RETRY", tick, f"receipt ok=false ({data.get('summary', '')}); new key for attempt {m['attempt'] + 1}")
+                return True
+            return self._block(m, tick, f"receipt_failed: {data.get('summary', '')}")
+        if step.get("evidence"):
+            self._update(m["mission_id"], phase="AWAIT_EVIDENCE", ref_tick=tick)
+            self._log({**m, "phase": "AWAIT_EVIDENCE"}, "AWAIT_EVIDENCE", tick, f"receipt verified seq={done['seq']}")
+            return True
+        return self._finish_step(m, tick)
+
+    @staticmethod
+    def _receipt_matches(step: dict[str, Any], key: str, data: dict[str, Any]) -> bool:
+        spec = step.get("receipt")
+        if spec and spec.get("contains") and data.get("idempotency_key") is None:
+            text = f"{data.get('summary') or ''} {data.get('created_id') or ''}"
+            return all(s in text for s in spec["contains"])
+        return wire.receipt_matches_actions(key, step.get("actions") or [], data)
+
+    def _advance_evidence(self, m: dict[str, Any], step: dict[str, Any], tick: int) -> bool:
+        ev = step["evidence"]
+        done = self._own_verification(m, "evidence")
+        if done is None:
+            clause, params = self._after(m)
+            rows = self.store._fetchall(
+                f"SELECT * FROM stream_packets WHERE kind = ? AND {clause} ORDER BY stream_epoch, seq",
+                (ev["kind"], *params),
+            )
+            for r in rows:
+                data = json.loads(r["payload_json"])
+                if not _fields_match(data, ev["match"]):
+                    continue
+                if self._claim(m, "evidence", r["stream_epoch"], r["seq"], r["tick"], ev["kind"], data):
+                    done = self._own_verification(m, "evidence")
+                    break
+        if done is None:
+            ref = m["ref_tick"] if m["ref_tick"] is not None else m["baseline_tick"]
+            limit = int(ev.get("timeout_ticks", DEFAULT_EVIDENCE_TIMEOUT_TICKS))
+            if tick - int(ref) > limit:
+                return self._block(m, tick, f"evidence_timeout: no {ev['kind']} matching {ev['match']} within {limit} ticks")
+            return False
+        data = json.loads(done["detail_json"])
+        if not _fields_match(data, ev.get("success") or {}):
+            return self._block(m, tick, f"evidence_failed: {ev['kind']} seq={done['seq']} did not meet {ev.get('success')}")
+        return self._finish_step(m, tick)
+
+
+def standard_mission(
+    *,
+    pad_build: list[dict[str, Any]],
+    fueling: list[dict[str, Any]],
+    launch: list[dict[str, Any]],
+    assembly_id: str,
+    arrival_event: dict[str, Any],
+    deploy: list[dict[str, Any]],
+    launch_phase: str = "ascent",
+) -> dict[str, Any]:
+    """Spec for pad build -> fueling -> launch -> arrival -> deploy.
+
+    launch is verified by its receipt AND a successful flight_playback of `assembly_id`;
+    arrival has no action and advances on an `event` packet whose data fields equal `arrival_event`.
+    """
+    return {
+        "name": "standard",
+        "steps": [
+            {"name": "pad_build", "actions": pad_build},
+            {"name": "fueling", "actions": fueling},
+            {
+                "name": "launch",
+                "actions": launch,
+                "evidence": {
+                    "kind": "flight_playback",
+                    "match": {"assembly_id": assembly_id, "phase": launch_phase},
+                    "success": {"outcome": "success"},
+                },
+            },
+            {"name": "arrival", "evidence": {"kind": "event", "match": arrival_event, "timeout_ticks": 400}},
+            {"name": "deploy", "actions": deploy},
+        ],
+    }

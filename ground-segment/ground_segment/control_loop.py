@@ -9,7 +9,9 @@ from typing import Any
 from .client import SpaceRaceAPIError, SpaceRaceClient
 from .config import Settings
 from .db import GroundStore
+from .gate import ActionGate, DirectGate, allow_dispatch
 from .log import log_event
+from .missions import MissionEngine
 
 
 @dataclass
@@ -30,11 +32,17 @@ class ControlLoop:
         store: GroundStore,
         client: SpaceRaceClient,
         runtime: ControlLoopRuntimeState | None = None,
+        gate: ActionGate | None = None,
+        missions: MissionEngine | None = None,
     ) -> None:
+        self.swarm_live = False
         self.settings = settings
         self.store = store
         self.client = client
         self.runtime = runtime or ControlLoopRuntimeState()
+        # The ONLY path that sends actions to the sim; #6's single-writer gate wraps this.
+        self.gate: ActionGate = gate or DirectGate(client)
+        self.missions = missions or MissionEngine(store)
 
     @staticmethod
     def is_directive_ready(directive: dict[str, Any], telemetry: dict[str, Any] | None) -> tuple[bool, str]:
@@ -73,6 +81,11 @@ class ControlLoop:
 
     async def step_once(self) -> int:
         self.runtime.iterations += 1
+        try:
+            self.missions.step_all()  # verified packets -> enqueue the next directive
+        except Exception as exc:
+            self.runtime.last_error = f"missions: {exc}"
+            log_event("control_loop", "mission_engine_error", level="error", error=str(exc))
         pending = self.store.list_directives(status="PENDING", limit=50)
         if not pending:
             self.runtime.held_batches_last_tick = 0
@@ -86,13 +99,19 @@ class ControlLoop:
 
         for directive in pending:
             idem_key = str(directive["idempotency_key"])
+            if directive["mission_id"].startswith("swarm-") and not self.swarm_live:
+                held += 1
+                continue
             ready, reason = self.is_directive_ready(directive, telemetry)
             if not ready:
                 held += 1
                 continue
 
             try:
-                res = await self.client.submit_actions(
+                if not allow_dispatch(self.store, directive):
+                    held += 1
+                    continue
+                res = await self.gate.submit(
                     idempotency_key=idem_key,
                     actions=directive["actions"],
                 )
@@ -133,6 +152,11 @@ class ControlLoop:
                         idempotency_key=idem_key,
                         error=str(exc),
                     )
+            except ValueError as exc:
+                # Failed local preflight (bad key/batch): retrying can never succeed.
+                self.store.mark_directive_failed(idem_key, str(exc))
+                self.runtime.last_error = str(exc)
+                log_event("control_loop", "directive_preflight_rejected", level="error", idempotency_key=idem_key, error=str(exc))
             except Exception as exc:
                 self.runtime.last_error = str(exc)
                 log_event(
@@ -154,6 +178,7 @@ class ControlLoop:
             return
 
         self.runtime.active = True
+        self.missions.resume()  # restart log: where each unfinished mission continues from
         while stop_event is None or not stop_event.is_set():
             try:
                 await self.step_once()

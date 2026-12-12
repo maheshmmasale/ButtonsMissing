@@ -34,7 +34,10 @@ from ground_segment.config import Config  # noqa: E402
 from ground_segment.daemon import (Daemon, ExampleOrbitMission,  # noqa: E402
                                    idempotency_key, plan_ascent_azimuth)
 from ground_segment.http_api import (ApiError, PreflightError,  # noqa: E402
-                                     SpaceRaceAPI, azimuth_in_corridor)
+                                     SpaceRaceAPI, BudgetUnavailable,
+                                     StateBudgetExceeded, azimuth_in_corridor,
+                                     is_full_state_request)
+from astrokit.wire import DsnPolicy  # noqa: E402
 from ground_segment.ingestor import Ingestor  # noqa: E402
 from ground_segment.store import Store  # noqa: E402
 
@@ -193,6 +196,7 @@ class FakeState:
         self.fail_actions_n = 0       # respond 503 to the next N posts
         self.stand_posts = []
         self.stand_status = 200
+        self.state_status = 200       # GET /v1/company/state response
 
     def wait_backfills(self, n, timeout=10.0):
         """Block the scenario until the client made n backfill requests (so
@@ -329,6 +333,12 @@ def make_handler(state):
                                         "queued": 0 if dup else
                                         len(body["actions"]),
                                         "deduplicated": dup})
+            if u.path in ("/v1/company/state", "/v1/company/telemetry"):
+                if state.state_status != 200:
+                    return self._send(state.state_status,
+                                      {"error": "unavailable"},
+                                      {"Retry-After": "0"})
+                return self._send(200, {"tick": 12, "cash_usd": 4e6})
             if u.path == "/v1/company/test-stand/flight" and method == "POST":
                 state.stand_posts.append(body)
                 if state.stand_status != 200:
@@ -391,6 +401,7 @@ def fake_server():
 
 def make_config(base_url, tmp, **kw):
     d = dict(base_url=base_url, token=TOKEN, use_env_proxy=False,
+             allow_legacy_writer=True,
              db_path=os.path.join(tmp, "gs.db"),
              catalog_cache_path=os.path.join(tmp, "catalog.json"),
              http_retry_delays_s=(0.0, 0.0, 0.0), ws_ping_interval_s=5.0,
@@ -654,6 +665,127 @@ def test_catalog_cache_and_public_endpoints():
         assert api.event()["retention_window_ticks"] == 16
         paths = [r[1] for r in st.requests]
         assert paths.count("/v1/catalog") == 1
+
+
+def test_legacy_writer_refuses_live_action_posts_by_default():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        api = SpaceRaceAPI(make_config(url, tmp, allow_legacy_writer=False))
+        try:
+            api.post_actions([{"kind": "set_peering_policy"}], "k1")
+        except PreflightError as exc:
+            assert "ActionGate" in str(exc)
+        else:
+            raise AssertionError("live POST not refused")
+        assert st.action_posts == [] and st.company_requests("/v1/company/actions") == []
+        assert Config.from_env().allow_legacy_writer is False
+
+
+def test_metered_pulls_are_budgeted_refused_before_sending_never_retried():
+    assert is_full_state_request("/v1/company/state")
+    assert is_full_state_request("/v1/company/telemetry", {"compact": "0"})
+    assert not is_full_state_request("/v1/company/telemetry")
+    assert not is_full_state_request("/v1/company/whoami")
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        tick = [100]
+        api = SpaceRaceAPI(make_config(url, tmp))
+        api.tick_fn = lambda: tick[0]
+        assert api.cold_snapshot("full")[1]["cash_usd"] == 4e6
+        n = len(st.requests)
+        # a polling loop is refused locally: no request, $0
+        for refused in (lambda: api.cold_snapshot("full"),
+                        lambda: api.request("GET", "/v1/company/state"),
+                        lambda: api.request("GET", "/v1/company/telemetry",
+                                            query={"compact": 0})):
+            try:
+                refused()
+            except StateBudgetExceeded:
+                continue
+            raise AssertionError("full-state pull not refused")
+        assert len(st.requests) == n
+        # compact has its own allowance: 2 per 16 ticks, then refused
+        api.cold_snapshot("compact")
+        api.request("GET", "/v1/company/telemetry", query={"compact": 1})
+        assert len(st.requests) == n + 2
+        try:
+            api.cold_snapshot("compact")
+        except StateBudgetExceeded:
+            pass
+        else:
+            raise AssertionError("3rd compact pull in 16 ticks not refused")
+        assert len(st.requests) == n + 2
+        # next window: allowance is back
+        tick[0] = 132
+        api.cold_snapshot("full")
+        assert len(st.company_requests("/v1/company/state")) == 2
+        # a 503 on a metered pull is not retried (it may be billed)
+        tick[0] = 400
+        st.state_status = 503
+        try:
+            api.cold_snapshot("full")
+        except ApiError as exc:
+            assert exc.status == 503
+        else:
+            raise AssertionError("expected 503")
+        assert len(st.company_requests("/v1/company/state")) == 3
+
+
+def test_budget_survives_restart_and_is_shared_between_clients():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        a = SpaceRaceAPI(make_config(url, tmp))
+        a.tick_fn = lambda: 50
+        a.cold_snapshot("full")
+        # a "restarted" process and a second agent: fresh objects, same ledger
+        for _ in range(3):
+            b = SpaceRaceAPI(make_config(url, tmp))
+            b.tick_fn = lambda: 55
+            try:
+                b.cold_snapshot("full")
+            except StateBudgetExceeded:
+                continue
+            raise AssertionError("restart reset the budget")
+        assert len(st.company_requests("/v1/company/state")) == 1
+
+
+def test_metered_pull_fails_closed_without_tick_or_db():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        api = SpaceRaceAPI(make_config(url, tmp))        # no tick source yet
+        for refused in (lambda: api.cold_snapshot("full"),
+                        lambda: api.cold_snapshot("compact")):
+            try:
+                refused()
+            except BudgetUnavailable:
+                continue
+            raise AssertionError("pull allowed with unknown tick")
+        bad = SpaceRaceAPI(make_config(url, tmp, dsn_budget_db=os.path.join(
+            tmp, "no", "such", "dir", "b.db")))
+        bad.tick_fn = lambda: 10
+        try:
+            bad.cold_snapshot("full")
+        except BudgetUnavailable:
+            pass
+        else:
+            raise AssertionError("pull allowed with unreachable budget DB")
+        assert st.company_requests("/v1/company/state") == [] and \
+            st.company_requests("/v1/company/telemetry") == []
+
+
+def test_whoami_tick_gives_first_pull_a_clock():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        api = SpaceRaceAPI(make_config(url, tmp))
+        api._observe_tick({"tick": 77})        # what whoami()/health() do
+        api.cold_snapshot("full")
+        assert len(st.company_requests("/v1/company/state")) == 1
+
+
+def test_cold_resync_survives_spent_state_budget():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        cfg = make_config(url, tmp, cold_resync="full",
+                          dsn_policy=DsnPolicy(full_limit=0))
+        ing = Ingestor(cfg, store=Store(cfg.db_path))
+        ing.api.tick_fn = lambda: 10
+        ing._cold_resync("epoch_reset")          # logs, does not raise
+        assert st.company_requests("/v1/company/state") == []
+        ing.store.close()
 
 
 def _stand_api(tmp, url):

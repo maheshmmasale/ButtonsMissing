@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from astrokit import wire
 
 
 def _clean(val: str | None) -> str:
@@ -28,7 +30,13 @@ class Settings:
     internal_api_key: str
     anthropic_api_key: str
     durable_api_key: str
-    market_poll_every_ticks: int = 2  # one request per N ticks, round-robin over 7 sources
+    # Metered state pulls (/docs/protocol 3): per-window allowance persisted in
+    # the ledger DB (Postgres in Azure, SQLite locally) and shared by every
+    # process; fails closed. See astrokit/astrokit/wire.py.
+    dsn_policy: wire.DsnPolicy = field(default_factory=wire.DsnPolicy)
+    # SQLite only: "" -> db_path. Point astrokit's SPACERACE_DSN_BUDGET_DB at
+    # the same file to share one budget.
+    dsn_budget_db: str = ""
 
     @property
     def ws_base_url(self) -> str:
@@ -61,5 +69,6 @@ def load_settings() -> Settings:
         internal_api_key=_clean(os.getenv("INTERNAL_API_KEY")),
         anthropic_api_key=_clean(os.getenv("ANTHROPIC_API_KEY")),
         durable_api_key=_clean(os.getenv("DURABLE_API_KEY")),
-        market_poll_every_ticks=max(1, int(_clean(os.getenv("MARKET_POLL_EVERY_TICKS")) or "2")),
+        dsn_policy=wire.DsnPolicy.from_env({k: _clean(v) for k, v in os.environ.items()}),
+        dsn_budget_db=_clean(os.getenv("SPACERACE_DSN_BUDGET_DB")),
     )
