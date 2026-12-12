@@ -5,6 +5,7 @@ import json
 import math
 
 from . import payback
+from .horizon import ticks_left
 
 CAP = 250_000
 INSURANCE = 0.08
@@ -30,7 +31,7 @@ def compare(cat, sectors, tick, *, earning_ticks, pass_kbps, launch_usd):
         for x in (tick, earning_ticks, pass_kbps, launch_usd)
     ):
         raise ValueError("Inputs must be finite and nonnegative")
-    horizon = min(earning_ticks, max(0, cat["meta"]["default_match_ticks"] - tick))
+    horizon = min(earning_ticks, ticks_left(tick))
     modules = {m["kind"]: m for m in cat["modules"]}
     port = next(s for s in cat["earth_spaceports"] if s["id"] == payback.HOME)
     markup = cat["economy"]["company"]["earth_import_markup"]
@@ -54,10 +55,13 @@ def compare(cat, sectors, tick, *, earning_ticks, pass_kbps, launch_usd):
         outlay = insured + launch_usd
         power = total("power_gen_kw") * payback.SUNLIT[orbit] - total("power_draw_kw")
         heat = total("heat_reject_kw") - total("heat_gen_kw")
+        temp = payback.bus_temp_k(total("heat_gen_kw"), total("heat_reject_kw"))
         cases[name] = {
             "mass_t": round(total("mass_t"), 3),
             "average_power_margin_kw": round(power, 2),
             "heat_margin_kw": heat,
+            "bus_temp_k": round(temp, 1),
+            "thermal_ok": temp < payback.MAX_BUS_K.get(sector, 345.0),
             "fits_starter": orbit == "LEO" and total("mass_t") <= payback.LIFTER_LEO_T,
             "slots_ok": len(parts) <= modules[FRAME]["slot_capacity"],
             "insured_usd": round(insured, 2),

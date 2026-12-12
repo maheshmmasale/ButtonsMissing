@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 
 from astrokit.nev import NEV_ADD_FIELDS, NEV_SUB_FIELDS
 
@@ -29,7 +28,6 @@ def test_compare_same_tick_only():
 
 
 def test_price_only_open_funded_unbid_contracts():
-    now = datetime(2026, 12, 12, 21, 59, tzinfo=timezone.utc)
     rfp = {
         "id": "a",
         "release_tick": 10,
@@ -37,13 +35,12 @@ def test_price_only_open_funded_unbid_contracts():
         "payout": 1000,
         "auction_mode": "reverse_auction",
     }
-    assert evaluate(rfp, 10, 500, 600, now)["ask_payout"] == 600
+    assert evaluate(rfp, 10, 500, 600)["ask_payout"] == 600
     for tick in (9, 20, 30):
-        assert not evaluate(rfp, tick, 500, 600, now)["bid"]
+        assert not evaluate(rfp, tick, 500, 600)["bid"]
     for cost in (None, -1, float("nan"), 501, 1000):
-        assert not evaluate(rfp, 11, cost, 600, now)["bid"]
-    assert not evaluate(dict(rfp, my_bid={}), 11, 500, 600, now)["bid"]
-    assert not evaluate(rfp, 11, 500, 600, now.replace(hour=22, minute=0))["bid"]
+        assert not evaluate(rfp, 11, cost, 600)["bid"]
+    assert not evaluate(dict(rfp, my_bid={}), 11, 500, 600)["bid"]
 
 
 def test_never_mix_match_epochs():

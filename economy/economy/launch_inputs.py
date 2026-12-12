@@ -93,12 +93,17 @@ def gather(now: float | None = None) -> dict:
     w = (pulse or {}).get("home_weather") or {}
     for k in ("clearance", "lightning_risk", "wind_shear_ms", "cloud_cover", "next_clear_eta_ticks"):
         out[k] = P(w.get(k), f"home_weather.{k} absent")
-    rocket = next((a for a in (pulse or {}).get("assemblies", []) if a.get("assembly_id") == ROCKET), None)
+    # The rocket is whatever sits on an Earth pad: the first lifter was lost and its replacement has a new id.
+    # shortcut: with several vehicles on the pad this takes the original id, else the first; pass an id in when we own two
+    pad = [a for a in (pulse or {}).get("assemblies", []) if str(a.get("node_id", "")).startswith("earth")]
+    rocket = next((a for a in pad if a.get("assembly_id") == ROCKET), pad[0] if pad else None)
+    rid = rocket["assembly_id"] if rocket else ROCKET
+    out["rocket_id"] = P(rid) if rocket else MISSING("no assembly on an Earth pad")
     out["rocket_present"] = P(bool(rocket) and not rocket.get("in_transit") and str(rocket.get("node_id", "")).startswith("earth"),
                               "rocket not on the pad" if not rocket else "") if pulse else MISSING("no pulse")
-    out["fuel_total_t"] = P(rocket.get("fuel_t"), note="the stream reports total tonnes only") if rocket else MISSING(f"{ROCKET} not in telemetry")
+    out["fuel_total_t"] = P(rocket.get("fuel_t"), note="the stream reports total tonnes only") if rocket else MISSING("no rocket on an Earth pad in telemetry")
     out["fuel_by_propellant_t"] = MISSING("lox/lch4/lh2 split is not in the stream; only the billed telemetry endpoint has it")
-    out["rocket_health"] = P(rocket.get("health")) if rocket else MISSING(f"{ROCKET} not in telemetry")
+    out["rocket_health"] = P(rocket.get("health")) if rocket else MISSING("no rocket on an Earth pad in telemetry")
 
     # --- NEV and its parts: leaderboard row (60 s), whoami as fallback
     who = (e_who or (whoamis[-1]["whoami"] if whoamis else None)) or {}
@@ -131,11 +136,11 @@ def gather(now: float | None = None) -> dict:
     # rocket was absent (the first lifter was lost at tick 1766; its old binds must not clear a replacement).
     since = 0
     for r in pulses:
-        if not any(a.get("assembly_id") == ROCKET for a in r["packet"]["data"].get("assemblies", [])):
+        if not any(a.get("assembly_id") == rid for a in r["packet"]["data"].get("assemblies", [])):
             since = r["packet"]["tick"]
     def last_ok(pattern, this_rocket=False):
         hits = [r for r in rc if r.get("ok") and re.search(pattern, r.get("summary") or "", re.I)
-                and (not this_rocket or (rocket and ROCKET in r["summary"] and (r.get("tick") or 0) > since))]
+                and (not this_rocket or (rocket and rid in r["summary"] and (r.get("tick") or 0) > since))]
         return max(hits, key=lambda r: r.get("tick") or 0) if hits else None
     # wording seen live: "bound Ascent GNC '..' to <id>" and "bound Edge Site Autonomy '..' to <id>"
     for key, pat, mine in (("software_uploaded", r"uploaded Ascent", False), ("software_bound", r"bound Ascent", True),

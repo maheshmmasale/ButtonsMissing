@@ -54,7 +54,7 @@ def candidate(**overrides):
                             "name": "fuel",
                             "require_weather": "clear",
                             "actions": [
-                                {"kind": "fuel_assembly", "assembly_id": "asm1"}
+                                {"kind": "refuel_assembly", "assembly_id": "asm1"}
                             ],
                         }
                     ]
@@ -346,7 +346,6 @@ def test_changed_cash_requires_new_decision(world):
 
 def test_reviewed_economy_bid_through_swarm(world):
     """Manual proposal boundary between #8 and #6. No real model or game calls."""
-    from datetime import datetime, timezone
 
     from ground_segment.economy_report import evaluate
 
@@ -357,8 +356,7 @@ def test_reviewed_economy_bid_through_swarm(world):
         "auction_mode": "reverse_auction",
         "payout": 100,
     }
-    now = datetime(2026, 12, 12, 18, tzinfo=timezone.utc)
-    bid = evaluate(rfp, 2, 50, 100, now)
+    bid = evaluate(rfp, 2, 50, 100)
     assert bid["bid"] and bid["ask_payout"] == 60
     action = {
         "kind": "submit_rfp_bid",
@@ -561,3 +559,109 @@ def test_stop_repeated_failures_and_stale_stream(world):
     world._execute("UPDATE stream_packets SET received_at='2020-01-01T00:00:00+00:00'")
     assert step(w) is None
     assert world.get_cache("swarm_stop_reason")["data"] == "stale_telemetry"
+
+
+def test_econ_check_gates_swarm_proposals(world, monkeypatch, capsys):
+    """Issue 96: reserve floor and spend envelopes decide what the swarm may even consider."""
+    import json
+
+    from ground_segment.gate import econ_ok, econ_record, econ_spent
+
+    monkeypatch.setenv("SWARM_RESERVE_USD", "400000")
+    fuel = candidate(max_cost_usd=160_000, revenue_usd=0)
+    rich, poor = {"tick": 2, "cash": 3_000_000}, {"tick": 2, "cash": 500_000}
+    assert econ_ok(world, poor, fuel) is None                       # 500k - 160k is under the 400k reserve
+    assert econ_ok(world, rich, fuel) == {"launch": 160_000}
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if '"econ_check"' in x]
+    assert [x["ok"] for x in lines] == [False, True] and "reserve" in lines[0]["why"] and lines[1]["envelope"] == "launch"
+    # approved spend accumulates: two fuel loads fit the $400k launch envelope, the third does not
+    econ_record(world, fuel, {"launch": 160_000})
+    econ_record(world, fuel, {"launch": 160_000})
+    assert econ_spent(world, 1) == {"launch": 320_000} and econ_ok(world, rich, fuel) is None
+    # free proposals pass; a paid proposal whose actions fit no envelope is refused
+    assert econ_ok(world, poor, candidate(max_cost_usd=0)) == {}
+    odd = candidate(max_cost_usd=5, spec={"steps": [{"name": "x", "actions": [{"kind": "mystery"}]}]})
+    assert econ_ok(world, rich, odd) is None
+    # an RFP bid reserves cost + bond, but only the bond (10% of the ask) counts against the $100k bond envelope
+    bid = candidate(max_cost_usd=178_500, spec={"steps": [{"name": "bid", "actions": [
+        {"kind": "submit_rfp_bid", "rfp_id": "r", "ask_payout": 285_000}]}]})
+    assert econ_ok(world, rich, bid) == {"rfp_bond": 28_500.0}
+
+
+def test_swarm_never_offers_a_proposal_that_breaks_the_reserve(world, monkeypatch):
+    monkeypatch.setenv("SWARM_RESERVE_USD", "400000")
+    w = worker(world, live=False)                                    # cash 100, cost 60: far under the reserve
+    assert step(w)["result"] == "wait" and step(w, now=100) is not None
+    assert world.get_cache("swarm_last_decision")["data"]["summary"]["proposals"] == []
+    w.model.choose.assert_not_called()                               # nothing eligible, so no model call is paid for
+    packet(world, 2, cash=3_000_000)
+    assert step(w, now=200)["result"] == "shadow"
+    assert not econ_spent_any(world)                                 # shadow mode records no spend
+
+
+def econ_spent_any(db):
+    from ground_segment.gate import econ_spent
+
+    return econ_spent(db, 1)
+
+
+def test_live_approval_counts_against_its_envelope(world):
+    assert step(worker(world))["result"] == "enqueued"
+    assert econ_spent_any(world) == {"launch": 60}
+
+
+def test_endgame_check_gates_swarm_proposals(world, capsys):
+    """Issue 97: end-of-match rules apply to every proposal, including free ones."""
+    import json
+
+    from ground_segment.gate import endgame_ok
+
+    def prop(*actions):
+        return candidate(max_cost_usd=0, spec={"steps": [{"name": "s", "actions": list(actions)}]})
+
+    lh2 = {"kind": "spot_trade", "node_id": "earth", "commodity": "lh2", "delta_tonnes": 16}
+    launch = {"kind": "launch_transit", "assembly_id": "asm1"}
+    mid, late = {"tick": 2_000}, {"tick": 10_080 - 600}
+    assert not endgame_ok(mid, prop(lh2))                    # LH2 boils off: never buy it without the launch that burns it
+    assert endgame_ok(mid, prop(lh2, launch))
+    assert endgame_ok(mid, prop(lh2, {"kind": "refuel_assembly", "assembly_id": "asm1"}))   # the planner's fuel mission
+    line = json.loads([x for x in capsys.readouterr().out.splitlines() if '"endgame_check"' in x][0])
+    assert line["ok"] is False and line["action"] == "spot_trade" and "LH2" in line["why"] and line["ticks_left"] == 8_080
+    bid = prop({"kind": "submit_rfp_bid", "rfp_id": "r", "ask_payout": 1})
+    dump = prop({"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -50})
+    repay = prop({"kind": "repay_credit", "amount": 1.0})
+    assert endgame_ok(mid, bid) and endgame_ok(mid, dump)
+    assert not endgame_ok(late, bid) and not endgame_ok(late, dump)   # last 600 ticks: no new bids, no stockpile dumps
+    assert endgame_ok(late, repay) and endgame_ok(late, candidate())  # repaying debt and refuelling stay allowed
+
+
+def test_swarm_drops_a_stockpile_dump_in_the_endgame(world):
+    w = worker(world, live=False, expires_tick=20_000)
+    packet(world, 10_080 - 500, cash=100)
+    assert step(w)["result"] == "shadow"                              # the default refuel proposal is still offered
+    dump = {"steps": [{"name": "s", "actions": [{"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -5}]}]}
+    w2 = worker(world, live=False, expires_tick=20_000, spec=dump)
+    assert step(w2, now=100)["result"] == "wait"
+    w2.model.choose.assert_not_called()
+
+
+def test_human_approved_spend_counts_against_its_envelope(world, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ground_segment.approvals import routes
+
+    monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
+    monkeypatch.setenv("SWARM_WRITE_KEY", "test-only")
+    monkeypatch.setenv("SWARM_MODE", "live")
+    w = worker(world)
+    assert step(w)["result"] == "proposed" and econ_spent_any(world) == {}
+    app = FastAPI()
+    routes(app, world, w.engine)
+    app.state.writer = SimpleNamespace(valid=lambda: True)
+    c = TestClient(app)
+    c.headers.update({"X-Swarm-Write-Key": "test-only", "X-Approver": "ops"})
+    assert c.post("/swarm/approve/" + candidate().mid).status_code == 200
+    assert econ_spent_any(world) == {"launch": 60}

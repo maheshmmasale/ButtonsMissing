@@ -33,7 +33,33 @@ async def sample(store, client, epoch, source):
     ):
         raise ValueError("unexpected market response")
     if store.get_cursor()["stream_epoch"] == epoch:
+        if source == "rfps":
+            announce_new_rfps(store, data)
         store.record_market(epoch, source, data)
+
+
+def announce_new_rfps(store, data):
+    """Log every RFP id that was not in the previous sample (issue 95). Bid windows are short and most RFPs
+    drew 0 bids, so a new one is worth a loud line. The first sample of an epoch is the baseline, not news."""
+    last = store.market_history("rfps")
+    if not last:
+        return
+    seen = {r["id"] for r in last[0]["payload"]["rfps"]}
+    for r in data["rfps"]:
+        if r["id"] not in seen:
+            log_event(
+                "market",
+                "rfp_released",
+                level="warning",
+                tick=data["tick"],
+                rfp_id=r["id"],
+                rfp_kind=r.get("kind"),
+                ceiling=r.get("payout"),
+                release_tick=r.get("release_tick"),
+                bid_deadline_tick=r.get("bid_deadline_tick"),
+                deliver_by_tick=r.get("deadline_tick"),
+                ticks_to_bid=(r.get("bid_deadline_tick") or data["tick"]) - data["tick"],
+            )
 
 
 async def poll_market(store, client):

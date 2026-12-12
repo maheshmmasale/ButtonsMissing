@@ -7,7 +7,7 @@ import os
 from fastapi import Depends, Header, HTTPException
 
 from .audit import AuditLog
-from .gate import fresh_pulse, stopped
+from .gate import econ_ok, econ_record, fresh_pulse, stopped
 from .policy import allowed, pause
 from .resources import actions, conflicts
 
@@ -53,6 +53,7 @@ def approve(engine, mid, actor):
         "swarm", "approval", {"mid": mid, "actor": actor, "tick": pulse["tick"]}
     )
     db.set_cache("approval:" + mid, approval)
+    econ_record(db, p, econ_ok(db, pulse, p))  # a human-approved spend counts against its envelope too
     engine.create_mission(mid, p.spec)
     db.set_cache(key, {"status": "APPROVED", "actor": actor})
     return {"mission_id": mid, "status": "APPROVED"}

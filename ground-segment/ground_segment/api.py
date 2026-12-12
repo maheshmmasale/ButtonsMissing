@@ -20,6 +20,7 @@ from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, rende
 from .events import ALL_KINDS, query_events, render_events_html, to_csv
 from .ingestor import IngestorRuntimeState
 from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
+from .log import log_event
 from .missions import MissionEngine
 from .ranks import (
     Leaderboard,
@@ -274,6 +275,28 @@ def create_app(
             raise HTTPException(503, "Market data requires internal authentication")
         rows = store.market_history(source, since_tick, limit)
         return {"count": len(rows), "stream_tick": store.get_cursor()["last_tick"], "snapshots": rows}
+
+    @app.get("/query/nev", dependencies=[Depends(verify_internal_key)])
+    def query_nev(since_tick: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)) -> dict:
+        """Every NEV component of our own leaderboard row over time (issue 98), from the $0 market history.
+        residual = server NEV minus the sum of the parts; anything but 0 means a term we do not know about."""
+        from astrokit.nev import NEV_ADD_FIELDS, NEV_SUB_FIELDS, nev_from_score
+
+        if not settings.internal_api_key:
+            raise HTTPException(503, "Market data requires internal authentication")
+        company = store.get_cursor()["company_id"]
+        fields = (*NEV_ADD_FIELDS, *NEV_SUB_FIELDS, "net_economic_value", "penalties", "dsn_downlink_cost",
+                  "booster_recovered_count", "utility_revenue")
+        samples = []
+        for snap in store.market_history("leaderboard", since_tick, limit):
+            row = next((r for r in snap["payload"]["leaderboard"] if r["score"].get("company_id") == company), None)
+            if row:
+                samples.append({"tick": snap["tick"], "rank": row.get("rank"), "residual": nev_from_score(row["score"])[1],
+                                **{k: row["score"].get(k) for k in fields}})
+        worst = max((abs(s["residual"] or 0.0) for s in samples), default=0.0)
+        if worst > 0.01:
+            log_event("economy", "nev_residual", level="warning", max_abs_residual=worst)
+        return {"count": len(samples), "max_abs_residual": worst, "samples": samples}
 
     @app.get("/query/packets", dependencies=[Depends(verify_internal_key)])
     def query_packets(

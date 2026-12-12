@@ -7,13 +7,14 @@ stream_lagged backfill over the free /v1/company/stream -> reconnect with backof
 This file only adds a JSONL sink, whoami every 15 s and our leaderboard row every 60 s.
 
 Endpoints used: ws-ticket, WS stream, /v1/company/stream, whoami, /v1/leaderboard,
-/v1/catalog (once, cached). All are listed as $0 in /docs/protocol. Full-state pulls are disabled twice over: cold_resync="off" and the shared
-StateBudgetExceeded guard capped at 0.
+/v1/catalog (once, cached). All are listed as $0 in /docs/protocol. State pulls are disabled by cold_resync="off"; the ingestor's shared
+DsnBudget guard sits behind that and fails closed.
 
 Writes to data/:
   stream.jsonl   {"recv_ts", "stream_epoch", "packet": <packet exactly as received>}
   whoami.jsonl   {"recv_ts", "whoami": {...}} every 15 s
   leaderboard.jsonl  our own row, every 60 s
+  rivals.jsonl   top 5 rows (rank, name, NEV, off-Earth assets, contracts), every 60 s
   gaps.jsonl     permanent gaps (packets the server had already evicted)
   catalog.json   /v1/catalog, fetched once
   stream.db      the team ingestor's own SQLite store (its cursor lives here)
@@ -64,7 +65,7 @@ def make_config() -> Config:
         url = "https://" + url
     return Config.from_env(base_url=url, token=token, db_path=str(DATA / "stream.db"),
                            catalog_cache_path=str(DATA / "catalog.json"),
-                           cold_resync="off", max_full_state_calls=0)
+                           cold_resync="off")
 
 
 def append(name: str, obj: dict):
@@ -102,6 +103,12 @@ def poll_loop(api: SpaceRaceAPI, whoami_s: float = 15.0, leaderboard_s: float = 
                 mine = next((r for r in rows if company_id and company_id in json.dumps(r)), None)
                 append("leaderboard.jsonl", {"recv_ts": time.time(), "tick": board.get("tick"),
                                              "teams": len(rows), "row": mine})
+                # top 5 only: other teams' detail fields come back blanked, these are the ones that don't
+                append("rivals.jsonl", {"recv_ts": time.time(), "tick": board.get("tick"), "top": [
+                    {"rank": r.get("rank"), **{k: (r.get("score") or {}).get(k) for k in (
+                        "company_id", "name", "net_economic_value",
+                        "physical_off_earth_assets_value", "contracts_completed")}}
+                    for r in rows[:5]]})
         except Exception as exc:  # keep the loop alive; the stream is the primary feed
             if getattr(exc, "status", None) == 429:
                 period = min(120.0, period * 2)

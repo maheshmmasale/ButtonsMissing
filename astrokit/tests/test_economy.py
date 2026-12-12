@@ -8,7 +8,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from astrokit import economy as E  # noqa: E402
 
-LA = "America/Los_Angeles"
 
 
 def test_nev_formula_and_multipliers():
@@ -66,8 +65,16 @@ def test_rfp_bid_clamps_and_refuses():
     assert not E.price_rfp_bid("r", 1_000_000, 0.0).bid
 
 
-def test_spend_gate_from_2pm():
-    cutoff = E.cutoff_today(datetime(2026, 12, 12, 20, 0, tzinfo=timezone.utc), tz_name=LA)   # 14:00 PST = 22:00 UTC
+def test_stockpile_factor_matches_catalog():
+    import json, pathlib
+    company = json.loads((pathlib.Path(__file__).parent / "data" / "catalog_live.json").read_text())["economy"]["company"]
+    assert E.NevParams().stockpile_mult == company["inventory_liquidation_factor"] == 0.85
+    assert E.SURFACE_INVENTORY_LIQUIDATION == company["surface_inventory_liquidation_factor"]
+    assert E.MATCH_END_TICK == json.loads((pathlib.Path(__file__).parent / "data" / "catalog_live.json").read_text())["meta"]["default_match_ticks"]
+
+
+def test_spend_gate_from_a_cutoff():
+    cutoff = datetime(2026, 12, 12, 22, 0, tzinfo=timezone.utc)   # any caller-chosen cutoff; the fixed 2 PM rule is gone (issue 92)
     acts = [{"kind": "build_assembly"}, {"kind": "spot_trade", "delta_tonnes": 5}, {"kind": "spot_trade", "delta_tonnes": -5},
             {"kind": "repay_credit"}, {"kind": "post_market_order", "side": "sell"}, {"kind": "post_market_order", "side": "buy"}]
     before = datetime(2026, 12, 12, 21, 59, tzinfo=timezone.utc)
@@ -83,3 +90,31 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_econ_check_each_rejection_rule():
+    asset = {"envelope": "revenue_asset", "cost_usd": 250_000, "p_success": 0.7, "rev_per_tick": 1_000,
+             "ticks_to_revenue": 5, "build_usd": 250_000, "fuel_usd": 133_000, "lifter_loss_usd": 199_000}
+    ok, why = E.econ_check(asset, cash=3_000_000, spent_by_envelope={}, ticks_left=5_000)
+    assert ok and "earns $3,496,500" in why
+    assert "reserve" in E.econ_check(asset, 600_000, {}, 5_000)[1]                             # 600k - 250k < 400k floor
+    assert "over the $700,000 cap" in E.econ_check(asset, 3_000_000, {"revenue_asset": 500_000}, 5_000)[1]
+    assert "NEV-negative" in E.econ_check(asset, 3_000_000, {}, 400)[1]                        # too late to earn it back
+    assert not E.econ_check({"envelope": "pad", "cost_usd": 650_000}, 3_000_000, {}, 5_000)[0]  # pads are $0 unless approved
+    assert not E.econ_check({"envelope": "mystery", "cost_usd": 1}, 3_000_000, {}, 5_000)[0]    # fails closed
+    loan = {"envelope": "launch", "cost_usd": 0, "kind": "draw_credit", "payback_ticks": 800}
+    assert "over the 500 limit" in E.econ_check(loan, 3_000_000, {}, 5_000)[1]
+    assert E.econ_check({**loan, "payback_ticks": 300}, 3_000_000, {}, 5_000)[0]
+    assert E.econ_check({"envelope": "hitl", "cost_usd": 2_000}, 3_000_000, {"hitl": 10_000}, 5_000)[0]
+
+
+def test_endgame_rules():
+    lh2 = {"kind": "spot_trade", "commodity": "lh2", "delta_tonnes": 16}
+    assert not E.endgame_check(lh2, ticks_left=5_000)[0] and E.endgame_check(lh2, 5_000, ticks_to_launch=10)[0]
+    for a in ({"kind": "submit_rfp_bid"}, {"kind": "spot_trade", "commodity": "lox", "delta_tonnes": -50},
+              {"kind": "spot_trade", "commodity": "lox", "delta_tonnes": 50}):
+        assert E.endgame_check(a, 5_000)[0] and not E.endgame_check(a, 600)[0]
+    assert E.endgame_check({"kind": "repay_credit"}, 10)[0]
+    assert E.endgame_todo(601, 100_000) == []
+    assert len(E.endgame_todo(600, 100_000)) == 1 and "repay" in E.endgame_todo(50, 100_000)[1]
+    assert len(E.endgame_todo(50, 0)) == 1

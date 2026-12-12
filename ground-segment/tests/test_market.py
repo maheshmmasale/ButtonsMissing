@@ -133,3 +133,42 @@ def test_new_opportunity_triggers_once_and_never_authorizes_dispatch(tmp_path):
     # freshness window is one full cycle: SLOT_TICKS * len(SOURCES) = 14 ticks
     assert market_brief(store, 16) == {}
     store.close()
+
+
+def test_new_rfp_is_announced_within_one_sampling_round(tmp_path, capsys):
+    import json
+
+    from ground_segment.market import SLOT_TICKS, announce_new_rfps
+
+    store = GroundStore(db_path=str(tmp_path / "rfp.db"))
+    old = {"id": "old", "kind": "sustained_power", "payout": 285000.0, "release_tick": 200, "bid_deadline_tick": 340}
+    new = {"id": "new", "kind": "delivery", "payout": 900000.0, "release_tick": 2301, "bid_deadline_tick": 2400, "deadline_tick": 6000}
+    announce_new_rfps(store, {"tick": 2300, "rfps": [old]})          # baseline: nothing to compare with, stays quiet
+    store.record_market(store.get_cursor()["stream_epoch"], "rfps", {"tick": 2300, "rfps": [old]})
+    assert "rfp_released" not in capsys.readouterr().out
+    # every source is sampled once per round of SLOT_TICKS x len(SOURCES) ticks, so the next rfps sample sees it
+    round_ticks = SLOT_TICKS * len(SOURCES)
+    announce_new_rfps(store, {"tick": 2300 + round_ticks, "rfps": [old, new]})
+    line = json.loads(capsys.readouterr().out.strip())
+    assert line["event"] == "rfp_released" and line["rfp_id"] == "new" and line["tick"] - new["release_tick"] < round_ticks
+    assert line["ceiling"] == 900000.0 and line["ticks_to_bid"] == 100 - round_ticks and line["rfp_kind"] == "delivery"
+    store.close()
+
+
+def test_query_nev_lists_components_and_flags_a_residual(tmp_path):
+    store = GroundStore(db_path=str(tmp_path / "nev.db"))
+    settings = _make_settings(internal_key="testing")
+    me = store.get_cursor()["company_id"]
+    score = {"company_id": me, "cash": 3_487_945.59, "fleet_value": 199_088.90, "inventory_value": 2_309.68,
+             "depot_inventory_value": 2_071.30, "credit_debt": 0.0, "dsn_downlink_cost": 98_407.43}
+    good = dict(score, net_economic_value=sum(v for k, v in score.items() if k not in ("company_id", "dsn_downlink_cost")))
+    epoch = store.get_cursor()["stream_epoch"]
+    store.record_market(epoch, "leaderboard", {"tick": 10, "leaderboard": [{"rank": 3, "score": good}, {"rank": 1, "score": {"company_id": "other"}}]})
+    store.record_market(epoch, "leaderboard", {"tick": 20, "leaderboard": [{"rank": 4, "score": dict(good, net_economic_value=good["net_economic_value"] - 500)}]})
+    with TestClient(create_app(settings, store, IngestorRuntimeState(), ControlLoopRuntimeState())) as api:
+        assert api.get("/query/nev").status_code == 401
+        body = api.get("/query/nev", headers={"X-Internal-Key": "testing"}).json()
+    assert body["count"] == 2 and [s["tick"] for s in body["samples"]] == [20, 10]
+    assert abs(body["samples"][1]["residual"]) < 0.01 and body["samples"][1]["fleet_value"] == 199_088.90
+    assert abs(body["max_abs_residual"] - 500) < 0.01                 # a $500 gap between server NEV and its parts is surfaced
+    store.close()

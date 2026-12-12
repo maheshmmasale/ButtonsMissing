@@ -13,6 +13,8 @@ from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .horizon import ticks_left
+
 DATA = Path(__file__).resolve().parent.parent / "data"
 BASELINE = 4_000_000
 # NEV terms from /docs/physics section 6, mapped to the fields we record.
@@ -223,6 +225,8 @@ class State:
             "nev_parts": self.nev_parts(), "impact": self.impact(ledger)[::-1][:200], "terms": NEV_TERMS, "board": self.board, "decisions": decisions(),
             "headline": {"cash": cash, "debt": last_p.get("debt"), "nev": last_w.get("nev"),
                          "tick": last_p.get("tick", last_w.get("tick")),
+                         # end-game = last 600 ticks (astrokit.economy.ENDGAME_TICKS): no new bids, no stockpile dumps, repay debt
+                         "ticks_left": None if last_p.get("tick", last_w.get("tick")) is None else ticks_left(last_p.get("tick", last_w.get("tick"))),
                          "cash_change": None if cash is None else cash - BASELINE,
                          "nev_change": None if last_w.get("nev") is None else last_w["nev"] - BASELINE,
                          "nev_age_s": None if not last_w else time.time() - last_w["recv_ts"],
@@ -260,7 +264,7 @@ canvas{width:100%;height:240px}.legend span{margin-right:14px}.sw{display:inline
 <div class="card wide"><h2>Cash, debt and NEV by tick</h2><div class="legend" id="lg1"></div><canvas id="c1"></canvas></div>
 <div class="card wide"><h2>NEV by component (stacked), with total NEV as the white line <span id="src" class="dim"></span></h2><div class="legend" id="lg3"></div><canvas id="c3"></canvas></div>
 <div class="card wide"><h2>Score impact per spend — estimate only: NEV is read every 15 s and other things happen between readings</h2><div id="impact"></div></div>
-<div class="card wide"><h2>Decisions — expected NEV change by 3:00 PM PT at default guesses; run python3 -m economy.decision NAME --p X for your own P</h2><div id="decisions"></div></div>
+<div class="card wide"><h2>Decisions — expected NEV change by match end (tick 10,080) at default guesses; run python3 -m economy.decision NAME --p X for your own P</h2><div id="decisions"></div></div>
 <div class="card"><h2>NEV formula terms and what we can measure</h2><div id="terms"></div></div>
 <div class="card"><h2>Spend ledger (latest first; running total is all cash movement since $4M)</h2><div id="ledger"></div></div>
 <div class="card"><h2>Events and messages (latest first)</h2><div id="feed"></div></div>
@@ -316,7 +320,7 @@ async function tick(){
   $('kpis').innerHTML=[['Cash',usd(h.cash),signed(h.cash_change)+' vs $4M'],['Debt',usd(h.debt),''],
     ['NEV',usd(h.nev),signed(h.nev_change)+' vs $4M'+(h.nev_age_s!=null?` <span class="dim">(${Math.round(h.nev_age_s)}s old)</span>`:'')],
     ['Rank',h.rank!=null?'#'+h.rank:'–',h.teams?'of '+h.teams+' teams':''],['Paid for state pulls',h.dsn_cost!=null?`<span class="${h.dsn_cost>0?'bad':''}">${usd(h.dsn_cost)}</span>`:'–','metered telemetry/state reads'],
-    ['Tick',h.tick??'–',''],['Recorder',dead?'<span class="bad">STALE</span>':'<span class="good">live</span>',he.seconds_since_packet==null?'no packets':Math.round(he.seconds_since_packet)+'s since last packet']]
+    ['Tick',h.tick??'–',h.ticks_left==null?'':(h.ticks_left<=600?'<span class="bad">END-GAME MODE: no new bids, no stockpile dumps, repay debt</span> ':'')+h.ticks_left+' ticks left'],['Recorder',dead?'<span class="bad">STALE</span>':'<span class="good">live</span>',he.seconds_since_packet==null?'no packets':Math.round(he.seconds_since_packet)+'s since last packet']]
     .map(k=>`<div class="kpi"><span>${k[0]}</span><b>${k[1]}</b><span>${k[2]}</span></div>`).join('');
   chart('c1','lg1',{Cash:d.series.cash,Debt:d.series.debt,NEV:d.series.nev});
   stack('c3','lg3',d.nev_parts);$('src').textContent='— '+d.nev_parts.source;

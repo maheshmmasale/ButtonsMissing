@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 # ---- [C] constants -----------------------------------------------------------
@@ -21,6 +21,8 @@ SPOT_ASK_OVER_MID = 1.07          # 1 + bid_ask_spread/2
 AMM_K_CHEMICAL = 0.00026
 AMM_K_BULK = 0.0052               # xenon / metals / parts
 SCRAP_HAIRCUT = 0.50              # non-export goods sold to Earth
+INVENTORY_LIQUIDATION = 0.85      # catalog economy.company.inventory_liquidation_factor: hub/pad stockpiles in NEV
+SURFACE_INVENTORY_LIQUIDATION = 0.08   # catalog surface_inventory_liquidation_factor: stock sitting on a surface outpost
 EXPORT_CURVE_SLOPE = 0.65         # P = P_base / (1 + 0.65 Q/Q_cap)
 EXPORT_BASE_USD = {               # per unit, from /docs/physics 6
     "beamed_energy": 480.0,       # $/MWh
@@ -43,8 +45,8 @@ class NevParams:
     default_asset_value_usd: float = 0.0
     # [P] multiplier on Earth-side/in-transit fleets, kits, recovered boosters, secondary pads
     fleet_value_mult: float = 1.0
-    # [P] "conservative" haircut on hub stockpiles: value = tonnes * mid_price * this
-    stockpile_mult: float = SCRAP_HAIRCUT
+    # [C] catalog: hub/pad stockpiles book at tonnes * mid_price * 0.85 (pass SURFACE_INVENTORY_LIQUIDATION for surface stock)
+    stockpile_mult: float = INVENTORY_LIQUIDATION
 
 
 @dataclass(frozen=True)
@@ -231,13 +233,6 @@ def is_illiquid_spend(action: Mapping[str, Any]) -> bool:
     return False
 
 
-def cutoff_today(now: datetime, hour: int = 14, tz_name: str = "America/Los_Angeles") -> datetime:
-    """Today's cutoff as an aware datetime. [P] the timezone of '2 PM' is an assumption (venue: Mountain View?)."""
-    from zoneinfo import ZoneInfo
-    local = now.astimezone(ZoneInfo(tz_name))
-    return datetime.combine(local.date(), time(hour), tzinfo=ZoneInfo(tz_name))
-
-
 def gate_actions(actions: Sequence[Mapping[str, Any]], now: datetime, cutoff: datetime) -> tuple[list, list]:
     """Split actions into (allowed, blocked). From `cutoff` on, illiquid spending is blocked;
     sells, repays, cancels and everything liquid still go through."""
@@ -247,3 +242,74 @@ def gate_actions(actions: Sequence[Mapping[str, Any]], now: datetime, cutoff: da
         return list(actions), []
     allowed = [a for a in actions if not is_illiquid_spend(a)]
     return allowed, [a for a in actions if is_illiquid_spend(a)]
+
+
+# ---- economic validator for swarm proposals (issue 96) -------------------------
+# All [P]: thresholds proposed in issue 96, to be mirrored in the orchestrator's static spec.
+MATCH_END_TICK = 10_080           # catalog meta.default_match_ticks (same number as economy/economy/horizon.py)
+RESERVE_FLOOR_USD = 400_000       # one fuel load + one lifter rebuild + stand runs + margin
+ENVELOPES_USD = {"revenue_asset": 700_000, "launch": 400_000, "hitl": 40_000, "p2p_buy": 50_000, "rfp_bond": 100_000, "pad": 0}
+INFRA_APPRAISAL = 0.88            # cost x 0.8 x 1.10: a deployed asset books BELOW what it cost, until a real one says otherwise
+MAX_CREDIT_PAYBACK_TICKS = 500
+
+
+def econ_check(proposal: Mapping[str, Any], cash: float, spent_by_envelope: Mapping[str, float], ticks_left: float,
+               reserve: float = RESERVE_FLOOR_USD, appraisal: float = INFRA_APPRAISAL) -> tuple[bool, str]:
+    """(ok, reason with the numbers) for one spend proposal. Fails closed: an unknown envelope is rejected.
+
+    proposal keys: envelope, cost_usd; for anything meant to earn: p_success, rev_per_tick, ticks_to_revenue,
+    build_usd, fuel_usd, lifter_loss_usd; for draw_credit: kind, payback_ticks. envelope_usd, when given, is the part of
+    cost_usd that counts against the envelope (an RFP bid reserves delivery cost + bond, but only the bond is "RFP bonds")."""
+    env, cost = proposal.get("envelope"), float(proposal.get("cost_usd", 0))
+    charge = float(proposal.get("envelope_usd", cost))
+    if env not in ENVELOPES_USD:
+        return False, f"unknown spend envelope {env!r}"
+    if cash - cost < reserve:
+        return False, f"cash after spend ${cash - cost:,.0f} is below the ${reserve:,.0f} reserve"
+    used = float(spent_by_envelope.get(env, 0))
+    if used + charge > ENVELOPES_USD[env]:
+        return False, f"{env} envelope: ${used:,.0f} spent + ${charge:,.0f} is over the ${ENVELOPES_USD[env]:,.0f} cap"
+    if proposal.get("kind") == "draw_credit" and float(proposal.get("payback_ticks", math.inf)) > MAX_CREDIT_PAYBACK_TICKS:
+        return False, f"credit pays back in {proposal.get('payback_ticks', 'unknown')} ticks, over the {MAX_CREDIT_PAYBACK_TICKS} limit"
+    if "rev_per_tick" in proposal:
+        p = float(proposal.get("p_success", 1.0))
+        earn = p * proposal["rev_per_tick"] * max(0.0, ticks_left - proposal.get("ticks_to_revenue", 0))
+        lose = (1 - appraisal * p) * proposal.get("build_usd", 0) + proposal.get("fuel_usd", 0) + proposal.get("lifter_loss_usd", 0)
+        if earn <= lose:
+            return False, f"NEV-negative to match end: earns ${earn:,.0f} in {ticks_left:,.0f} ticks, loses ${lose:,.0f}"
+        return True, f"ok: earns ${earn:,.0f}, loses ${lose:,.0f}, cash after ${cash - cost:,.0f}"
+    return True, f"ok: cash after ${cash - cost:,.0f}, {env} envelope ${used + charge:,.0f} of ${ENVELOPES_USD[env]:,.0f}"
+
+
+# ---- end-of-match playbook (issue 97) ------------------------------------------
+ENDGAME_TICKS = 600               # the last ~25 minutes: mistakes here cannot be earned back
+LH2_BUY_WINDOW_TICKS = 20         # LH2 boils off 0.22%/tick, so buy it right before the launch that burns it
+REPAY_DEBT_TICKS = 50
+
+
+def endgame_check(action: Mapping[str, Any], ticks_left: float, ticks_to_launch: float | None = None) -> tuple[bool, str]:
+    """(ok, reason) for one action under the end-of-match rules. New launches are judged by econ_check, which
+    already turns negative as ticks_left shrinks."""
+    kind = action.get("kind")
+    if kind == "spot_trade" and action.get("commodity") == "lh2" and float(action.get("delta_tonnes", 0)) > 0:
+        if ticks_to_launch is None or ticks_to_launch > LH2_BUY_WINDOW_TICKS:
+            return False, f"buy LH2 only within {LH2_BUY_WINDOW_TICKS} ticks of launch (boil-off 0.22%/tick)"
+    if ticks_left > ENDGAME_TICKS:
+        return True, "ok: not end-game yet"
+    if kind in ("submit_rfp_bid", "propose_p2p_contract", "propose_consortium"):
+        return False, "end-game: no new bids or contracts that could default before match end"
+    if kind == "spot_trade" and float(action.get("delta_tonnes", 0)) < 0:
+        return False, f"end-game: do not dump stockpiles (sold at {SCRAP_HAIRCUT}x, booked in NEV at {INVENTORY_LIQUIDATION}x)"
+    if kind in ("spot_trade", "post_market_order") and is_illiquid_spend(action):
+        return False, f"end-game: buying stock loses about 21% of NEV on the spot (paid {SPOT_ASK_OVER_MID}x mid, booked {INVENTORY_LIQUIDATION}x)"
+    return True, "ok"
+
+
+def endgame_todo(ticks_left: float, debt: float) -> list[str]:
+    """What the operator should be doing right now; empty before the end-game."""
+    if ticks_left > ENDGAME_TICKS:
+        return []
+    todo = ["END-GAME MODE: keep assets healthy (5% health or less is booked at 0.05x); no new bids, no stockpile dumps"]
+    if debt > 0 and ticks_left <= REPAY_DEBT_TICKS:
+        todo.append(f"repay ${debt:,.0f} credit debt now (debt is subtracted from NEV)")
+    return todo

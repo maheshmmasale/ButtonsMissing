@@ -6,10 +6,9 @@ import argparse
 import json
 import math
 import os
-from datetime import datetime, timezone
 
 import httpx
-from astrokit.economy import cutoff_today, price_rfp_bid
+from astrokit.economy import price_rfp_bid
 from astrokit.nev import NEV_ADD_FIELDS, NEV_SUB_FIELDS, nev_from_score
 
 from .log import log_event
@@ -62,14 +61,12 @@ def reconcile(pulse, board, company_id):
     }
 
 
-def evaluate(rfp, tick, cost, cash, now):
+def evaluate(rfp, tick, cost, cash):
     def skip(reason):
         return {"rfp_id": rfp["id"], "bid": False, "reason": reason}
 
     if not rfp["release_tick"] <= tick < rfp["bid_deadline_tick"]:
         return skip("outside bid window")
-    if now >= cutoff_today(now):
-        return skip("2 PM Pacific spending cutoff")
     if rfp.get("my_bid") is not None:
         return skip("already bid")
     if rfp.get("auction_mode") != "reverse_auction":
@@ -135,7 +132,6 @@ def main():
         orders=len(book["orders"]),
         recent_trades=len(book["recent_trades"]),
     )
-    now = datetime.now(timezone.utc)
     cash = (
         min(pulse["cash"], aligned["cash"])
         if snapshot["ledger_nev"] is not None and abs(snapshot["residual"]) < 0.01
@@ -147,7 +143,6 @@ def main():
             max(board["tick"], rfps["tick"], pulse["tick"]),
             args.costs.get(rfp["id"]),
             cash,
-            now,
         )
         log_event("economy", "rfp_bid_decision", **decision)
 
