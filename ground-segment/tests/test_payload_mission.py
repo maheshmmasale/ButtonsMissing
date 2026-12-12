@@ -149,7 +149,7 @@ def test_spec_starts_at_kit_blueprint_with_approvals_and_stricter_weather():
     assert all(s["approval"] is True for s in spec["steps"]) and check_payload_spec(spec) == []
     launch = spec["steps"][LAUNCH]
     assert launch["require_weather"] == "clear;max_shear_ms=30;max_lightning=0.1"  # Ryan's 0.10, not Dan's 0.15
-    assert launch["actions"][0]["kits"] == ["bm-power-kit-1"] and launch["actions"][0]["weather_override"] is False
+    assert launch["actions"][0]["kits"] == ["bm-power-kit-2"] and launch["actions"][0]["weather_override"] is False
     assert spec["ascent_sha12"] == "422c9f3efeac" and spec["payload_fdir_sha12"] == "2fcedd98933f"
     assert spec["steps"][LAUNCH]["preapprove"] == ["kit_deploy", "bind_payload_fdir"]
     assert spec["steps"][LAUNCH]["evidence"]["match"]["assembly_id"] == ASM
@@ -409,7 +409,7 @@ def test_shipyard_rejection_blocks_without_retry(tmp_path):
     w.engine.approve_step("p1", 1, "dan")
     w.tick()
     w.sim.pending.clear()
-    for name in ("other", "bm-power-leo-1"):
+    for name in ("other", "bm-power-leo-2"):
         w.packet("action_receipt", {"ok": False, "summary": f"blueprint '{name}' requires Vacuum Orbital Shipyard assembly"})
         w.tick()
         if name == "other":
@@ -521,6 +521,9 @@ def test_an_orphaned_lock_frees_after_a_minute(tmp_path):
     assert w.engine.claim_lock("payload_lock:kit:k", "m2") == "m2"
 
 SEQ_4362 = json.loads((Path(__file__).parent / "data" / "receipt_seq4362_kit_build_refused.json").read_text())
+# The real refusal named the v1 kit's blueprint; replay it against the kit the template builds now.
+SEQ_4362 = {**SEQ_4362, "summary": SEQ_4362["summary"].replace("bm-power-leo-1", __import__(
+    "ground_segment.orbit_mission", fromlist=["PowerKit"]).PowerKit().blueprint_name)}
 
 
 def _dispatch_kit_build(w):
@@ -542,7 +545,7 @@ def test_replayed_seq_4362_refusal_blocks_at_once_with_its_summary(tmp_path):
     w.tick()                                  # the refusal arrives and is processed in this tick
     m = w.mission()
     assert m["status"] == "BLOCKED", m
-    assert m["last_error"].startswith("receipt_failed: blueprint 'bm-power-leo-1' requires Vacuum Orbital Shipyard")
+    assert m["last_error"].startswith("receipt_failed: blueprint 'bm-power-leo-2' requires Vacuum Orbital Shipyard")
     assert "outcome unknown" not in m["last_error"]
 
 
@@ -566,3 +569,16 @@ def test_every_payload_step_has_refusal_identifiers_and_placeholders_resolve(tmp
     w.store.set_cache("mission_vars:p1", {"BP": "bp-777", "DEPLOYED": "asm-999"})
     step, missing = w.engine.resolve_step("p1", spec["steps"][-1])
     assert step["refusal_contains"] == ["asm-999"] and not missing
+
+
+def test_power_kit_is_earth_buildable():
+    """Receipt seq 4362: modules with an off-Earth BOM need an orbital shipyard, so kit_build is refused."""
+
+    from ground_segment.orbit_mission import PowerKit
+
+    off_earth = {"solar_power_transmitter", "compute_cluster", "nuclear_core", "ntp_thruster", "ion_thruster",
+                 "mass_driver", "frame_shipyard"}
+    kit = PowerKit()
+    assert not off_earth & {kit.frame, *kit.modules}
+    assert len(kit.modules) <= 8
+    assert kit.label != "bm-power-kit-1" and kit.blueprint_name != "bm-power-leo-1"
