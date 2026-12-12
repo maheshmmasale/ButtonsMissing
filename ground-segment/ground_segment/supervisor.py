@@ -13,6 +13,7 @@ from .control_loop import ControlLoop, ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState, StreamIngestor
 from .log import log_event
+from .market_poller import MarketPoller, MarketPollerRuntimeState
 
 
 async def run_supervisor() -> None:
@@ -25,11 +26,14 @@ async def run_supervisor() -> None:
 
     ingestor = StreamIngestor(settings=settings, store=store, client=client, runtime=ingestor_state)
     control_loop = ControlLoop(settings=settings, store=store, client=client, runtime=control_state)
+    market_state = MarketPollerRuntimeState()
+    market_poller = MarketPoller(settings=settings, store=store, client=client, runtime=market_state)
     app = create_app(
         settings=settings,
         store=store,
         ingestor_state=ingestor_state,
         control_state=control_state,
+        market_state=market_state,
     )
 
     log_event(
@@ -53,6 +57,7 @@ async def run_supervisor() -> None:
 
     ingestor_task = asyncio.create_task(ingestor.run_forever(stop_event))
     control_task = asyncio.create_task(control_loop.run_forever(stop_event))
+    market_task = asyncio.create_task(market_poller.run_forever(stop_event))
 
     try:
         await http_server.serve()
@@ -60,7 +65,8 @@ async def run_supervisor() -> None:
         stop_event.set()
         ingestor_task.cancel()
         control_task.cancel()
-        await asyncio.gather(ingestor_task, control_task, return_exceptions=True)
+        market_task.cancel()
+        await asyncio.gather(ingestor_task, control_task, market_task, return_exceptions=True)
         await client.aclose()
         store.close()
         log_event("supervisor", "stopped")

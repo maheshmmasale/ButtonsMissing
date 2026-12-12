@@ -110,6 +110,27 @@ class SpaceRaceClient:
     async def get_catalog(self) -> dict[str, Any]:
         return await self._request_safe("GET", "/v1/catalog", allow_retry=True)
 
+    async def get_market_macro(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/market/macro", allow_retry=True)
+
+    async def get_rfps(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/rfps", allow_retry=True)
+
+    async def get_p2p_listings(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/p2p/listings", allow_retry=True)
+
+    async def get_leaderboard(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/leaderboard", allow_retry=True)
+
+    async def get_comms(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/comms", allow_retry=True)
+
+    async def get_market_orderbook(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/market/orderbook", allow_retry=True)
+
+    async def get_p2p_contracts(self) -> dict[str, Any]:
+        return await self._request_safe("GET", "/v1/p2p/contracts", allow_retry=True)
+
     async def get_cold_recovery_state(self) -> dict[str, Any]:
         """Strictly metered (1 free per 32 ticks): call only on epoch resets."""
         return await self._request_safe("GET", "/v1/company/state", allow_retry=True)

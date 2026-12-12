@@ -316,3 +316,80 @@ def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
         assert directives[0]["queued_count"] == 1
     finally:
         store.close()
+
+
+class _FakeMarketClient:
+    def __init__(self, fail: str = "") -> None:
+        self.fail = fail
+
+    async def _ok(self, name: str) -> dict[str, Any]:
+        if name == self.fail:
+            raise RuntimeError("boom")
+        return {"src": name}
+
+    async def get_market_macro(self) -> dict[str, Any]:
+        return await self._ok("macro")
+
+    async def get_rfps(self) -> dict[str, Any]:
+        return await self._ok("rfps")
+
+    async def get_p2p_listings(self) -> dict[str, Any]:
+        return await self._ok("listings")
+
+    async def get_leaderboard(self) -> dict[str, Any]:
+        return await self._ok("leaderboard")
+
+    async def get_comms(self) -> dict[str, Any]:
+        return await self._ok("comms")
+
+    async def get_market_orderbook(self) -> dict[str, Any]:
+        return await self._ok("orderbook")
+
+    async def get_p2p_contracts(self) -> dict[str, Any]:
+        return await self._ok("contracts")
+
+
+def test_market_poller_round_robin_isolation_and_query(tmp_path: Path) -> None:
+    from ground_segment.market_poller import MarketPoller
+
+    store = GroundStore(db_path=str(tmp_path / "m.db"))
+    try:
+        settings = _make_settings(internal_key="k")
+        poller = MarketPoller(settings, store, _FakeMarketClient(fail="rfps"))  # type: ignore[arg-type]
+
+        assert poller.due(100) and not (asyncio.run(poller.poll_once(100)) == 0)
+        assert not poller.due(101)
+        assert poller.due(102)
+        written = [asyncio.run(poller.poll_once(102 + 2 * i)) for i in range(6)]
+        assert written == [0, 1, 1, 1, 1, 1]  # rfps (2nd in rotation) failed; others unaffected
+        assert poller.runtime.errors == 1
+
+        counts = store.get_market_snapshot_counts()
+        assert set(counts) == {"macro", "listings", "leaderboard", "comms", "orderbook", "contracts"}
+
+        app = create_app(settings, store, IngestorRuntimeState(), ControlLoopRuntimeState(), poller.runtime)
+        c = TestClient(app)
+        r = c.get("/query/market", params={"source": "macro"}, headers={"X-Internal-Key": "k"})
+        assert r.status_code == 200 and r.json()["snapshots"][0]["data"] == {"src": "macro"}
+        assert c.get("/query/market").status_code == 401
+        assert set(c.get("/query/market/latest", headers={"X-Internal-Key": "k"}).json()["latest"]) == set(counts)
+        assert c.get("/status").json()["market_poller"]["snapshot_counts"] == counts
+    finally:
+        store.close()
+
+
+def test_macro_trend_slopes(tmp_path: Path) -> None:
+    store = GroundStore(db_path=str(tmp_path / "t.db"))
+    try:
+        for tick, price, sat in [(0, 100.0, 0.1), (14, 114.0, 0.2), (28, 128.0, 0.3)]:
+            store.insert_market_snapshot(
+                "macro", tick, {"sectors": {"lunar_ice": {"clearing_price": price, "saturation": sat}}}
+            )
+        app = create_app(_make_settings(), store, IngestorRuntimeState(), ControlLoopRuntimeState())
+        body = TestClient(app).get("/query/market/macro_trend").json()
+        ice = body["sectors"]["lunar_ice"]
+        assert abs(ice["clearing_price"]["slope_per_tick"] - 1.0) < 1e-9
+        assert abs(ice["saturation"]["slope_per_tick"] - 0.1 / 14) < 1e-9
+        assert ice["clearing_price"]["latest"] == 128.0
+    finally:
+        store.close()

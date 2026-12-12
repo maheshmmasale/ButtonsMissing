@@ -13,6 +13,8 @@ from .config import Settings
 from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
+from .market_trend import compute_macro_trend
+from .market_poller import MarketPollerRuntimeState
 
 
 class DirectiveCreateRequest(BaseModel):
@@ -31,6 +33,7 @@ def create_app(
     store: GroundStore,
     ingestor_state: IngestorRuntimeState,
     control_state: ControlLoopRuntimeState,
+    market_state: MarketPollerRuntimeState | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Space Race Ground Segment",
@@ -49,6 +52,7 @@ def create_app(
     @app.get("/public/feed")
     def public_feed() -> dict[str, Any]:
         return {
+            "macro_trend": compute_macro_trend(store.query_market_snapshots(source="macro", limit=20)),
             "recent_flights": store.query_flights(limit=10),
             "recent_receipts": [
                 {
@@ -108,6 +112,14 @@ def create_app(
                 "last_error": control_state.last_error,
             },
             "last_ingestor_error": ingestor_state.last_error,
+            "market_poller": {
+                "snapshot_counts": store.get_market_snapshot_counts(),
+                "polls": market_state.polls if market_state else 0,
+                "last_polled_tick": market_state.last_polled_tick if market_state else None,
+                "errors": market_state.errors if market_state else 0,
+                "rate_limited": market_state.rate_limited if market_state else 0,
+                "last_error": market_state.last_error if market_state else "",
+            },
         }
 
     @app.get("/query/telemetry", dependencies=[Depends(verify_internal_key)])
@@ -166,6 +178,31 @@ def create_app(
     def query_receipts(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
         rows = store.query_receipts(limit=limit)
         return {"count": len(rows), "receipts": rows}
+
+    @app.get("/query/market", dependencies=[Depends(verify_internal_key)])
+    def query_market(
+        source: str = Query(default="", description="macro|rfps|listings|leaderboard|comms|orderbook|contracts"),
+        since_tick: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        rows = store.query_market_snapshots(source=source, since_tick=since_tick, limit=limit)
+        return {"count": len(rows), "counts_by_source": store.get_market_snapshot_counts(), "snapshots": rows}
+
+    @app.get("/query/market/latest", dependencies=[Depends(verify_internal_key)])
+    def query_market_latest() -> dict[str, Any]:
+        latest: dict[str, Any] = {}
+        for src in ("macro", "rfps", "listings", "leaderboard", "comms", "orderbook", "contracts"):
+            rows = store.query_market_snapshots(source=src, limit=1)
+            if rows:
+                latest[src] = rows[0]
+        return {"latest": latest}
+
+    @app.get("/query/market/macro_trend", dependencies=[Depends(verify_internal_key)])
+    def query_macro_trend(
+        window_snapshots: int = Query(default=20, ge=2, le=1000, description="most recent macro snapshots to fit"),
+    ) -> dict[str, Any]:
+        rows = store.query_market_snapshots(source="macro", limit=window_snapshots)
+        return compute_macro_trend(rows)
 
     @app.get("/directives", dependencies=[Depends(verify_internal_key)])
     def list_directives(
@@ -258,6 +295,15 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
   </div>
 
+  <div class="card" style="margin-top:16px">
+    <h2>Market Data Recorder (public $0 endpoints)</h2>
+    <div class="sub" id="mkt-sub" style="margin-bottom:8px">—</div>
+    <div class="cols">
+      <table><thead><tr><th>Source</th><th>Snapshots</th></tr></thead><tbody id="mkt-counts"><tr><td colspan="2" class="sub">No snapshots yet</td></tr></tbody></table>
+      <table><thead><tr><th>Sector</th><th>Clearing price</th><th>Price slope/tick</th><th>Saturation</th><th>Sat. slope/tick</th></tr></thead><tbody id="mkt-trend"><tr><td colspan="5" class="sub">No macro trend yet</td></tr></tbody></table>
+    </div>
+  </div>
+
   <script>
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     async function refresh() {
@@ -289,6 +335,19 @@ DASHBOARD_HTML = """<!doctype html>
         document.getElementById('packets').innerHTML = pkEntries.length
           ? pkEntries.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${v}</td></tr>`).join('')
           : '<tr><td colspan="2" class="sub">No packets ingested yet</td></tr>';
+
+        const mp = st.market_poller || {};
+        document.getElementById('mkt-sub').textContent =
+          `polls: ${mp.polls ?? 0} · last tick: ${mp.last_polled_tick ?? '—'} · errors: ${mp.errors ?? 0} · rate-limited (429): ${mp.rate_limited ?? 0}` + (mp.last_error ? ` · last error: ${mp.last_error}` : '');
+        const mc = Object.entries(mp.snapshot_counts || {});
+        document.getElementById('mkt-counts').innerHTML = mc.length
+          ? mc.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${v}</td></tr>`).join('')
+          : '<tr><td colspan="2" class="sub">No snapshots yet</td></tr>';
+        const fmt = (x, d=4) => (x == null ? '—' : Number(x).toFixed(d));
+        const mt = Object.entries((fd.macro_trend || {}).sectors || {});
+        document.getElementById('mkt-trend').innerHTML = mt.length
+          ? mt.map(([sid, m]) => `<tr><td class="mono">${esc(sid)}</td><td class="mono">${fmt(m.clearing_price.latest, 2)}</td><td class="mono">${fmt(m.clearing_price.slope_per_tick)}</td><td class="mono">${fmt(m.saturation.latest)}</td><td class="mono">${fmt(m.saturation.slope_per_tick, 5)}</td></tr>`).join('')
+          : '<tr><td colspan="5" class="sub">No macro trend yet</td></tr>';
 
         const recs = fd.recent_receipts || [];
         document.getElementById('receipts').innerHTML = recs.length

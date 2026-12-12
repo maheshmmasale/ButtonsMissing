@@ -28,6 +28,7 @@ class Settings:
     internal_api_key: str
     anthropic_api_key: str
     durable_api_key: str
+    market_poll_every_ticks: int = 2  # one request per N ticks, round-robin over 7 sources
 
     @property
     def ws_base_url(self) -> str:
@@ -60,4 +61,5 @@ def load_settings() -> Settings:
         internal_api_key=_clean(os.getenv("INTERNAL_API_KEY")),
         anthropic_api_key=_clean(os.getenv("ANTHROPIC_API_KEY")),
         durable_api_key=_clean(os.getenv("DURABLE_API_KEY")),
+        market_poll_every_ticks=max(1, int(_clean(os.getenv("MARKET_POLL_EVERY_TICKS")) or "2")),
     )

@@ -130,6 +130,19 @@ SCHEMA_STATEMENTS = [
         updated_at  TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS market_snapshots (
+        source       TEXT    NOT NULL,
+        tick         INTEGER NOT NULL,
+        captured_at  TEXT    NOT NULL,
+        payload_json TEXT    NOT NULL,
+        PRIMARY KEY (source, tick, captured_at)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_market_source_tick
+        ON market_snapshots (source, tick DESC)
+    """,
 ]
 
 
@@ -775,6 +788,44 @@ class GroundStore:
                   FROM stream_packets
                  WHERE tick >= ?
                  ORDER BY stream_epoch DESC, seq DESC
+                 LIMIT ?
+                """,
+                (since_tick, limit),
+            )
+        for r in rows:
+            r["data"] = json.loads(r.pop("payload_json"))
+        return rows
+
+    def insert_market_snapshot(self, source: str, tick: int, payload: Any) -> None:
+        self._execute(
+            "INSERT INTO market_snapshots (source, tick, captured_at, payload_json) VALUES (?, ?, ?, ?)",
+            (source, int(tick), _utc_now(), json.dumps(payload)),
+        )
+
+    def get_market_snapshot_counts(self) -> dict[str, int]:
+        rows = self._fetchall("SELECT source, COUNT(*) AS cnt FROM market_snapshots GROUP BY source")
+        return {str(r["source"]): int(r["cnt"]) for r in rows}
+
+    def query_market_snapshots(self, source: str = "", since_tick: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 1000))
+        if source:
+            rows = self._fetchall(
+                """
+                SELECT source, tick, captured_at, payload_json
+                  FROM market_snapshots
+                 WHERE source = ? AND tick >= ?
+                 ORDER BY tick DESC, captured_at DESC
+                 LIMIT ?
+                """,
+                (source, since_tick, limit),
+            )
+        else:
+            rows = self._fetchall(
+                """
+                SELECT source, tick, captured_at, payload_json
+                  FROM market_snapshots
+                 WHERE tick >= ?
+                 ORDER BY tick DESC, captured_at DESC
                  LIMIT ?
                 """,
                 (since_tick, limit),
