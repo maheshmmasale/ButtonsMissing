@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from . import charters, messages, scoring
+from . import capabilities, charters, messages, scoring
 from . import constants as k
 from .world import view
 
@@ -85,7 +85,14 @@ class Company:
             d = view("vp_infra", f).get("data") or {}
             return {"fresh": bool(d.get("fresh")), "lag_ticks": int(_n(d.get("last_packet_age_s")) // 2.5), "dispatch_open": False}
 
-        return {("vp_launch", "delivery_quote"): delivery_quote, ("cfo", "score"): score,
+        def build_request(args):
+            cap, due = str(args.get("capability") or ""), int(_n(args.get("needed_by_tick")))
+            tid = f"build:{capabilities.slug(cap)}"
+            self.org.add_task("vp_infra", "platform_eng", f"Build: {cap}", self.tick, due_tick=due,
+                              detail={"reason": str(args.get("reason") or "")}, task_id=tid)
+            return {"accepted": True, "task_id": tid, "eta_tick": due}
+
+        return {("vp_infra", "build_request"): build_request, ("vp_launch", "delivery_quote"): delivery_quote, ("cfo", "score"): score,
                 ("vp_orbital", "asset_status"): asset_status, ("vp_markets", "price_quote"): price_quote,
                 ("vp_infra", "data_status"): data_status}
 
@@ -134,6 +141,18 @@ class Company:
             self.org.set_goal(owner, "ceo", objective, kpi, target, t, deadline_tick=deadline, budget_usd=budget)
             messages.send(self.org, "goal", "ceo", owner, t,
                           {"objective": objective, "kpi": kpi, "target": target, "deadline_tick": deadline, "budget_usd": budget}, ttl_ticks=400)
+
+    def request_builds(self) -> None:
+        """Each VP asks the platform team to build its first two missing capabilities (idempotent by task id)."""
+        t = self.tick
+        for vp in VPS:
+            for c in capabilities.missing(vp)[:2]:
+                reason = f"blocks goal of {vp}" + (f" (issue #{c['issue']})" if c.get("issue") else "")
+                if vp == "vp_infra":
+                    self.org.add_task("vp_infra", "platform_eng", f"Build: {c['capability']}", t, due_tick=t + 600,
+                                      detail={"reason": reason}, task_id=f"build:{capabilities.slug(c['capability'])}")
+                else:
+                    self.ask(vp, "vp_infra", "build_request", {"capability": c["capability"], "needed_by_tick": t + 600, "reason": reason})
 
     # ------------------------------------------------------------ VP reactions to attention items
     def handle(self, item: dict) -> None:
@@ -263,6 +282,7 @@ class Company:
         now, did = self.clock(), []
         if self.last_ceo is None or now - self.last_ceo >= CEO_REVIEW_S:
             self.ceo_review()
+            self.request_builds()
             self.last_ceo = now
             did.append("ceo_review")
         for item in new_items:

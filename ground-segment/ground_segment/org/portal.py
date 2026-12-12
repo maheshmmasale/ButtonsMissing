@@ -11,7 +11,7 @@ import math
 import re
 from typing import Any, Callable
 
-from . import charters
+from . import capabilities, charters
 
 MATCH_END_TICK = 10080
 MAX_STR = 240
@@ -22,7 +22,7 @@ REDACTED = "[redacted]"
 
 TITLES = {
     "ceo": "CEO", "vp_launch": "VP Launch & Flight", "vp_orbital": "VP Orbital Assets",
-    "vp_markets": "VP Markets & Sales", "cfo": "CFO", "vp_infra": "VP Infra & Reliability",
+    "vp_markets": "VP Markets & Sales", "cfo": "CFO", "vp_infra": "VP Infra & Platform Engineering",
     "vp_ventures": "VP New Ventures",
 }
 COMPANY_KEYS = ("tick", "ticks_left", "nev", "rank", "teams", "cash", "orbit_achieved", "revenue_per_tick")
@@ -243,6 +243,12 @@ def snapshot(org, facts: dict, mode: str = "shadow", loop: dict | None = None) -
                            for t in tasks_by.get(agent, [])[:PER_AGENT_LIMIT]],
         })
 
+    caps = {a: [{k: c.get(k) for k in ("capability", "status", "evidence", "issue")} for c in capabilities.for_agent(a)]
+            for a in charters.agents()}
+    backlog = [{"title": t.get("title"), "due_tick": t.get("due_tick"), "status": t.get("status"),
+                "reason": (t.get("detail") or {}).get("reason", "")}
+               for t in tasks_by.get("vp_infra", []) if str(t.get("task_id") or "").startswith("build:")]
+
     feed = [{"tick": m.get("tick"), "type": m.get("type"), "sender": m.get("sender"), "recipient": m.get("recipient"),
              "summary": summarize_message(str(m.get("type") or ""), m.get("body"))}
             for m in org.messages(limit=FEED_LIMIT)]
@@ -251,6 +257,7 @@ def snapshot(org, facts: dict, mode: str = "shadow", loop: dict | None = None) -
     snap = {
         "company": company, "mode": mode, "loop": dict(loop or {}),
         "org": org_rows, "feed": feed, "decisions": decisions,
+        "capabilities": caps, "capability_summary": capabilities.summary(), "build_backlog": backlog,
         "access_matrix": access, "sharing_rules": list(cfg.get("sharing_rules") or []),
         "counts": {
             "goals": len(goals), "open_tasks": len(tasks), "open_attention": len(attention),
@@ -337,6 +344,21 @@ def render_html(snap: dict) -> str:
         stats.append(stat("loop started", str(loop.get("started_at"))[:19]))
     badge = (f"<div class='badge shadow'>{e(SHADOW_BADGE)}</div>" if mode == "shadow"
              else f"<div class='badge live'>{e(str(mode or 'unknown').upper())} MODE: approved decisions are sent to the game</div>")
+    extra = ""
+    cd = loop.get("ceo_directive")
+    if isinstance(cd, dict) and cd.get("directive"):
+        focus = f" (focus: {who(cd.get('focus_org'))})" if cd.get("focus_org") else ""
+        at = f" at tick {tick(cd.get('tick'))}" if cd.get("tick") is not None else ""
+        extra += (f"<div class=rule style='border-left-color:#fbbf24;color:#fbbf24'><b>CEO directive:</b> "
+                  f"{e(cd.get('directive'))}{focus}{at}</div>")
+    llm = loop.get("llm")
+    if isinstance(llm, dict):
+        ratio = _f(llm.get("cache_hit_ratio"))
+        extra += (f"<p class=d>Claude calls: {e(_fmt_val(llm.get('calls') or 0))} · {e(fmt_money(llm.get('usd')))} · "
+                  f"cache hit ratio {f'{ratio:.0%}' if ratio is not None else 'n/a'}"
+                  f" <span class=d>(in {e(_fmt_val(llm.get('input_tokens')))}, out {e(_fmt_val(llm.get('output_tokens')))}, "
+                  f"cache read {e(_fmt_val(llm.get('cache_read_tokens')))}, cache write {e(_fmt_val(llm.get('cache_write_tokens')))} tokens)</span></p>")
+    csum = snap.get("capability_summary") or {}
     cn = snap.get("counts") or {}
     counts = " · ".join(f"{e(_fmt_val(cn.get(k)))} {label}" for k, label in (
         ("goals", "active goals"), ("open_tasks", "open tasks"), ("open_attention", "open attention items"),
@@ -393,6 +415,10 @@ def render_html(snap: dict) -> str:
                 for t in a["open_tasks"]) + "</ul>")
         else:
             parts.append("<div class=empty>no open tasks</div>")
+        cs = csum.get(a.get("agent"))
+        if cs:
+            parts.append(f"<div class=d style='margin-top:8px'>can do: {e(cs.get('built'))} built · "
+                         f"{e(cs.get('partial'))} partial · {e(cs.get('missing'))} missing</div>")
         if a.get("decides_alone"):
             parts.append(f"<div class=d style='margin-top:8px'>decides alone: {e(', '.join(map(str, a['decides_alone'])))}</div>")
         return "".join(parts) + "</div>"
@@ -441,14 +467,40 @@ def render_html(snap: dict) -> str:
               ) if arows else "<div class=empty>no access matrix</div>"
     rules = " · ".join(e(str(r).replace("_", " ")) for r in snap.get("sharing_rules") or [])
 
+    # capabilities
+    cap_color = {"built": "#34d399", "partial": "#fbbf24", "missing": "#f87171"}
+    crows = []
+    for agent, rows in (snap.get("capabilities") or {}).items():
+        for c in rows or []:
+            iss = c.get("issue")
+            crows.append(f"<tr><td style='white-space:nowrap'>{who(agent)}</td><td>{e(c.get('capability'))}</td>"
+                         f"<td>{tag(c.get('status'), cap_color.get(str(c.get('status')), '#8c96ab'))}</td>"
+                         f"<td>{e(c.get('evidence'))}</td><td>{'#' + e(iss) if iss else ''}</td></tr>")
+    caps_html = ("<table><tr><th>org</th><th>capability</th><th>status</th><th>evidence</th><th>issue</th></tr>"
+                 + "".join(crows) + "</table>") if crows else "<div class=empty>no capability map</div>"
+    brows = [f"<li>{e(b.get('title'))}<div class=d>{e(b.get('status'))}"
+             f"{' · due tick ' + tick(b.get('due_tick')) if b.get('due_tick') is not None else ''}"
+             f"{' · ' + e(b.get('reason')) if b.get('reason') else ''}</div></li>" for b in snap.get("build_backlog") or []]
+    backlog_html = "<ul>" + "".join(brows) + "</ul>" if brows else "<div class=empty>no build requests yet</div>"
+
+    loop_d = snap.get("loop") or {}
+    memos = "".join(f"<li><b>to {e(str(g.get('recipient')))}</b> · tick {e(str(g.get('tick')))} · {e(str(g.get('author') or 'board'))}"
+                    f"<div class=d>{e(str(g.get('text') or '')[:600])}</div></li>" for g in loop_d.get("guidance") or [])
+    guidance_html = f"<h2>Board guidance</h2><ul>{memos or '<li class=d>no active guidance</li>'}</ul>"
+    if loop_d.get("guidance_form"):
+        from .guidance import FORM_HTML
+        guidance_html += FORM_HTML
     return f"""<!doctype html><html><head><meta charset=utf-8><meta http-equiv="refresh" content="5">
 <title>ButtonsMissing Org: autonomous company portal</title><style>{_CSS}</style></head><body>
 <h1>ButtonsMissing Org: autonomous company portal</h1>
 <div class=strip>{''.join(stats)}</div>
 {badge}
-<div class=rule>{e(DELTA_NEV_RULE)}</div>
+{extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
 <p class=d>{counts} · read-only · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
+{guidance_html}
 <h2>Org chart</h2>{chart}
+<h2>Capabilities: what each org can do today</h2>{caps_html}
+<h2>Platform build backlog (VP Infra &amp; Platform Engineering)</h2>{backlog_html}
 <h2>Decisions</h2>{decisions}
 <h2>Live feed</h2>{feed}
 <h2>Need-to-know</h2>{access}

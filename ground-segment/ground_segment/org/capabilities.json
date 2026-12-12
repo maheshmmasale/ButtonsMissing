@@ -1,0 +1,65 @@
+{
+  "verified": "2026-12-12 ~14:00 PT against main 6fe0e70, live Azure and open GitHub issues",
+  "statuses": {"built": "works today", "partial": "exists but incomplete or unproven", "missing": "not built"},
+  "agents": {
+    "ceo": [
+      {"capability": "Set company and org goals with deadlines and budgets", "status": "built", "evidence": "org/agents.py ceo_review"},
+      {"capability": "Reallocate budgets on results", "status": "partial", "evidence": "halves discretionary budgets when the CFO reports red"},
+      {"capability": "Strategic review by Claude with a shared cached prefix", "status": "missing", "evidence": "org loop is deterministic today"},
+      {"capability": "Assign work to humans as GitHub issues", "status": "missing", "evidence": "tasks are rows only"},
+      {"capability": "Send approved decisions to the game through the gate", "status": "missing", "evidence": "shadow only", "issue": 81}
+    ],
+    "vp_launch": [
+      {"capability": "Qualified ascent to LEO", "status": "built", "evidence": "flown at tick 1682; ascent_starter_*.py"},
+      {"capability": "Launch as a tested mission", "status": "built", "evidence": "orbit_mission.py, launch.py"},
+      {"capability": "Delivery quotes for other orgs", "status": "built", "evidence": "service interface delivery_quote"},
+      {"capability": "Booster recovery", "status": "missing", "evidence": "fails in the twin from the real handoff", "issue": 31},
+      {"capability": "Transfer planner on whole ticks (GEO, Moon, L1)", "status": "missing", "issue": 52},
+      {"capability": "Vehicle designer", "status": "missing", "issue": 53},
+      {"capability": "Reentry and return capsule", "status": "missing", "issue": 55},
+      {"capability": "Docking", "status": "missing", "issue": 57},
+      {"capability": "Check actions against the server schema before sending", "status": "missing", "issue": 48}
+    ],
+    "vp_orbital": [
+      {"capability": "Orbital survival program (step_site)", "status": "built", "evidence": "site_fdir_orbital.py; autonomy stand 4/4"},
+      {"capability": "Asset health monitoring and alerts", "status": "built", "evidence": "org/pulse.py asset_unhealthy"},
+      {"capability": "Revenue kit blueprint and build", "status": "partial", "evidence": "economy/first_asset.py, payload_review.py", "issue": 91},
+      {"capability": "Deploy a kit in orbit and bind its program", "status": "missing", "issue": 25},
+      {"capability": "Repair and maintenance actions", "status": "partial", "evidence": "specialists propose repair_assembly only"}
+    ],
+    "vp_markets": [
+      {"capability": "Market data recorder", "status": "built", "evidence": "market.py"},
+      {"capability": "In-game listings", "status": "built", "evidence": "lst-38448, lst-38609, lst-39144 live"},
+      {"capability": "Accept valid licence purchases", "status": "built", "evidence": "accept.py; sales-agent app"},
+      {"capability": "Exchange catalog with trust scores and base rentals", "status": "built", "evidence": "live /exchange"},
+      {"capability": "Detect newly opened RFPs", "status": "built", "evidence": "org/pulse.py rfp_open"},
+      {"capability": "Bid on RFPs", "status": "missing", "issue": 80},
+      {"capability": "Pad tariff and dish peering", "status": "missing", "issue": 99},
+      {"capability": "Dealer trades in physical goods", "status": "partial", "evidence": "draft legs only; settlement unproven"}
+    ],
+    "cfo": [
+      {"capability": "ΔNEV scoring with sourced inputs", "status": "built", "evidence": "org/scoring.py"},
+      {"capability": "Reserve-floor veto", "status": "built", "evidence": "org/scoring.py veto_reserve"},
+      {"capability": "NEV reconciliation against the server", "status": "built", "evidence": "economy_report.py"},
+      {"capability": "Continuous NEV component tracking", "status": "missing", "issue": 98},
+      {"capability": "End-of-match playbook", "status": "partial", "evidence": "gate endgame check", "issue": 97},
+      {"capability": "One launch economics model", "status": "missing", "issue": 93}
+    ],
+    "vp_infra": [
+      {"capability": "Stream ingestor and ledger", "status": "built", "evidence": "ingestor.py, db.py; 0 gaps"},
+      {"capability": "Single action writer", "status": "built", "evidence": "writer.py leader lease", "issue": 60},
+      {"capability": "Paid-telemetry guard and spend alarm", "status": "built", "evidence": "dsn_budget.py; org/pulse.py dsn_spend"},
+      {"capability": "Reproducible deploys", "status": "built", "evidence": "images tagged by git SHA"},
+      {"capability": "Log retention and alerts", "status": "missing", "issue": 61},
+      {"capability": "Truthful health checks and restarts", "status": "missing", "issue": 62},
+      {"capability": "CI on every push", "status": "missing", "issue": 28},
+      {"capability": "Platform build backlog: build what other orgs request", "status": "missing", "evidence": "no intake yet"}
+    ],
+    "vp_ventures": [
+      {"capability": "Business case to the Investment Committee", "status": "built", "evidence": "org/agents.py (one template)"},
+      {"capability": "Market trend analysis", "status": "partial", "evidence": "market_trend.py"},
+      {"capability": "Competitor analysis", "status": "partial", "issue": 95},
+      {"capability": "Run pilots", "status": "missing"}
+    ]
+  }
+}

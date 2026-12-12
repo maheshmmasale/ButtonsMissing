@@ -63,7 +63,7 @@ Inputs come from the physics and economics modules (simulator sweeps, flight rec
                           CEO  (max NEV at match end; chairs the Investment Committee)
      ┌───────────┬───────────┬──────────────┬─────────────┬──────────────┐
  VP Launch    VP Orbital   VP Markets      CFO          VP Infra &    VP New
- & Flight     Assets       & Sales                      Reliability   Ventures
+ & Flight     Assets       & Sales                      Platform Eng  Ventures
   Flight Eng   Asset ops    Trader / RFPs   ΔNEV scorer  Ingest/gate   Business analysts
   Mission      FDIR         Sales/Exchange  Treasury     Cost / DSN    Venture leads
   Planner      Maintenance  Pricing         End-game     Uptime        (one per bet)
@@ -79,7 +79,7 @@ Inputs come from the physics and economics modules (simulator sweeps, flight rec
 | **VP Orbital Assets** | Keep assets alive and earning | Orbital stations, site programs | Revenue per tick, asset health > 80%, zero losses | Repairs, duty-cycle policy | Scrap/deorbit; spend > $100k |
 | **VP Markets & Sales** | Turn capability into cash | Exchange, listings, RFP bids, P2P contracts | Licence revenue, RFP win rate, zero defaults | Listings and prices within guardrails; accepting valid purchases | RFP bids > $500k; consortiums |
 | **CFO** | Protect and grow value | Cash, credit, ΔNEV scoring, end-game playbook | Cash ≥ reserve floor, debt at match end = 0 | Scores every proposal; vetoes reserve breaches | Credit draws |
-| **VP Infra & Reliability** | Keep the company online and honest | Ingestor, gate, deploys, running costs | 0 data gaps, 0 paid-telemetry spend, uptime | Pausing dispatch (kill switch) on anomalies | Deploys in critical windows |
+| **VP Infra & Platform Engineering** | Keep the company online and build what other orgs need | Ingestor, gate, deploys, running costs, platform build backlog | 0 data gaps, 0 paid-telemetry spend, uptime | Pausing dispatch (kill switch) on anomalies | Deploys in critical windows |
 | **VP New Ventures** | Find the next revenue line | Business cases, pilots | Proposals per review, pilot ΔNEV | Research; pilots ≤ $25k | Every new business → Investment Committee |
 
 ## Decision rights
@@ -128,6 +128,11 @@ Agents never chat freely and never read each other's context. Everything is a ty
 | Any → **Orbital Assets** | Is asset A available and healthy? | `{available, health_band, revenue_per_tick}` |
 | Launch, Orbital, Ventures → **Markets** | Price / demand for X? | `{unit_price, depth, trend}` |
 | Any → **Infra** | Is the data fresh? Can we dispatch? | `{fresh, lag_ticks, dispatch_open}` |
+| Any → **Infra & Platform** | Please build capability C by tick T | `{accepted, task_id, eta_tick}` |
+
+## What each org can do today
+
+The capability map lives in `ground-segment/ground_segment/org/capabilities.json` and lists, per org, what is built, partial or missing. It is shown on the portal. Each VP files a build request with the platform team (inside VP Infra & Platform Engineering) for its missing capabilities.
 
 **Who can read what**
 

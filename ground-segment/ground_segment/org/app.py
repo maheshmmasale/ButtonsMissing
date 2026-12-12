@@ -18,7 +18,9 @@ import uvicorn
 from ..config import load_settings
 from ..db import GroundStore
 from ..log import log_event
+from . import guidance
 from .agents import Company
+from .llm import DIRECTIVE_KEY, Brain
 from .portal import create_app, snapshot
 from .pulse import pulse
 from .store import OrgStore
@@ -69,18 +71,35 @@ async def run() -> None:
     else:
         ledger = GroundStore(db_path=settings.db_path)
     org = OrgStore(ledger)
+    guidance.init(org)
     company = Company(org)
     loop_info = {"pulses": 0, "last_pulse_at": None, "started_at": datetime.now(timezone.utc).isoformat(),
                  "llm_calls": 0, "llm_usd": 0.0, "pulse_seconds": PULSE_S, "last_error": "", "active": False}
     state = {"facts": {}}
+    key = os.getenv("ANTHROPIC_API_KEY", "")
+    brain = None
+    if key and key != "placeholder" and os.getenv("ORG_LLM") == "on":
+        brain = Brain(key, ledger, cap_usd=float(os.getenv("ORG_LLM_CAP_USD", "3")),
+                      review_seconds=float(os.getenv("ORG_LLM_REVIEW_SECONDS", "240")))
 
     def get_snapshot() -> dict:
         info = dict(loop_info)
         info["last_pulse_s_ago"] = None if loop_info["last_pulse_at"] is None else round(time.monotonic() - loop_info["last_pulse_at"], 1)
         info.pop("last_pulse_at")
+        if brain is not None:
+            info["llm"] = brain.stats()
+            info["llm_calls"], info["llm_usd"] = info["llm"]["calls"], round(info["llm"]["usd"], 4)
+            directive = ledger.get_cache(DIRECTIVE_KEY)
+            if directive:
+                info["ceo_directive"] = directive["data"]
+        tick = int(state["facts"].get("tick") or 0)
+        info["guidance"] = [{k: g.get(k) for k in ("recipient", "author", "text", "tick")} for g in guidance.active(org, tick)]
+        info["guidance_form"] = bool(os.getenv("ORG_BOARD_KEY"))
         return snapshot(org, state["facts"], mode="shadow", loop=info)
 
-    server = uvicorn.Server(uvicorn.Config(create_app(get_snapshot), host=settings.host, port=settings.port,
+    web_app = create_app(get_snapshot)
+    guidance.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /guidance needs ORG_BOARD_KEY
+    server = uvicorn.Server(uvicorn.Config(web_app, host=settings.host, port=settings.port,
                                            access_log=False, log_level="warning"))
     web = asyncio.create_task(server.serve())
 
@@ -109,7 +128,20 @@ async def run() -> None:
                 log_event("org", "cycle_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
             await asyncio.sleep(max(0.5, PULSE_S - (time.monotonic() - started)))
 
+    async def reviews() -> None:
+        # 240 s default keeps Anthropic's 5-minute prompt cache warm between rounds (shared prefix stays a cache read).
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if loop_info["active"] and state["facts"].get("tick") and brain.due() and brain.enabled():
+                    result = await brain.review(org, state["facts"])
+                    log_event("org", "llm_review", calls=result["calls"], usd=round(brain.stats()["usd"], 4),
+                              cache_hit_ratio=brain.stats()["cache_hit_ratio"])
+            except Exception as exc:  # noqa: BLE001 - reviews are optional and must never crash the process
+                log_event("org", "llm_review_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
+
     task = asyncio.create_task(loop())
+    review_task = asyncio.create_task(reviews()) if brain is not None else None
     try:
         while not task.done() and not web.done():
             await asyncio.sleep(10)
@@ -119,7 +151,9 @@ async def run() -> None:
     finally:
         server.should_exit = True
         task.cancel()
-        await asyncio.gather(task, web, return_exceptions=True)
+        if review_task is not None:
+            review_task.cancel()
+        await asyncio.gather(task, web, *([review_task] if review_task else []), return_exceptions=True)
         ledger.close()
         if lock is not None:
             lock.close()

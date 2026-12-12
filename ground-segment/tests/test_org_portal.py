@@ -66,7 +66,8 @@ def strings_of(node):
 def test_snapshot_structure_and_counts(tmp_path):
     snap = portal.snapshot(make(tmp_path), FACTS, mode="shadow", loop=LOOP)
     assert json.loads(json.dumps(snap)) == snap  # JSON-serializable, lossless
-    assert set(snap) == {"company", "mode", "loop", "org", "feed", "decisions", "access_matrix", "sharing_rules", "counts"}
+    assert set(snap) == {"company", "mode", "loop", "org", "feed", "decisions", "access_matrix", "sharing_rules", "counts",
+                    "capabilities", "capability_summary", "build_backlog"}
     assert snap["mode"] == "shadow" and snap["loop"]["pulses"] == 17
     assert snap["company"]["tick"] == 4200 and snap["company"]["ticks_left"] == 10080 - 4200
     assert snap["company"]["nev"] == 1_234_000.0 and snap["company"]["revenue_per_tick"] is None
@@ -123,7 +124,7 @@ def test_render_html(tmp_path):
     assert "<script" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert "SHADOW MODE: decisions are recorded, nothing is sent to the game" in page
     for title in ("CEO", "VP Launch &amp; Flight", "VP Orbital Assets", "VP Markets &amp; Sales", "CFO",
-                  "VP Infra &amp; Reliability", "VP New Ventures"):
+                  "VP Infra &amp; Platform Engineering", "VP New Ventures"):
         assert title in page
     assert "Launch Falcon-2 to LEO" in page and "Lunar ice pilot" in page
     assert "$1.23M" in page and "$45.0k" in page and "$550.0k" in page and "90%" in page
