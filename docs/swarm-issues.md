@@ -1,6 +1,6 @@
 # Ayush’s 23 assigned issues · December 12, 2026
 
-Reviewed main 6fe0e70, Azure recorder m37bbaba and observer m61f6a16. The 248-test baseline was run on 34ebb47. The intervening main change was documentation only. The combined review branch passed 259 ground-segment tests with PostgreSQL, zero skips and four deprecation warnings. The review branch has not been deployed.
+Reviewed main 6fe0e70, Azure recorder m37bbaba and observer m61f6a16. The 248-test baseline was run on 34ebb47. The intervening main change was documentation only. The release candidate including #120 and #122 passed 270 ground-segment tests with PostgreSQL, zero skips and four deprecation warnings. This report describes the pre-deployment audit.
 
 ## Five with acceptance evidence
 
