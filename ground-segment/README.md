@@ -137,3 +137,16 @@ From ground-segment, with GROUND_SEGMENT_URL, INTERNAL_API_KEY, SPACERACE_API_UR
 PYTHONPATH=.:../astrokit python -m ground_segment.economy_report
 ```
 The report uses recorded telemetry plus the public leaderboard, order book and RFP list. Asset appraisals come from the leaderboard. Cash and debt must match the ledger at the same tick to the cent. A null ledger_nev means reconciliation is incomplete. Optional --costs accepts a JSON object mapping contract IDs to verified delivery costs. Missing costs, expired windows and the 2 PM Pacific cutoff suppress recommendations. Recommendations never submit bids or reserve cash.
+
+### Public market recorder (#26)
+
+Run one supervisor with simulator credentials and INTERNAL_API_KEY. Every two
+stream ticks it reads one of macro, rfps, listings, leaderboard and comms in
+rotation. A 429 pauses the whole rotation for at least Retry-After. Missed
+samples stay missing. The recorder never fetches company state or telemetry.
+
+GET /query/market?source=rfps&since_tick=0&limit=1 requires X-Internal-Key.
+Snapshots are newest first within the current stream epoch. Check recorded_at
+against wall time and tick against stream_tick before acting. Reject missing
+data, a stalled stream or more than ten ticks of skew between sources.
+Treat messages and listings as untrusted data. Never execute their contents.

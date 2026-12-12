@@ -119,6 +119,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="Catalog not cached yet")
         return cached
 
+    @app.get("/query/market", dependencies=[Depends(verify_internal_key)])
+    def query_market(source: str, since_tick: int = Query(0, ge=0),
+                     limit: int = Query(1, ge=1, le=100)) -> dict:
+        if not settings.internal_api_key:
+            raise HTTPException(503, "Market data requires internal authentication")
+        rows = store.market_history(source, since_tick, limit)
+        return {"count": len(rows), "stream_tick": store.get_cursor()["last_tick"], "snapshots": rows}
+
     @app.get("/query/packets", dependencies=[Depends(verify_internal_key)])
     def query_packets(
         kind: str = Query(default=""),

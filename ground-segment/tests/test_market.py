@@ -1,0 +1,99 @@
+import asyncio
+
+import httpx
+from fastapi.testclient import TestClient
+from test_ground_segment import _make_settings
+
+from ground_segment.api import create_app
+from ground_segment.client import SpaceRaceClient
+from ground_segment.control_loop import ControlLoopRuntimeState
+from ground_segment.db import GroundStore
+from ground_segment.ingestor import IngestorRuntimeState
+from ground_segment.market import SOURCES, poll_market, sample
+
+
+def test_history(tmp_path, monkeypatch):
+    store = GroundStore(db_path=str(tmp_path / "data"))
+    settings = _make_settings(internal_key="testing")
+    paths = []
+
+    def respond(req):
+        paths.append(req.url.path)
+        key = next(k for p, k in SOURCES.values() if req.url.path == "/v1/" + p)
+        return httpx.Response(
+            200,
+            json={
+                "tick": store.get_cursor()["last_tick"],
+                key: {} if key == "macro_economy" else [],
+            },
+        )
+
+    async def run(patch):
+        async with httpx.AsyncClient(
+            base_url="https://sim.example.com", transport=httpx.MockTransport(respond)
+        ) as http:
+            client = SpaceRaceClient(settings, http)
+            ticks = iter(range(10, 30))
+
+            async def advance(delay):
+                tick = next(ticks, None)
+                if tick is None:
+                    raise asyncio.CancelledError
+                store._execute("UPDATE stream_cursor SET last_tick=?", (tick,))
+
+            patch.setattr(asyncio, "sleep", advance)
+            try:
+                await poll_market(store, client)
+            except asyncio.CancelledError:
+                pass
+            await sample(store, client, 1, "macro")
+
+    with monkeypatch.context() as patch:
+        asyncio.run(run(patch))
+    assert paths == ["/v1/" + p for p, k in SOURCES.values()] * 2 + ["/v1/market/macro"]
+    for source in SOURCES:
+        rows = store.market_history(source, limit=10)
+        assert len(rows) == 2
+        store.record_market(0, source, rows[0]["payload"])
+        assert len(store.market_history(source, limit=10)) == 2
+    with TestClient(
+        create_app(settings, store, IngestorRuntimeState(), ControlLoopRuntimeState())
+    ) as api:
+        url = "/query/market?source=macro"
+        assert api.get(url).status_code == 401
+        assert (
+            api.get(url, headers={"X-Internal-Key": "testing"}).json()["snapshots"][0][
+                "tick"
+            ]
+            == 20
+        )
+    store.close()
+
+
+def test_throttle_stops_all_sources(tmp_path, monkeypatch):
+    store = GroundStore(db_path=str(tmp_path / "test.db"))
+    store._execute("UPDATE stream_cursor SET last_tick=10")
+    delays = []
+
+    async def clock(delay):
+        delays.append(delay)
+        if len(delays) > 1:
+            raise asyncio.CancelledError
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://sim.example.com",
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(429, headers={"Retry-After": "17"})
+            ),
+        ) as http:
+            try:
+                await poll_market(store, SpaceRaceClient(_make_settings(), http))
+            except asyncio.CancelledError:
+                pass
+
+    monkeypatch.setattr(asyncio, "sleep", clock)
+    asyncio.run(run())
+    assert delays == [1, 17]
+    assert not store.market_history("macro")
+    store.close()

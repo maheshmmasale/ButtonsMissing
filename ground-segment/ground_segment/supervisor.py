@@ -13,6 +13,7 @@ from .control_loop import ControlLoop, ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState, StreamIngestor
 from .log import log_event
+from .market import poll_market
 from .orchestrator import configured
 
 
@@ -56,6 +57,8 @@ async def run_supervisor() -> None:
     control_task = asyncio.create_task(control_loop.run_forever(stop_event))
 
     tasks = [ingestor_task, control_task]
+    if settings.has_spacerace_credentials and settings.internal_api_key:
+        tasks.append(asyncio.create_task(poll_market(store, client)))
     try:
         worker = configured(control_loop.missions, settings)
         if worker:
