@@ -48,6 +48,12 @@ VM_SOURCE_MAX_B = 24576
 QUALIFIED_ASCENT: dict[str, float] = {
     "b62521931af0": 0.0,    # HITL 264 x 297 km; live flt-38077 266.8 x 282.5 km
     "6b0e39ecdbef": 10.0,   # HITL 268 x 305 km with 10 t
+    "422c9f3efeac": 11.6,   # ascent_starter_11_6t.py: HITL 264.9 x 304.3 km with 11.6 t, 16.1 t left (#107)
+}
+
+# Payload (deployed assembly) step_site programs, by sha256[:12].
+QUALIFIED_PAYLOAD_FDIR: dict[str, str] = {
+    "2fcedd98933f": "astrokit/flight_sw/site_payload_leo.py: payload step_site for the LEO power-beaming kit (#107)",
 }
 
 # sha256[:12] of site-autonomy (FDIR) programs that passed the autonomy stand (#45).
@@ -71,6 +77,10 @@ ACTION_FIELDS: dict[str, tuple[set[str], set[str]]] = {   # kind -> (required, a
     "bind_flight_software": ({"assembly_id", "phase", "program_id"}, {"assembly_id", "phase", "program_id"}),
     "upload_site_autonomy": ({"name", "source"}, {"name", "source"}),
     "bind_site_autonomy": ({"assembly_id", "program_id"}, {"assembly_id", "program_id"}),
+    "register_blueprint": ({"name", "frame", "modules"}, {"name", "frame", "modules"}),
+    "deploy_kit": ({"kit_id"}, {"kit_id", "label"}),
+    "set_policy": ({"assembly_id"}, {"assembly_id", "duty_cycle", "recipe", "extract_target", "priority", "enabled",
+                                     "power_beam_target_node", "power_beam_target_company"}),
     "launch_transit": ({"assembly_id", "launch_azimuth_deg"},
                        {"assembly_id", "destination_node", "target_body", "target_lat_deg", "target_lon_deg",
                         "launch_azimuth_deg", "tof_hours", "cargo", "kits", "transfer_mode", "entry_fpa_deg",
@@ -103,6 +113,9 @@ class WeatherRule:
 
 
 WEATHER_DAN = WeatherRule()
+# Ryan's launch_decision gate (lightning <= 0.10) is stricter than Dan's 0.15: the payload mission defaults to it.
+# The control loop holds at >= the limit, so 0.10 here means lightning < 10 % (marginally stricter than <= 0.10).
+WEATHER_RYAN = WeatherRule(allowed=("clear",), max_shear_ms=30.0, max_lightning=0.10)
 WEATHER_ISSUE_47 = WeatherRule(allowed=("clear", "caution"), max_shear_ms=45.0, max_lightning=0.15)
 
 
@@ -229,6 +242,157 @@ def first_orbit_mission(
     return spec
 
 
+# ----------------------------------------------------------------------------- payload mission (#107, option A)
+PAYLOAD_MISSION_NAME = "orbit-payload"
+VEHICLE_FDIR_FOR_PAYLOAD = "ad14d67d30fd"   # must already be bound to the launcher (steps 1-6 done live)
+
+
+@dataclass(frozen=True)
+class PowerKit:
+    """dan-24's LEO power-beaming kit: packed at the pad, flown in launch_transit.kits, deployed in orbit."""
+
+    blueprint_name: str = "bm-power-leo-1"
+    frame: str = "frame_orbital"
+    modules: tuple[str, ...] = ("solar_power_transmitter", "solar_power_transmitter", "radiator")
+    label: str = "bm-power-kit-1"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
+    deploy_label: str = "bm-power-1"
+    mass_t: float = 11.6
+    duty_cycle: float = 1.0
+    beam_target: str = ""                  # optional power_beam_target_node (the docs don't require it)
+
+
+def payload_mission(
+    *,
+    assembly_id: str,
+    ascent_source: str,
+    payload_fdir_source: str,
+    kit: PowerKit = PowerKit(),
+    weather: WeatherRule = WEATHER_RYAN,
+    destination: str = DESTINATION,
+    azimuth_deg: float = AZIMUTH_DEG,
+) -> dict[str, Any]:
+    """The 9-step payload sequence for the central writer, starting from the live state where fuel
+    (519.9 t) and the vehicle FDIR (ad14d67d30fd) are already on the launcher (receipts 2833-2843).
+
+    Every step needs a named per-step approval (missions.py `approval`) and its own receipt; {BP} and
+    {DEPLOYED} are captured from the kit_blueprint / kit_deploy receipts and filled in by the engine.
+    """
+    asc, pay = sha12(ascent_source), sha12(payload_fdir_source)
+    if QUALIFIED_ASCENT.get(asc) != kit.mass_t:
+        raise MissionRefused(f"ascent sha12 {asc} is not HITL-qualified for {kit.mass_t:g} t")
+    if pay not in QUALIFIED_PAYLOAD_FDIR:
+        raise MissionRefused(f"payload FDIR sha12 {pay} is not in QUALIFIED_PAYLOAD_FDIR")
+    if not CORRIDOR[0] <= azimuth_deg <= CORRIDOR[1]:
+        raise MissionRefused(f"azimuth {azimuth_deg} outside corridor {CORRIDOR}")
+    asc_name, pay_name = f"bm-ascent-{asc}", f"bm-payload-{pay}"
+    policy = {"kind": "set_policy", "assembly_id": "{DEPLOYED}", "enabled": True, "duty_cycle": kit.duty_cycle}
+    if kit.beam_target:
+        policy["power_beam_target_node"] = kit.beam_target
+    launch = {"kind": "launch_transit", "assembly_id": assembly_id, "destination_node": destination,
+              "launch_azimuth_deg": azimuth_deg, "weather_override": False, "kits": [kit.label]}
+    ok = {"approval": True}
+    steps = [
+        _step("kit_blueprint", [{"kind": "register_blueprint", "name": kit.blueprint_name, "frame": kit.frame,
+                                 "modules": list(kit.modules)}], [kit.blueprint_name],
+              capture={"var": "BP", "prefix": "bp"}, **ok),
+        _step("kit_build", [{"kind": "build_assembly", "blueprint_id": "{BP}", "node_id": HOME_SPACEPORT,
+                             "use_local_fabrication": False, "label": kit.label, "packed": True, "insured": True}],
+              [kit.label], **ok),
+        _step("upload_ascent", [{"kind": "upload_flight_software", "name": asc_name, "phase": "ascent",
+                                 "source": ascent_source}], ["uploaded", f"'{asc_name}'"], **ok),
+        _step("bind_ascent", [{"kind": "bind_flight_software", "assembly_id": assembly_id, "phase": "ascent",
+                               "program_id": asc_name}], ["bound", f"'{asc_name}'", assembly_id], **ok),
+        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
+         "require_weather": weather.directive(), **ok},
+        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
+              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240, **ok),
+        _step("upload_payload_fdir", [{"kind": "upload_site_autonomy", "name": pay_name, "source": payload_fdir_source}],
+              ["uploaded", f"'{pay_name}'"], receipt_timeout_ticks=240, **ok),
+        _step("bind_payload_fdir", [{"kind": "bind_site_autonomy", "assembly_id": "{DEPLOYED}", "program_id": pay_name}],
+              ["bound", f"'{pay_name}'", "{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
+        _step("payload_policy", [policy], ["{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
+    ]
+    spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "ascent_sha12": asc, "payload_fdir_sha12": pay,
+            "seeded": {"vehicle_fdir_sha12": VEHICLE_FDIR_FOR_PAYLOAD, "min_fuel_t": 519.0,
+                       "note": "steps 1-6 (buy x3, refuel, vehicle FDIR upload+bind) done live, receipts 2833-2843"},
+            "steps": steps}
+    problems = check_payload_spec(spec)
+    if problems:
+        raise MissionRefused("; ".join(problems))
+    return spec
+
+
+def check_payload_spec(spec: dict[str, Any]) -> list[str]:
+    """Server-side guard for any POSTed orbit-payload spec (the API runs this before creating it):
+    qualified hashes from the SOURCES themselves, order, approvals, weather, fields."""
+    problems: list[str] = list(validate_spec(spec))
+    steps = spec.get("steps") or []
+    names = [s.get("name") for s in steps]
+    want = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "launch", "kit_deploy",
+            "upload_payload_fdir", "bind_payload_fdir", "payload_policy"]
+    if names != want:
+        return problems + [f"steps must be exactly {want}, got {names}"]
+    by = {s["name"]: s for s in steps}
+    for s in steps:
+        if s.get("approval") is not True:
+            problems.append(f"step {s['name']} must require a per-step human approval")
+        if len(s.get("actions") or []) != 1:
+            problems.append(f"step {s['name']} must send exactly one action")
+        problems += [f"{s['name']}: {p}" for a in s.get("actions") or [] for p in check_action_fields(a)]
+    if problems:
+        return problems
+    asm = spec.get("assembly_id")
+    up = by["upload_ascent"]["actions"][0]
+    kit_label = by["kit_build"]["actions"][0].get("label")
+    asc = sha12(up.get("source", ""))
+    if asc not in QUALIFIED_ASCENT or abs(QUALIFIED_ASCENT[asc] - 11.6) > 1e-9:
+        problems.append(f"ascent source sha12 {asc} is not HITL-qualified for the 11.6 t kit")
+    if up.get("name") != f"bm-ascent-{asc}":
+        problems.append("ascent program name must carry its sha12")
+    pay_src = by["upload_payload_fdir"]["actions"][0].get("source", "")
+    if sha12(pay_src) not in QUALIFIED_PAYLOAD_FDIR:
+        problems.append(f"payload FDIR source sha12 {sha12(pay_src)} is not qualified")
+    if len(up.get("source", "").encode()) > VM_SOURCE_MAX_B or len(pay_src.encode()) > VM_SOURCE_MAX_B:
+        problems.append(f"a program source is > {VM_SOURCE_MAX_B} B")
+    b = by["kit_build"]["actions"][0]
+    if not (b.get("packed") is True and b.get("insured") is True and b.get("blueprint_id") == "{BP}"):
+        problems.append("kit_build must be packed+insured and use the captured {BP}")
+    la = by["launch"]["actions"][0]
+    if la.get("weather_override") is not False or la.get("assembly_id") != asm or la.get("kits") != [kit_label]:
+        problems.append("launch must be the launcher, carry exactly the built kit, and weather_override false")
+    if not str(by["launch"].get("require_weather", "")).startswith("clear;") or "max_lightning" not in by["launch"]["require_weather"]:
+        problems.append("launch must be weather-gated (clear + shear + lightning limits)")
+    ev = by["launch"].get("evidence") or {}
+    if ev.get("kind") != "flight_playback" or ev.get("success") != {"outcome": "success"}:
+        problems.append("launch must be verified by flight_playback outcome=success")
+    if by["bind_ascent"]["actions"][0].get("assembly_id") != asm:
+        problems.append("ascent must be bound to the launcher")
+    if by["kit_deploy"]["actions"][0].get("kit_id") != kit_label:
+        problems.append("kit_deploy must deploy the built kit")
+    if by["bind_payload_fdir"]["actions"][0].get("assembly_id") != "{DEPLOYED}" or \
+            by["payload_policy"]["actions"][0].get("assembly_id") != "{DEPLOYED}":
+        problems.append("payload FDIR bind and set_policy must target the captured {DEPLOYED} assembly")
+    if (by["kit_blueprint"].get("capture") or {}).get("var") != "BP" or (by["kit_deploy"].get("capture") or {}).get("var") != "DEPLOYED":
+        problems.append("kit_blueprint must capture BP and kit_deploy must capture DEPLOYED")
+    return problems
+
+
+def check_payload_preconditions(store: Any, spec: dict[str, Any]) -> list[str]:
+    """Steps 1-6 really done: the vehicle FDIR bind receipt is in the ledger and the launcher is fueled."""
+    asm = spec.get("assembly_id", "")
+    seeded = spec.get("seeded") or {}
+    name = f"'bm-fdir-{seeded.get('vehicle_fdir_sha12', '')}'"
+    rows = store._fetchall("SELECT summary FROM action_receipts WHERE ok = 1 ORDER BY stream_epoch DESC, seq DESC LIMIT 2000")
+    problems = []
+    if not any("bound" in r["summary"] and name in r["summary"] and asm in r["summary"] for r in rows):
+        problems.append(f"no ok receipt binding {name} to {asm} in the ledger (steps 1-6 not done?)")
+    telem = (store.get_cache("latest_telemetry") or {}).get("data") or {}
+    a = next((x for x in telem.get("assemblies") or [] if x.get("assembly_id") == asm), None)
+    if a is None or float(a.get("fuel_t") or 0) < float(seeded.get("min_fuel_t", 519.0)):
+        problems.append(f"{asm} fuel {None if a is None else a.get('fuel_t')} t < {seeded.get('min_fuel_t', 519.0)} t in latest telemetry")
+    return problems
+
+
 # ----------------------------------------------------------------------------- CLI
 def _show(spec: dict[str, Any]) -> str:
     out = []
@@ -242,7 +406,12 @@ def _show(spec: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Orbit launch mission (#47). Dry run unless --post.")
-    ap.add_argument("--ascent", required=True)
+    ap.add_argument("--ascent", default="", help="ascent program (required; for --payload-kit the 11.6 t script)")
+    ap.add_argument("--payload-kit", choices=("power",), default="",
+                    help="launch 2: the 9-step power-beaming kit mission for the central writer (#107, option A)")
+    ap.add_argument("--payload-fdir", default="", help="payload step_site program (site_payload_leo.py)")
+    ap.add_argument("--weather-lightning", type=float, default=None, help="payload mission lightning limit (default 0.10)")
+    ap.add_argument("--beam-target", default="", help="optional set_policy power_beam_target_node (unverified)")
     ap.add_argument("--fdir", default="")
     ap.add_argument("--fdir-sha", default="")
     ap.add_argument("--assembly", required=True, help="e.g. asm-38246 (Starter Lifter Mk-I #2)")
@@ -254,7 +423,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--post", default="", help="ground segment base URL; POST /missions (X-Internal-Key from env)")
     args = ap.parse_args(argv)
 
-    if args.build_blueprint:
+    if args.payload_kit:
+        if not args.ascent or not args.payload_fdir:
+            print("REFUSED: --payload-kit needs --ascent and --payload-fdir", file=sys.stderr)
+            return 2
+        weather = WEATHER_RYAN if args.weather_lightning is None else WeatherRule(("clear",), 30.0, args.weather_lightning)
+        try:
+            spec = payload_mission(assembly_id=args.assembly, ascent_source=open(args.ascent, encoding="utf-8").read(),
+                                   payload_fdir_source=open(args.payload_fdir, encoding="utf-8").read(),
+                                   kit=PowerKit(beam_target=args.beam_target), weather=weather)
+        except MissionRefused as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
+    elif not args.ascent:
+        print("REFUSED: --ascent is required", file=sys.stderr)
+        return 2
+    elif args.build_blueprint:
         spec = build_launcher_mission(args.build_blueprint)
     else:
         try:
@@ -266,15 +450,20 @@ def main(argv: list[str] | None = None) -> int:
         except MissionRefused as exc:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return 2
-    mission_id = args.mission_id or f"orbit-{spec.get('ascent_sha12', 'build')}-{spec.get('fdir_sha12', '')}".rstrip("-")
+    mission_id = args.mission_id or (
+        f"payload-{args.assembly}-{spec['ascent_sha12']}-{spec['payload_fdir_sha12']}" if args.payload_kit
+        else f"orbit-{spec.get('ascent_sha12', 'build')}-{spec.get('fdir_sha12', '')}".rstrip("-"))
     print(f"mission_id {mission_id}\n{_show(spec)}")
     if not args.post:
         print("\nDRY RUN: nothing sent. --post <ground-segment URL> hands it to the mission engine (#6 path).")
         return 0
     import httpx
 
+    headers = {"X-Internal-Key": os.environ.get("INTERNAL_API_KEY", "")}
+    if os.environ.get("SWARM_WRITE_KEY") and os.environ.get("APPROVER"):   # launch missions need a named approval
+        headers.update({"X-Swarm-Write-Key": os.environ["SWARM_WRITE_KEY"], "X-Approver": os.environ["APPROVER"]})
     r = httpx.post(args.post.rstrip("/") + "/missions", json={"mission_id": mission_id, "spec": spec},
-                   headers={"X-Internal-Key": os.environ.get("INTERNAL_API_KEY", "")}, timeout=10)
+                   headers=headers, timeout=10)
     print(r.status_code, r.text[:500])
     return 0 if r.is_success else 1
 
