@@ -500,6 +500,8 @@ def test_approval_permissions_and_revalidation(world, monkeypatch):
     assert step(w)["result"] == "proposed"
     app = FastAPI()
     routes(app, world, w.engine)
+    from types import SimpleNamespace
+    app.state.writer=SimpleNamespace(valid=lambda:True)
     c = TestClient(app)
     url = "/swarm/approve/" + candidate().mid
     assert c.get("/swarm/pending").status_code == 403

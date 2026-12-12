@@ -102,6 +102,9 @@ def routes(app, db, engine=None):
     ):
         if engine is None or os.getenv("SWARM_MODE") != "live":
             raise HTTPException(409, "Approval disabled outside live mode")
+        writer = getattr(app.state, "writer", None)
+        if writer is None or not writer.valid():
+            raise HTTPException(409, "Not the active writer")
         try:
             return approve(engine, mid, x_approver)
         except ValueError as exc:

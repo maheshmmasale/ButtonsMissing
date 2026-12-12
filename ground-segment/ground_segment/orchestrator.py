@@ -245,6 +245,7 @@ class Orchestrator:
         self.provider = proposals if callable(proposals) else None
         self.proposals = [] if self.provider else proposals
         self.audit = audit
+        self.writer = None
         self._lock = asyncio.Lock()
         self.live = live
         ids = [p.id for p in self.proposals]
@@ -252,7 +253,7 @@ class Orchestrator:
             raise ValueError("Expected up to 16 unique, non-WAIT proposals")
 
     async def step(self, client, now=None):
-        if self._lock.locked():
+        if self._lock.locked() or (self.writer and not self.writer.valid()):
             return
         async with self._lock:
             return await self._decide(client, now)
@@ -418,7 +419,8 @@ class Orchestrator:
         if selected and self.live:
             fresh = fresh_pulse(db, epoch)
             if (
-                stopped(db)
+                (self.writer and not self.writer.valid())
+                or stopped(db)
                 or not fresh
                 or fresh.get("command_queue_len", 0)
                 or fresh.get("cash") != pulse.get("cash")
