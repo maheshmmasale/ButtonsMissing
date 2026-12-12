@@ -15,6 +15,10 @@ import math
 # Throttle: Max-Q bucket from dyn_pressure_pa, and an axial-g limit that
 # drops engines when the 0.32 throttle floor is not enough.
 # Staging when the stage runs dry; fairing jettison above the atmosphere.
+# On the stage_sep step (and whenever max_thrust_kn or isp_eff_s is 0, which
+# the server reports for the empty stage) no thrust-based guidance is
+# computed: the last good pitch is held and throttle stays 1.0 so the next
+# stage lights (HITL #5: dividing by max_thrust_kn = 0 at T+133 s).
 
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
@@ -95,6 +99,9 @@ def step(telem, mem):
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
+    # telemetry of a dry stage reports zero thrust / Isp: no guidance math
+    thrust_ok = f_max > 0.0 and telem["isp_eff_s"] > 0.0 and mass > 0.0
+    guide = thrust_ok and not stage_sep
     # (on the separation step stage_fuel_t still describes the empty stage)
     if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
         mem["last_dregs"] = True
@@ -111,7 +118,9 @@ def step(telem, mem):
     fpa_air = fpa
     if v_air > 15.0:
         fpa_air = degrees(atan2(vr, v_rel_t - telem["wind_shear_ms"]))
-    if v_surf < KICK_SPEED:
+    if not guide and mem.get("pitch_ok", False):
+        pitch = mem["pitch"]                # hold the last good pitch
+    elif v_surf < KICK_SPEED:
         pitch = 90.0
     elif not mem.get("kicked", False):
         pitch = 90.0 - KICK_DEG             # hold the kick until the turn
@@ -122,7 +131,7 @@ def step(telem, mem):
     elif not last_stage:
         # lower stages: open-loop bent gravity turn, flatter than prograde
         pitch = clamp(fpa - S1_BEND, S1_PITCH_MIN, 90.0)
-        if q > 500.0:
+        if q > 500.0 and max_q > 0.0:
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     else:
@@ -130,6 +139,7 @@ def step(telem, mem):
         # that over the time to go T the radial speed reaches 0 exactly at
         # the target altitude. T comes from the rocket equation for the
         # horizontal speed still missing.
+        # (only reached with f_max, isp_eff_s and mass > 0: see `guide`)
         g_net = telem["local_g_ms2"] - vt * vt / r
         dh = target - alt
         a_thr = f_max * 1000.0 / (mass * 1000.0)
@@ -146,16 +156,21 @@ def step(telem, mem):
         pitch = degrees(asin(clamp(a_r / a_thr, -0.95, 0.95)))
         pitch = clamp(pitch, PITCH_MIN, PITCH_MAX)
         # stay inside the Q * sin(aoa) envelope while the air still matters
-        if q > 500.0:
+        if q > 500.0 and max_q > 0.0:
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     pitch = clamp(pitch, -90.0, 90.0)
+    if guide:
+        mem["pitch"] = pitch
+        mem["pitch_ok"] = True
 
     # ---- throttle ----------------------------------------------------------
     thr = 1.0
-    if q > Q_SOFT * max_q:
+    if max_q > 0.0 and q > Q_SOFT * max_q:
         thr = 1.0 - (q - Q_SOFT * max_q) / ((0.95 - Q_SOFT) * max_q)
-    a_full = f_max * 1000.0 / (mass * 1000.0) / 9.80665
+    a_full = 0.0                            # no g limit without live thrust data
+    if thrust_ok:
+        a_full = f_max * 1000.0 / (mass * 1000.0) / 9.80665
     engines = n_eng
     if a_full * thr > G_MAX:
         thr = G_MAX / a_full
@@ -168,7 +183,8 @@ def step(telem, mem):
 
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
-    if not stage_sep:
-        # engine_count still describes the old stage on the separation step
+    if not stage_sep and thrust_ok:
+        # engine_count still describes the old stage on the separation step;
+        # with no live thrust data leave the engines as they are
         cmd["active_engines"] = engines
     return cmd
