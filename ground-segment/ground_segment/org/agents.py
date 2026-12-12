@@ -114,6 +114,15 @@ class Company:
 
     def propose(self, p: dict) -> dict:
         self.stats["proposals"] += 1
+        from . import strategist
+
+        dest = next((a.get("destination_node") for a in p.get("actions", []) if a.get("destination_node")), None)
+        broken = strategist.violations(self.org, self.tick, p["kind"], dest)
+        if broken:   # company rules learned from past failures come before any scoring
+            memo = {"verdict": "rule_violation", "rules": broken, "cost_usd": p["cost_usd"]}
+            self.org.record_decision(p["proposer"], p["title"], p["kind"], p["cost_usd"], None, memo, ["strategist"],
+                                     {"strategist": "no"}, "rejected", p.get("actions", []), self.tick, decision_id=p["id"])
+            return {"decision_id": p["id"], "status": "rejected", "approvers": ["strategist"], "votes": {"strategist": "no"}, "memo": memo}
         cfo = view("cfo", self.facts)
         memo = scoring.score_proposal(p, cfo.get("cash"), int(_n(self.facts.get("ticks_left"))))
         approvers = charters.approvers(p["proposer"], p["cost_usd"], p.get("new_business", False), tuple(p.get("affected", ())))

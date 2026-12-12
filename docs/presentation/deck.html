@@ -1,0 +1,29 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>ButtonsMissing</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+html,body{margin:0;height:100%;background:#0b1020;color:#e8ecf5;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;overflow:hidden}
+.slide{display:none;position:absolute;inset:0;padding:5vh 7vw;box-sizing:border-box;flex-direction:column;justify-content:center}
+.slide.cur{display:flex}
+h1{font-size:5.2vmin;margin:0 0 4vh;color:#fff;line-height:1.15}
+h2{font-size:5vmin;margin:0 0 3vh;color:#fbbf24}
+ul{font-size:3vmin;line-height:1.4;margin:0;padding-left:1.2em}li{margin-bottom:1.6vh}
+.slide:first-child ul{font-size:2.6vmin;list-style:none;padding:0}
+img{max-width:100%;max-height:76vh;object-fit:contain;background:#fff;border-radius:12px;align-self:center}
+#n{position:fixed;right:2vw;bottom:2vh;font-size:2vmin;color:#7c8aa5}
+</style></head><body>
+<section class="slide cur"><h1>ButtonsMissing: an autonomous space company run as an org</h1><ul><li>Systems of Intelligence hackathon (Durable Intelligence, Anthropic, Microsoft), Dec 12 2026</li><li>Team: Mahesh (swarm architecture), Ayush (agent swarm), Edward (durability, Azure), Dan (launch, physics), Ryan (economics)</li><li>Live portal: https://bm-org.thankfulbeach-2d6ffa97.westus3.azurecontainerapps.io/</li></ul></section>
+<section class="slide"><h2>The problem and the score</h2><ul><li>Space Race: every team runs a space company in one shared physics simulation.</li><li>Score is NEV (net economic value) at match end, tick 10,080. One tick is 2.5 seconds.</li><li>Our bet: run the company as an org with roles, budgets and approvals, not as one big agent.</li><li>Rank and NEV change every minute, so see the live portal for current numbers.</li></ul></section>
+<section class="slide"><h2>Architecture</h2><img src="architecture-org.png" alt="Architecture diagram"></section>
+<section class="slide"><h2>The org: a CEO and six VPs</h2><ul><li>Launch &amp; Flight, Orbital Assets, Markets &amp; Sales, CFO, Infra &amp; Platform Eng, New Ventures.</li><li>Each has a written charter: mission, what they own, KPIs, what they decide alone, what they escalate.</li><li>A deterministic pulse every 5 seconds checks every charter. It makes no model calls.</li><li>Portal capability map: 20 built, 11 partial, 14 missing. Other orgs file build requests to platform engineering.</li></ul></section>
+<section class="slide"><h2>How a decision is made</h2><ul><li>Every proposal is scored by the CFO with the delta-NEV rule (change in net economic value): dNEV = P*V - (1-P)*loss - cost + earnings to match end. P is the chance of success.</li><li>Numbers come from physics and economics code, with sources, not from a model&#x27;s guess.</li><li>Approval tiers: under $25k the VP; $25k to $300k VP plus CFO; above that, or any new business, the Investment Committee.</li></ul></section>
+<section class="slide"><h2>Need-to-know communication</h2><ul><li>Goals go down, reports go up, typed service requests go sideways.</li><li>Each message is typed and capped at 1 KB, so agents only see what they need.</li><li>Board guidance: owners can send memos to the CEO or one VP.</li></ul></section>
+<section class="slide"><h2>Safety and the single writer</h2><ul><li>Only the ground segment&#x27;s gate writes to the game. The gate holds a leader lease, so there is one writer at a time.</li><li>Autonomy switch is off by default. Autonomy budget $800,000. Cash reserve floor $1,000,000.</li><li>Preflight (a check before launch) runs before any payload mission.</li><li>Autonomy halts itself if a mission blocks or a request fails ambiguously.</li></ul></section>
+<section class="slide"><h2>What is live today</h2><ul><li>Live on Azure: ground segment (ingestor with 0 gaps recorded, Postgres ledger, 1 s control loop, gate, market recorder), a sales agent for licence purchases, the org loop and its portal. 339 tests pass in the ground-segment suite.</li><li>Flight: first orbit at tick 1,682. That vehicle was destroyed by debris at tick 1,766. A new survival program passed 4 of 4 test-stand scenarios, a second vehicle flew, and a compute station reached orbit.</li><li>For sale: survival program licence $25,000 (lst-38609), ascent program licence $10,000 (lst-38448). No sale has closed yet.</li><li>Built but off: Claude reviews with a shared cached prefix. The launch driver is deployed with autonomy off.</li></ul></section>
+<section class="slide"><h2>Lessons</h2><ul><li>Record the stream first. The server forgets after 32 ticks.</li><li>Never poll paid telemetry. It cost us about $98,000 early on.</li><li>An asset in orbit needs a working survival program.</li><li>Numbers must come from physics and economics code, not from a model&#x27;s guess.</li></ul></section>
+<section class="slide"><h2>What is next</h2><ul><li>Turn on autonomy under the budget and the reserve, one VP at a time.</li><li>Switch on Claude reviews and measure whether they improve decisions.</li><li>Close the first licence sale and close the 11 partial and 14 missing capabilities.</li><li>Check the live portal for current rank and NEV.</li></ul></section>
+<div id="n"></div><script>
+var s=document.querySelectorAll('.slide'),i=0,n=document.getElementById('n');
+function go(k){i=Math.max(0,Math.min(s.length-1,k));s.forEach(function(e,j){e.classList.toggle('cur',j==i)});n.textContent=(i+1)+' / '+s.length;history.replaceState(null,'','#'+(i+1))}
+document.addEventListener('keydown',function(e){if(['ArrowRight','PageDown',' '].indexOf(e.key)>=0)go(i+1);if(['ArrowLeft','PageUp'].indexOf(e.key)>=0)go(i-1)});
+document.addEventListener('click',function(e){go(e.clientX<innerWidth/4?i-1:i+1)});
+go((parseInt(location.hash.slice(1))||1)-1);
+</script></body></html>

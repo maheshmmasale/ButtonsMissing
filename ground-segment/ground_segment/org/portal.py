@@ -6,6 +6,8 @@ the feed carries one short derived sentence per message and decisions carry only
 
 from __future__ import annotations
 
+import json
+
 import html
 import math
 import re
@@ -523,6 +525,14 @@ def render_html(snap: dict) -> str:
     drv_hist = "".join(f"<li class=d>tick {e(str(h.get('tick')))}: {e(str(h.get('what')))}</li>" for h in (drv.get("history") or [])[-6:][::-1])
     driver_html = (f"<h2>Launch driver</h2><p><b>{e(str(drv.get('status') or 'idle'))}</b>: {e(str(drv.get('detail') or ''))}"
                    f"{' · mission ' + e(str(drv.get('mission_id'))) if drv.get('mission_id') else ''}</p><ul>{drv_hist}</ul>") if drv else ""
+    rule_rows = "".join(
+        f"<tr><td>{'<b style=\"color:#f87171\">BLOCKING</b>' if r.get('blocking') and not r.get('waived') else ('waived by ' + e(str(r.get('waived_by') or '')) if r.get('waived') else 'advisory')}</td>"
+        f"<td><b>{e(str(r.get('title')))}</b><div class=d>{e(str(r.get('text')))}</div></td>"
+        f"<td class=d>{e(', '.join(r.get('applies_to') or []))}</td><td class=d>{e(json.dumps(r.get('evidence'))[:260])}</td></tr>"
+        for r in loop_d.get("rules") or [])
+    strat = loop_d.get("strategist") or {}
+    rules_html = (f"<h2>Company rules (written by the strategist from past failures)</h2><p class=d>{e(str(strat.get('summary') or ''))}</p>"
+                  f"<table><tr><th>status</th><th>rule</th><th>applies to</th><th>evidence</th></tr>{rule_rows}</table>") if rule_rows else ""
     guidance_html = f"<h2>Board guidance</h2><ul>{memos or '<li class=d>no active guidance</li>'}</ul>"
     if loop_d.get("guidance_form"):
         from .guidance import FORM_HTML
@@ -560,6 +570,7 @@ def render_html(snap: dict) -> str:
 {extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
 <p class=d>{counts} · read-only · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
 {driver_html}
+{rules_html}
 {guidance_html}
 <h2>Org chart</h2>{chart}
 <h2>Capabilities: what each org can do today</h2>{caps_html}

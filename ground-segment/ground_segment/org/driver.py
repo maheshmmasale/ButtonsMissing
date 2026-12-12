@@ -140,6 +140,13 @@ class LaunchDriver:
         if not plan["ok"]:
             return self._save(st, status="idle", detail=f"not ready: {plan['reason']}")
         want = f"{plan['stage']} on {plan['assembly_id']} (${plan['cost_usd']:,.0f})"
+        from . import strategist
+
+        dest = next((a.get("destination_node") for s_ in plan["spec"]["steps"] for a in s_.get("actions", []) if a.get("destination_node")),
+                    "leo_equatorial")
+        broken = strategist.violations(self.org, tick, "launch_payload", dest)
+        if broken:
+            return self._save(st, status="blocked", detail=f"company rule blocks {want}: {'; '.join(broken)[:200]}")
         ok, why = autonomy.can_spend(self.kv, plan["cost_usd"], cash)
         if not ok:
             return self._save(st, status="waiting", detail=f"would run {want}; {why}")

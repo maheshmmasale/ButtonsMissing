@@ -20,7 +20,7 @@ from fastapi import Header, HTTPException
 from ..config import load_settings
 from ..db import GroundStore
 from ..log import log_event
-from . import autonomy, execute, guidance
+from . import autonomy, execute, guidance, strategist
 from .agents import Company
 from .driver import LaunchDriver
 from .llm import DIRECTIVE_KEY, Brain
@@ -103,6 +103,8 @@ async def run() -> None:
         info["guidance_form"] = bool(os.getenv("ORG_BOARD_KEY"))
         info["execute_mode"] = executor.mode
         info["autonomy"] = autonomy.state(ledger)
+        info["rules"] = [{k: r.get(k) for k in ("rule_id", "title", "text", "blocking", "waived", "waived_by", "applies_to", "evidence")}
+                         for r in strategist.rules(org, tick)]
         info["launch_driver"] = {k: v for k, v in driver.state().items() if k in ("status", "detail", "mission_id", "stage", "assembly_id", "history")}
         info["executions"] = [{k: x.get(k) for k in ("execution_id", "decision_id", "status", "detail", "tick")}
                               for x in execute.executions(org, 20)]
@@ -110,6 +112,7 @@ async def run() -> None:
 
     web_app = create_app(get_snapshot)
     guidance.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /guidance needs ORG_BOARD_KEY
+    strategist.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /rules/<id>/waive (board key)
     autonomy.routes(web_app, ledger)                                    # POST /autonomy: the on/off switch (board key)
 
     @web_app.post("/decisions/{decision_id}/approve")
@@ -142,6 +145,8 @@ async def run() -> None:
                 facts = await asyncio.to_thread(build_facts, ledger)
                 state["facts"] = facts
                 if facts.get("tick"):
+                    if loop_info["pulses"] % 12 == 0:   # about once a minute: learn from recorded failures
+                        loop_info["strategist"] = strategist.sync(org, ledger, int(facts["tick"]))
                     items = pulse(org, facts)
                     result = company.cycle(facts, items)
                     loop_info.update(company.stats)
