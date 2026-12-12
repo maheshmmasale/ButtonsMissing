@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ground_segment.db import GroundStore
+from ground_segment.org import constants as k
 from ground_segment.org.agents import Company
 from ground_segment.org.portal import render_html, snapshot
 from ground_segment.org.pulse import pulse
@@ -71,7 +72,10 @@ def test_decisions_are_scored_and_follow_approval_tiers(tmp_path):
     assert kit["memo"]["delta_nev"] > 0 and kit["memo"]["verdict"] == "approve"
     venture = d["venture:transfer_planning"]            # new business -> Investment Committee
     assert {"ceo", "cfo", "vp_ventures"} <= set(venture["approvers"])
-    assert "rfp:wave_1" in d and "launch:asm-2" in d
+    assert "rfp:wave_1" in d
+    launch = d["launch:asm-2"]
+    assert launch["kind"] == "launch_payload" and set(launch["approvers"]) == {"vp_launch", "cfo"}
+    assert launch["status"] == "approved" and launch["memo"]["delta_nev"] > 0
     assert company.stats["service_requests"] >= 3
     # service traffic is typed request/response pairs only
     sr = org.messages(types=("service_request", "service_response"))
@@ -83,6 +87,16 @@ def test_reserve_breach_vetoes_spend_and_alerts_ceo(tmp_path):
     _, org, _ = run(tmp_path, cash=1_100_000)
     kit = {x["decision_id"]: x for x in org.decisions()}["asset:power_kit_leo"]
     assert kit["status"] in ("vetoed", "rejected") and kit["memo"]["verdict"] == "veto_reserve"
+    launch = {x["decision_id"]: x for x in org.decisions()}["launch:asm-2"]
+    assert launch["status"] in ("vetoed", "rejected") and launch["memo"]["verdict"] == "veto_reserve"
+
+
+def test_unfuelled_vehicle_raises_need_and_launch_cost_includes_fuel(tmp_path):
+    _, org, _ = run(tmp_path, fuel=0.0)
+    assert any(i["kind"] == "vehicle_needs_fuel" for st in ("open", "handled") for i in org.attention(status=st))
+    launch = {x["decision_id"]: x for x in org.decisions()}["launch:asm-2"]
+    assert launch["kind"] == "launch_payload"
+    assert launch["cost_usd"] >= k.POWER_KIT_COST_USD * (1 + k.INSURANCE_PREMIUM) + k.FUEL_LOAD_USD - 1
 
 
 def test_same_condition_is_not_redecided_every_pulse_and_portal_renders(tmp_path):

@@ -307,6 +307,13 @@ async function approveDecision(id){var k=document.getElementById('g-key'),o=docu
 </script>"""
 
 
+def _money(v: Any) -> str:
+    try:
+        return f"{float(v):,.0f}"
+    except (TypeError, ValueError):
+        return "0"
+
+
 def render_html(snap: dict) -> str:
     e = lambda v: html.escape("" if v is None else str(v), quote=True)  # noqa: E731
     snap = snap or {}
@@ -512,17 +519,47 @@ def render_html(snap: dict) -> str:
     loop_d = snap.get("loop") or {}
     memos = "".join(f"<li><b>to {e(str(g.get('recipient')))}</b> · tick {e(str(g.get('tick')))} · {e(str(g.get('author') or 'board'))}"
                     f"<div class=d>{e(str(g.get('text') or '')[:600])}</div></li>" for g in loop_d.get("guidance") or [])
+    drv = loop_d.get("launch_driver") or {}
+    drv_hist = "".join(f"<li class=d>tick {e(str(h.get('tick')))}: {e(str(h.get('what')))}</li>" for h in (drv.get("history") or [])[-6:][::-1])
+    driver_html = (f"<h2>Launch driver</h2><p><b>{e(str(drv.get('status') or 'idle'))}</b>: {e(str(drv.get('detail') or ''))}"
+                   f"{' · mission ' + e(str(drv.get('mission_id'))) if drv.get('mission_id') else ''}</p><ul>{drv_hist}</ul>") if drv else ""
     guidance_html = f"<h2>Board guidance</h2><ul>{memos or '<li class=d>no active guidance</li>'}</ul>"
     if loop_d.get("guidance_form"):
         from .guidance import FORM_HTML
         guidance_html += FORM_HTML
+    autonomy_html = ""
+    au = loop_d.get("autonomy")
+    if isinstance(au, dict):
+        if au.get("halted"):
+            a_txt, a_col = f"HALTED: {au.get('halted')}", "#ef4444"
+        elif au.get("enabled"):
+            a_txt, a_col = "ON", "#22c55e"
+        else:
+            a_txt, a_col = "OFF", "#9ca3af"
+        a_head = a_txt if a_txt.startswith("HALTED") else f"AUTONOMOUS SHIPPING: {a_txt}"
+        a_who = f" · switched by {e(au.get('by'))} at {e(au.get('at'))}" if au.get("by") or au.get("at") else ""
+        autonomy_html = (f"<section id=autonomy-panel style=\"border:2px solid {a_col};padding:8px 12px;margin:8px 0\">"
+                         f"<b style=\"color:{a_col}\">{e(a_head)}</b> "
+                         f"<span class=d>budget ${_money(au.get('spent_usd'))} of ${_money(au.get('budget_usd'))} used{a_who}</span>")
+        if loop_d.get("guidance_form"):
+            autonomy_html += (" <button onclick=\"setAutonomy(true)\">Turn ON</button> <button onclick=\"setAutonomy(false)\">Turn OFF</button>"
+                              " <span id=au-out class=d></span><script>"
+                              "async function setAutonomy(on){var k=document.getElementById('g-key'),o=document.getElementById('au-out');"
+                              "var key=k?k.value:'';if(!key){key=prompt('Board key')||'';}if(!key){return;}"
+                              "var by=prompt('Your name')||'board';"
+                              "var r=await fetch('/autonomy',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Key':key},"
+                              "body:JSON.stringify({enabled:on,by:by})});"
+                              "if(r.ok){location.reload();}else{o.textContent='Failed ('+r.status+')';}}"
+                              "</script>")
+        autonomy_html += "</section>"
     return f"""<!doctype html><html><head><meta charset=utf-8><meta http-equiv="refresh" content="5">
 <title>ButtonsMissing Org: autonomous company portal</title><style>{_CSS}</style></head><body>
 <h1>ButtonsMissing Org: autonomous company portal</h1>
 <div class=strip>{''.join(stats)}</div>
-{badge}
+{autonomy_html}{badge}
 {extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
 <p class=d>{counts} · read-only · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
+{driver_html}
 {guidance_html}
 <h2>Org chart</h2>{chart}
 <h2>Capabilities: what each org can do today</h2>{caps_html}

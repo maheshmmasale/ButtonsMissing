@@ -166,24 +166,42 @@ class Company:
 
     def _vp_launch_vehicle_idle_on_pad(self, item):
         v, t = view("vp_launch", self.facts), self.tick
-        asm = next((a for a in v.get("assemblies") or [] if not a.get("off_earth") and _n(a.get("fuel_t")) >= 500), None)
+        cands = [a for a in v.get("assemblies") or [] if not a.get("off_earth") and not a.get("in_transit")
+                 and a.get("health") is not None and _n(a.get("health")) == 1 and not a.get("has_fault")]
+        asm = next((a for a in cands if _n(a.get("fuel_t")) >= 519), None) or (cands[0] if cands else None)
         if not asm:
             return
+        aid = asm["assembly_id"]
+        prior = next((d for d in self.org.decisions(limit=500) if d["decision_id"] == f"launch:{aid}"), None)
+        if prior:
+            age = t - int(_n(prior.get("tick")))
+            if (prior["status"] == "approved" and age < 400) or (prior["status"] != "approved" and age < 200):
+                return
         fl = v.get("flights") or {}
         total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
         price = self.ask("vp_launch", "vp_markets", "price_quote", {"item": "beamed_energy", "node": "leo_equatorial"})
+        unit = _n(price.get("unit_price"))
         hull = _n(self.facts.get("fleet_value"), 200_000.0)
+        fuelled = asm.get("fuel_t") is not None and _n(asm.get("fuel_t")) >= 1
+        kit = k.POWER_KIT_COST_USD
         self.propose({
-            "id": f"launch:{asm['assembly_id']}", "proposer": "vp_launch", "kind": "launch", "new_business": False, "affected": [],
-            "title": f"Launch {asm['assembly_id']} to leo_equatorial (az 87.5)", "cost_usd": 0.0,
-            "p_success": _laplace(total - failed, total), "value_success": 0.0, "value_loss": hull,
-            "earnings_per_tick": 0.0, "ticks_to_revenue": 0,
-            "actions": [{"kind": "launch_transit", "assembly_id": asm["assembly_id"], "destination_node": "leo_equatorial", "launch_azimuth_deg": 87.5}],
-            "sources": {"p_success": f"flight record {total - failed}/{total}, Laplace", "value_success": "empty flight earns nothing by itself",
-                        "value_loss": "leaderboard fleet_value", "cost_usd": "vehicle already fuelled",
-                        "note": f"beamed_energy quote {price.get('unit_price')} ({price.get('trend')})"}})
-        self.org.add_task("vp_launch", "human:launch_director", "Go/no-go for the fuelled vehicle (payload decision)", t,
-                          due_tick=t + 200, task_id=f"gonogo:{asm['assembly_id']}")
+            "id": f"launch:{aid}", "proposer": "vp_launch", "kind": "launch_payload", "new_business": False, "affected": ["vp_orbital"],
+            "title": f"Fly the power-beaming kit on {aid} to leo_equatorial",
+            "cost_usd": round(kit * (1 + k.INSURANCE_PREMIUM) + (0.0 if fuelled else k.FUEL_LOAD_USD), 2),
+            "p_success": _laplace(total - failed, total),
+            "value_success": round(k.APPRAISAL * kit, 2),
+            "value_loss": max(0.0, round(hull - k.INSURANCE_PAYOUT * kit, 2)),
+            "earnings_per_tick": round(k.POWER_KIT_MWH_PER_TICK * unit, 2), "ticks_to_revenue": 40,
+            "actions": [{"kind": "launch_transit", "assembly_id": aid, "destination_node": "leo_equatorial", "launch_azimuth_deg": 87.5}],
+            "sources": {"p_success": f"flight record {total - failed}/{total}, Laplace",
+                        "value_success": f"{k.APPRAISAL} x kit cost (appraisal assumption, #97)",
+                        "value_loss": "leaderboard fleet_value less insured part of the kit (45% payout)",
+                        "cost_usd": "kit cost + 8% insurance premium (org/constants.py)" + ("" if fuelled else " + fuel load receipts"),
+                        "earnings_per_tick": f"vp_markets price_quote {unit} ({price.get('trend')}) x {k.POWER_KIT_MWH_PER_TICK} MWh/tick"}})
+        self.org.add_task("vp_launch", "human:launch_director", "Watch the autonomous payload launch (go/no-go is automatic when autonomy is on)", t,
+                          due_tick=t + 200, task_id=f"gonogo:{aid}")
+
+    _vp_launch_vehicle_needs_fuel = _vp_launch_vehicle_idle_on_pad
 
     def _vp_launch_flight_failed(self, item):
         t = self.tick

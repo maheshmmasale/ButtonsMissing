@@ -25,7 +25,7 @@ MEMORY_KEY = "org_pulse_memory"
 SEVERITY = {"high": 0, "medium": 1, "low": 2}
 # Only items of these kinds are cleared by the pulse; anything else in org_attention belongs to someone else.
 KINDS = frozenset({
-    "stream_stale", "dsn_spend", "reserve_breach", "repay_debt", "vehicle_idle_on_pad", "flight_failed",
+    "stream_stale", "dsn_spend", "reserve_breach", "repay_debt", "vehicle_idle_on_pad", "vehicle_needs_fuel", "flight_failed",
     "asset_unhealthy", "no_revenue_asset", "rfp_open", "no_listings", "no_revenue_line", "rank_drop",
     "goal_overdue", "task_overdue",
 })
@@ -105,6 +105,11 @@ def _conditions(org, facts: dict, kpis: dict, mem: dict, tick: int) -> dict[str,
     mem["pad_ready"] = ready
     if idle and facts.get("weather") == "clear":
         add("vehicle_idle_on_pad", "vp_launch", "medium", f"Fuelled vehicle {idle[0]} is idle on the pad in clear weather")
+    for a in facts.get("assemblies") or []:
+        if (not a.get("off_earth") and not a.get("in_transit") and a.get("health") == 1 and not a.get("has_fault")
+                and (a.get("fuel_t") is None or a.get("fuel_t") < 1)):
+            add("vehicle_needs_fuel", "vp_launch", "medium", f"Vehicle {a.get('assembly_id')} is on the pad with empty tanks")
+            break
     flights = facts.get("flights") or {}
     if flights.get("total") and not flight_ok(flights.get("last_outcome")):
         add("flight_failed", "vp_launch", "high", f"Last flight (tick {flights.get('last_tick')}) ended in {flights.get('last_outcome') or 'unknown'}")

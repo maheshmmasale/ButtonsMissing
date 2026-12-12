@@ -20,8 +20,9 @@ from fastapi import Header, HTTPException
 from ..config import load_settings
 from ..db import GroundStore
 from ..log import log_event
-from . import execute, guidance
+from . import autonomy, execute, guidance
 from .agents import Company
+from .driver import LaunchDriver
 from .llm import DIRECTIVE_KEY, Brain
 from .portal import create_app, snapshot
 from .pulse import pulse
@@ -76,6 +77,8 @@ async def run() -> None:
     guidance.init(org)
     company = Company(org)
     executor = execute.Executor.from_env(org)
+    driver = LaunchDriver(org, ledger, os.getenv("GROUND_SEGMENT_URL", ""), os.getenv("GROUND_SEGMENT_KEY", ""),
+                          os.getenv("SWARM_WRITE_KEY", ""))
     loop_info = {"pulses": 0, "last_pulse_at": None, "started_at": datetime.now(timezone.utc).isoformat(),
                  "llm_calls": 0, "llm_usd": 0.0, "pulse_seconds": PULSE_S, "last_error": "", "active": False}
     state = {"facts": {}}
@@ -99,12 +102,15 @@ async def run() -> None:
         info["guidance"] = [{k: g.get(k) for k in ("recipient", "author", "text", "tick")} for g in guidance.active(org, tick)]
         info["guidance_form"] = bool(os.getenv("ORG_BOARD_KEY"))
         info["execute_mode"] = executor.mode
+        info["autonomy"] = autonomy.state(ledger)
+        info["launch_driver"] = {k: v for k, v in driver.state().items() if k in ("status", "detail", "mission_id", "stage", "assembly_id", "history")}
         info["executions"] = [{k: x.get(k) for k in ("execution_id", "decision_id", "status", "detail", "tick")}
                               for x in execute.executions(org, 20)]
         return snapshot(org, state["facts"], mode="shadow", loop=info)
 
     web_app = create_app(get_snapshot)
     guidance.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /guidance needs ORG_BOARD_KEY
+    autonomy.routes(web_app, ledger)                                    # POST /autonomy: the on/off switch (board key)
 
     @web_app.post("/decisions/{decision_id}/approve")
     async def approve_decision(decision_id: str, x_board_key: str = Header(""), x_approver: str = Header("")) -> dict:
@@ -143,6 +149,11 @@ async def run() -> None:
                         await executor.step(int(facts["tick"]))
                     except Exception as exc:  # noqa: BLE001 - execution trouble must never stop the loop
                         log_event("org", "execute_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
+                    try:
+                        await driver.step(facts)
+                    except Exception as exc:  # noqa: BLE001 - a driver fault halts autonomy rather than the loop
+                        autonomy.halt(ledger, f"launch driver error: {type(exc).__name__}")
+                        log_event("org", "driver_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
                     if items or len(result["did"]) > 0:
                         log_event("org", "cycle", tick=facts.get("tick"), new_items=[i["key"] for i in items], did=result["did"])
                 loop_info["pulses"] += 1
