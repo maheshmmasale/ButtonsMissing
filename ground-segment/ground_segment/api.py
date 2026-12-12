@@ -56,11 +56,11 @@ def create_app(
     tracker = StatusTracker()
 
     @app.get("/status", response_model=None)
-    def status(request: Request, format: str = Query(default="")) -> Any:
+    def status(request: Request, format: str = Query(default=""), view: str = Query(default="floor")) -> Any:
         """Browsers (Accept: text/html) get the mission-control page; everything else gets JSON."""
         if format == "html" or (not format and "text/html" in request.headers.get("accept", "")):
             snapshot = build_snapshot(store, tracker, ingestor_state, control_state)
-            return HTMLResponse(render_html(snapshot), headers={"Cache-Control": "no-store"})
+            return HTMLResponse(render_html(snapshot, view=view), headers={"Cache-Control": "no-store"})
         cursor = store.get_cursor()
         telem_entry = store.get_cache("latest_telemetry")
         telem = telem_entry["data"] if telem_entry else {}

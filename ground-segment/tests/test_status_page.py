@@ -138,3 +138,16 @@ def test_link_follows_ledger_freshness_not_in_process_ws_flag(tmp_path: Path) ->
         assert build_snapshot(store, StatusTracker(), detached, ControlLoopRuntimeState(), now=later)["health"]["link_live"] is False
     finally:
         store.close()
+
+
+def test_floor_view_is_default_and_toggles_to_compact(tmp_path: Path) -> None:
+    client, store = _client(tmp_path)
+    try:
+        floor = client.get("/status", headers=HTML).text
+        assert "BUTTONSMISSING · MISSION CONTROL" in floor and 'href="?view=compact"' in floor
+        compact = client.get("/status?view=compact", headers=HTML).text
+        assert "ButtonsMissing Mission Control<small>" in compact and 'href="?view=floor"' in compact
+        assert 'http-equiv="refresh"' in compact
+        assert client.get("/status?view=compact").json()["healthy"] is True  # JSON ignores view
+    finally:
+        store.close()
