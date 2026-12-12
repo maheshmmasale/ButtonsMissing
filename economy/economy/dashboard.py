@@ -34,6 +34,15 @@ BOARD_PARTS = [("cash", "Cash", 1), ("escrowed_cash", "Escrowed cash", 1), ("fle
 KNOWN_WHOAMI = {"cash_usd", "net_economic_value", "physical_off_earth_assets_value"}
 
 
+def decisions() -> dict:
+    """Current verdicts from economy.decision (local files only). Never lets a failure break the page."""
+    try:
+        from . import decision
+        return {"rows": decision.verdicts()}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 class Tail:
     """Reads only the lines appended since the last call."""
 
@@ -211,7 +220,7 @@ class State:
         missing = sum((s[1] - s[0] + 1) - s[2] for s in self.seqs.values() if s[0] is not None)
         ledger = self.ledger()
         return {
-            "nev_parts": self.nev_parts(), "impact": self.impact(ledger)[::-1][:200], "terms": NEV_TERMS, "board": self.board,
+            "nev_parts": self.nev_parts(), "impact": self.impact(ledger)[::-1][:200], "terms": NEV_TERMS, "board": self.board, "decisions": decisions(),
             "headline": {"cash": cash, "debt": last_p.get("debt"), "nev": last_w.get("nev"),
                          "tick": last_p.get("tick", last_w.get("tick")),
                          "cash_change": None if cash is None else cash - BASELINE,
@@ -251,6 +260,7 @@ canvas{width:100%;height:240px}.legend span{margin-right:14px}.sw{display:inline
 <div class="card wide"><h2>Cash, debt and NEV by tick</h2><div class="legend" id="lg1"></div><canvas id="c1"></canvas></div>
 <div class="card wide"><h2>NEV by component (stacked), with total NEV as the white line <span id="src" class="dim"></span></h2><div class="legend" id="lg3"></div><canvas id="c3"></canvas></div>
 <div class="card wide"><h2>Score impact per spend — estimate only: NEV is read every 15 s and other things happen between readings</h2><div id="impact"></div></div>
+<div class="card wide"><h2>Decisions — expected NEV change by 3:00 PM PT at default guesses; run python3 -m economy.decision NAME --p X for your own P</h2><div id="decisions"></div></div>
 <div class="card"><h2>NEV formula terms and what we can measure</h2><div id="terms"></div></div>
 <div class="card"><h2>Spend ledger (latest first; running total is all cash movement since $4M)</h2><div id="ledger"></div></div>
 <div class="card"><h2>Events and messages (latest first)</h2><div id="feed"></div></div>
@@ -312,6 +322,8 @@ async function tick(){
   stack('c3','lg3',d.nev_parts);$('src').textContent='— '+d.nev_parts.source;
   $('impact').innerHTML=table([['Tick'],['Action'],['Cash change','n'],['NEV change','n'],['NEV read at ticks'],['Verdict (estimate)']],
     d.impact.map(r=>`<tr><td>${r.tick}</td><td>${esc(r.action)}</td><td class="n">${signed(r.cash_change)}</td><td class="n">${r.nev_change==null?'–':signed(r.nev_change)}</td><td class="dim">${r.window?r.window[0]+' → '+r.window[1]:'–'}</td><td class="${r.verdict=='raised score'?'good':r.verdict=='lowered score'?'bad':'dim'}">${r.verdict}</td></tr>`));
+  $('decisions').innerHTML=d.decisions.error?`<span class="bad">${esc(d.decisions.error)}</span>`:table([['Decision'],['Verdict'],['Expected NEV change','n'],['P used','n'],['Break-even P','n'],['At P = 0.3 / 0.5 / 0.7 / 0.9']],
+    d.decisions.rows.map(r=>`<tr><td>${esc(r.title)}</td><td class="${r.dnev==null?'bad':'good'}">${esc(r.verdict)}</td><td class="n">${r.dnev==null?'–':signed(r.dnev)}</td><td class="n">${r.p??'n/a'}</td><td class="n">${r.break_even==null?'n/a':r.break_even.toFixed(2)}</td><td class="dim">${r.sweep.map(x=>signed(x[2])).join(' / ')||'no probability involved'}</td></tr>`));
   $('terms').innerHTML=table([['NEV term'],['Field'],['Status']],d.terms.map(t=>`<tr><td>${esc(t[0])}</td><td class="dim">${esc(t[1])}</td><td class="${t[2].startsWith('measured')?'good':'bad'}">${esc(t[2])}</td></tr>`))
     ;
   $('ledger').innerHTML=table([['Tick'],['What happened'],['Amount','n'],['Running total','n']],
