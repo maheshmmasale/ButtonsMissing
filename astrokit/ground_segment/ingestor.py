@@ -31,7 +31,7 @@ import urllib.parse
 
 from . import ws as wsmod
 from .config import Config
-from .http_api import ApiError, SpaceRaceAPI
+from .http_api import ApiError, SpaceRaceAPI, StateBudgetExceeded
 from .store import Store
 
 log = logging.getLogger("ground_segment.ingestor")
@@ -114,6 +114,8 @@ class Ingestor:
             endpoint, snap = self.api.cold_snapshot(mode)
             self.store.record_snapshot(self.epoch, endpoint, snap)
             self.last_snapshot_tick = (snap or {}).get("tick", tick)
+        except StateBudgetExceeded as exc:
+            log.warning("cold resync skipped (%s): %s", reason, exc)
         except (ApiError, OSError) as exc:
             log.error("cold resync failed: %s", exc)
 
