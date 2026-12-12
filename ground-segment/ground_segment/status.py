@@ -770,6 +770,8 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
         else "Claude credits n/a"
     )
 
+    from .swarm_status import panel
+    strategy = panel(s.get("strategy"))
     body = (
         f"""<div class="wrap">
 <header><div><h1>ButtonsMissing Mission Control<small>{_e(company.get('id'))}</small></h1>
@@ -787,7 +789,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <section><h2>Fleet<span>{len(ops['assemblies'])} active · {_e(ops['in_transit_count'] or 0)} in transit · queue {_e(ops['command_queue_len'] or 0)}</span></h2>{fleet}</section>
 </div>
 <div class="col">
-<section><h2>Swarm<span>receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok</span></h2>
+{strategy}<section><h2>Swarm<span>receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok</span></h2>
 <div class="stats"><div><b class="okc">{_e(dc.get('SUBMITTED', 0))}</b><span class="s">sent</span></div>
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
@@ -814,7 +816,7 @@ def render_html(s: dict[str, Any], view: str = "floor") -> str:
 <section><h2>FLEET · {len(ops['assemblies'])} ASSEMBL{'Y' if len(ops['assemblies']) == 1 else 'IES'} · {_e(ops['in_transit_count'] or 0)} IN TRANSIT · QUEUE {_e(ops['command_queue_len'] or 0)}</h2>{fleet}</section>
 </div>
 <div>
-<section><h2>SWARM</h2>
+{strategy}<section><h2>SWARM</h2>
 <div class="stats"><div><b class="okc">{_e(dc.get('SUBMITTED', 0))}</b><span class="s">sent</span></div>
 <div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
 <div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>

@@ -13,11 +13,17 @@ from pydantic import BaseModel, Field
 from .config import Settings
 from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
-from .ingestor import IngestorRuntimeState
-from .missions import MissionEngine
-from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
 from .events import ALL_KINDS, query_events, render_events_html, to_csv
+from .ingestor import IngestorRuntimeState
 from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
+from .missions import MissionEngine
+from .ranks import (
+    Leaderboard,
+    board_json,
+    build_ranks,
+    default_ranks_db,
+    render_ranks_html,
+)
 from .status import StatusTracker, build_snapshot, render_html
 
 
@@ -59,6 +65,9 @@ def create_app(
     def healthz() -> dict[str, Any]:
         return {"ok": True, "storage_backend": store.backend_name}
 
+    from .swarm_status import history_route
+    from .swarm_status import snapshot as swarm_snapshot
+    history_route(app,store,settings.internal_api_key)
     tracker = StatusTracker()
     if launch_log is None:
         launch_log = LaunchLog(
@@ -68,6 +77,7 @@ def create_app(
 
     def snapshot_fn() -> dict[str, Any]:
         snap = build_snapshot(store, tracker, ingestor_state, control_state)
+        snap["strategy"] = swarm_snapshot(store,1)
         snap["launches"] = launch_log.summary(store)
         snap["recent_events"] = query_events(store, launch_log.hitl_entries(), limit=8)["events"]
         return snap
