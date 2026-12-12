@@ -322,6 +322,18 @@ def test_shadow_database(monkeypatch):
     try:
         assert latest(store)["cash"] == 3900000
         assert store.market_history("macro")[0]["tick"] == 1
+        source._execute(
+            "ALTER TABLE market_snapshots RENAME COLUMN payload TO payload_json"
+        )
+        source._execute(
+            "ALTER TABLE market_snapshots RENAME COLUMN recorded_at TO captured_at"
+        )
+        source._execute("ALTER TABLE market_snapshots DROP COLUMN epoch")
+        assert store.market_history("macro")[0]["tick"] == 1
+        source._execute(
+            "UPDATE market_snapshots SET captured_at='2000-01-01T00:00:00+00:00'"
+        )
+        assert not store.market_history("macro")
         store.set_cache("probe", 1)
         assert not source.get_cache("probe")
         assert not Orchestrator(MissionEngine(store), None, []).busy()
