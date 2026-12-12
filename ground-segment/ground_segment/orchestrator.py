@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .approvals import human_required
 from .budget import FIELDS, Budget
-from .gate import check_funds, econ_ok, econ_record, fresh_pulse, stopped
+from .gate import check_funds, econ_ok, econ_record, endgame_ok, fresh_pulse, stopped
 from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
@@ -337,6 +337,7 @@ class Orchestrator:
             if allowed(p.spec)
             and p.eligible(pulse, events, epoch)
             and not self.engine.get_mission(p.mid)
+            and endgame_ok(pulse, p)
             and econ_ok(db, pulse, p) is not None
         }
         summary = {

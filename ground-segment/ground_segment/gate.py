@@ -117,6 +117,27 @@ def econ_ok(store, pulse, proposal):
     return {envelope: charge} if ok else None
 
 
+def endgame_ok(pulse, proposal):
+    """End-of-match rules (issue 97) on every action of a proposal, free or paid: no early LH2 buys at any time;
+    in the last 600 ticks no new bids or contracts, no stockpile sells, no stock buys. Logs a refusal."""
+    from astrokit.economy import MATCH_END_TICK, endgame_check
+
+    from .log import log_event
+
+    actions = [a for step in proposal.spec["steps"] for a in step.get("actions", [])]
+    # LH2 bought in a proposal that also loads it into the rocket (the planner's fuel mission) or launches counts as
+    # "right before launch"; a bare LH2 purchase is stockpiling and is refused.
+    # shortcut: the gate cannot see how long a fuelled rocket then waits on the pad; the launch gate owns that
+    ticks_to_launch = 0 if any(a.get("kind") in ("launch_transit", "refuel_assembly") for a in actions) else None
+    for action in actions:
+        ok, why = endgame_check(action, MATCH_END_TICK - pulse["tick"], ticks_to_launch)
+        if not ok:
+            log_event("gate", "endgame_check", ok=False, proposal=proposal.id, action=action.get("kind"),
+                      ticks_left=MATCH_END_TICK - pulse["tick"], why=why)
+            return False
+    return True
+
+
 def econ_record(store, proposal, charges):
     """Count an approved proposal against its envelope for the rest of the match."""
     if charges:

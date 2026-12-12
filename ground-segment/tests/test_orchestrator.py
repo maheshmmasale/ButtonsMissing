@@ -608,3 +608,38 @@ def econ_spent_any(db):
 def test_live_approval_counts_against_its_envelope(world):
     assert step(worker(world))["result"] == "enqueued"
     assert econ_spent_any(world) == {"launch": 60}
+
+
+def test_endgame_check_gates_swarm_proposals(world, capsys):
+    """Issue 97: end-of-match rules apply to every proposal, including free ones."""
+    import json
+
+    from ground_segment.gate import endgame_ok
+
+    def prop(*actions):
+        return candidate(max_cost_usd=0, spec={"steps": [{"name": "s", "actions": list(actions)}]})
+
+    lh2 = {"kind": "spot_trade", "node_id": "earth", "commodity": "lh2", "delta_tonnes": 16}
+    launch = {"kind": "launch_transit", "assembly_id": "asm1"}
+    mid, late = {"tick": 2_000}, {"tick": 10_080 - 600}
+    assert not endgame_ok(mid, prop(lh2))                    # LH2 boils off: never buy it without the launch that burns it
+    assert endgame_ok(mid, prop(lh2, launch))
+    assert endgame_ok(mid, prop(lh2, {"kind": "refuel_assembly", "assembly_id": "asm1"}))   # the planner's fuel mission
+    line = json.loads([x for x in capsys.readouterr().out.splitlines() if '"endgame_check"' in x][0])
+    assert line["ok"] is False and line["action"] == "spot_trade" and "LH2" in line["why"] and line["ticks_left"] == 8_080
+    bid = prop({"kind": "submit_rfp_bid", "rfp_id": "r", "ask_payout": 1})
+    dump = prop({"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -50})
+    repay = prop({"kind": "repay_credit", "amount": 1.0})
+    assert endgame_ok(mid, bid) and endgame_ok(mid, dump)
+    assert not endgame_ok(late, bid) and not endgame_ok(late, dump)   # last 600 ticks: no new bids, no stockpile dumps
+    assert endgame_ok(late, repay) and endgame_ok(late, candidate())  # repaying debt and refuelling stay allowed
+
+
+def test_swarm_drops_a_stockpile_dump_in_the_endgame(world):
+    w = worker(world, live=False, expires_tick=20_000)
+    packet(world, 10_080 - 500, cash=100)
+    assert step(w)["result"] == "shadow"                              # the default refuel proposal is still offered
+    dump = {"steps": [{"name": "s", "actions": [{"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -5}]}]}
+    w2 = worker(world, live=False, expires_tick=20_000, spec=dump)
+    assert step(w2, now=100)["result"] == "wait"
+    w2.model.choose.assert_not_called()
