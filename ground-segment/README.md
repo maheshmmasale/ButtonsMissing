@@ -129,3 +129,11 @@ PYTHONPATH=.:../astrokit python -m ground_segment.gate resume
 ```
 
 Use only one active supervisor. A local lock cannot prevent overlapping Azure revisions. Do not enable live mode until independent review concerns in ../docs/swarm-review.md are resolved. Shadow uses the Claude API when eligible proposals exist.
+
+### Read-only economy check (#8)
+
+From ground-segment, with GROUND_SEGMENT_URL, INTERNAL_API_KEY, SPACERACE_API_URL and SPACERACE_API_TOKEN exported, run
+```sh
+PYTHONPATH=.:../astrokit python -m ground_segment.economy_report
+```
+The report uses recorded telemetry plus the public leaderboard, order book and RFP list. Asset appraisals come from the leaderboard. Cash and debt must match the ledger at the same tick to the cent. A null ledger_nev means reconciliation is incomplete. Optional --costs accepts a JSON object mapping contract IDs to verified delivery costs. Missing costs, expired windows and the 2 PM Pacific cutoff suppress recommendations. Recommendations never submit bids or reserve cash.
