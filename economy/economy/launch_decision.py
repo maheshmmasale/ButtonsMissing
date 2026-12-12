@@ -59,15 +59,17 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
     hard, soft, warn = [], [], list(g.get("_notes", []))
     conditions = []
 
-    def need(key):
-        """Value of an input, or None with a loud warning when it is missing or stale."""
+    def need(key, use_stale=False):
+        """Value of an input, or None with a loud warning when it is missing or stale.
+        use_stale=True returns the old value (still with the warning) where dropping it would understate risk."""
         inp = g[key]
         if inp.missing:
             warn.append(f"MISSING {key}: {inp.note}")
             return None
         if li.stale(inp, tick_now):
-            warn.append(f"STALE {key}: read at tick {inp.tick}, now about {tick_now} ({tick_now - inp.tick} ticks old)")
-            return None
+            warn.append(f"STALE {key}: read at tick {inp.tick}, now about {tick_now} ({tick_now - inp.tick} ticks old)"
+                        + ("; using the old value" if use_stale else ""))
+            return inp.value if use_stale else None
         return inp.value
 
     def gate(bucket, ok, text):
@@ -108,7 +110,9 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
         warn.append("MISSING qualification_runs_passed: " + g["qualification_runs_passed"].note)
 
     # ---- expected value
-    fleet = need("fleet_value_usd")
+    fleet = need("fleet_value_usd", use_stale=True)
+    if fleet is None:
+        hard.append("rocket value at risk is unknown, so expected dNEV cannot be trusted")
     value_lost = (fleet or 0.0) * (1 - WRECK_MULT)
     value_success = cfg.value_success if cfg.value_success is not None else cfg.cost * 0.8 * 1.10
     deadline = time.mktime(time.localtime(now)[:3] + (cfg.deadline_hour, 0, 0, 0, 0, -1))
@@ -127,7 +131,7 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
     verdict = "NO-GO" if hard else "WAIT" if soft else "GO"
     eta_ticks = need("next_clear_eta_ticks")
     window = None
-    if verdict == "WAIT" or clearance == "scrub":
+    if soft or clearance == "scrub":   # show the window even when a hard gate also fails
         if eta_ticks and spt:
             window = f"earliest likely window: tick {tick_now + eta_ticks} at about {time.strftime('%H:%M:%S', time.localtime(now + eta_ticks * spt))} ({eta_ticks} ticks)"
         else:

@@ -14,7 +14,7 @@ PORTS = [{"id": "home", "lat_deg": 0.0, "lon_deg": 0.0, "propellant_cost_mult": 
 def inputs(**over):
     inp = {"tick": 100, "age_s": 1.0, "home": "home", "ports": PORTS[:2], "fuel_t": {"lox": 415, "lch4": 91, "lh2": 16},
            "weather": {"clearance": "clear", "lightning_risk": 0.0, "wind_shear_ms": 5.0, "next_clear_eta_ticks": 0},
-           "cash": N(4_000_000), "ticks_left": N(4000), "payload_build": N(250_000), "fuel_home": N(130_000),
+           "cash": N(4_000_000), "launch_cost": N(250_000), "ticks_left": N(4000), "payload_build": N(250_000), "fuel_home": N(130_000),
            "rev_per_tick": N(2_000), "lifter_value": N(160_000), "payload_appraised": N(200_000), "ticks_to_revenue": N(5),
            "stage1_build": N(100_000), "booster_booked": N(80_000), "landing_dev_cost": N(10_000),
            "rebuilds_before_deadline": N(1), "manufacturing_mult": N(1.25), "propellant_mult": N(1.22)}
@@ -42,14 +42,14 @@ def test_wreck_makes_the_verdict_negative():
     inp = inputs(ticks_left=N(0))
     r = d.launch_now(inp, p=0.3)
     assert r["options"]["Launch now"] < 0 and r["best"] == "Do not launch"
-    # 0.05x wreck rule: failure costs 95% of the lifter, minus the payload's 5% residual
-    lost = 160_000 * 0.95 - 200_000 * 0.05
-    assert abs(r["options"]["Launch now"] - (0.3 * 220_000 - 0.7 * lost - 380_000)) < 1e-6
+    # 0.05x wreck rule: failure loses the money spent, less the 5% wreck residual
+    lost = -200_000 * 0.05
+    assert abs(r["options"]["Launch now"] - (0.3 * 220_000 - 0.7 * lost - 250_000)) < 1e-6
 
 
 def test_answer_that_flips_says_depends():
     # a short clock puts the launch break-even inside the 0.3-0.9 sweep
-    r = d.launch_now(inputs(ticks_left=N(305)), p=0.5)
+    r = d.launch_now(inputs(ticks_left=N(205)), p=0.5)
     be = r["break_evens"]["Launch beats not launching above"]
     assert 0.3 < be < 0.9 and r["flips"] and r["verdict"].startswith("Depends on P(success)")
 
@@ -78,8 +78,23 @@ def test_scrub_means_wait_and_caution_discounts_now():
     assert wait > now                                    # 10 ticks of revenue is cheaper than a 15% lower P
 
 
+def test_clear_with_lightning_does_not_invent_a_better_window():
+    # clearance 'clear', eta 0, some lightning risk: no forecast says waiting helps, so launching now wins
+    r = d.launch_now(inputs(weather={"clearance": "clear", "lightning_risk": 0.09, "next_clear_eta_ticks": 0}), p=0.5)
+    assert r["best"] == "Launch now" and not r["flips"]
+
+
+def test_rocket_is_not_double_counted_on_failure():
+    # the launch cost already includes the rocket: fleet value must not change the answer at all
+    cheap, dear = d.launch_now(inputs(lifter_value=N(0)), p=0.0), d.launch_now(inputs(lifter_value=N(10_000_000)), p=0.0)
+    assert cheap["options"] == dear["options"]
+    # certain failure: lose the all-in $250k (fuel is inside it, not added), keep 0.05x of the appraised hardware
+    assert abs(cheap["options"]["Launch now"] - (-250_000 + 0.05 * 200_000)) < 1e-6
+    assert d.launch_now(inputs(fuel_home=N(9_000_000)), p=0.0)["options"] == cheap["options"]
+
+
 def test_cash_floor_is_flagged():
-    r = d.launch_now(inputs(cash=N(400_000)), p=0.6)
+    r = d.launch_now(inputs(cash=N(300_000)), p=0.6)
     assert any("BELOW FLOOR" in n for n in r["notes"])
     assert any("OK" in n for n in d.launch_now(inputs(), p=0.6)["notes"])
 
