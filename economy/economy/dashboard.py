@@ -24,14 +24,14 @@ NEV_TERMS = [
     ("Appraised Active Off-Earth Infrastructure (1.10x active, 0.05x wrecks)", "leaderboard score.infrastructure_value", "measured, mapping inferred from the name"),
     ("Active Fleets, Stowed Kits", "leaderboard score.fleet_value", "measured, mapping inferred from the name"),
     ("Recovered Boosters, Secondary Earth Pads", "leaderboard score.earth_pads_and_boosters_value", "measured"),
-    ("Conservative Hub Stockpiles", "leaderboard score.inventory_value + depot_inventory_value", "measured, mapping inferred from the name"),
+    ("Conservative Hub Stockpiles", "leaderboard score.inventory_value", "verified against 60 leaderboard samples. Depot stock is not added separately"),
     ("Credit Debt (subtracted)", "leaderboard score.credit_debt, telemetry_pulse.credit_debt", "measured"),
     ("Penalties (not in the published formula)", "leaderboard score.penalties", "measured; whether NEV subtracts it is unconfirmed"),
 ]
 # leaderboard score field -> chart label, sign. Other = NEV minus these, so a wrong mapping shows up as a non-zero Other.
 BOARD_PARTS = [("cash", "Cash", 1), ("escrowed_cash", "Escrowed cash", 1), ("fleet_value", "Fleet", 1),
                ("infrastructure_value", "Off-Earth infrastructure", 1), ("inventory_value", "Stockpiles", 1),
-               ("depot_inventory_value", "Depot stock", 1), ("earth_pads_and_boosters_value", "Earth pads and boosters", 1),
+               ("earth_pads_and_boosters_value", "Earth pads and boosters", 1),
                ("credit_debt", "Debt (negative)", -1)]
 KNOWN_WHOAMI = {"cash_usd", "net_economic_value", "physical_off_earth_assets_value"}
 

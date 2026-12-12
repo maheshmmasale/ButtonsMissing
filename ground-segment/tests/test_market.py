@@ -161,7 +161,7 @@ def test_query_nev_lists_components_and_flags_a_residual(tmp_path):
     me = store.get_cursor()["company_id"]
     score = {"company_id": me, "cash": 3_487_945.59, "fleet_value": 199_088.90, "inventory_value": 2_309.68,
              "depot_inventory_value": 2_071.30, "credit_debt": 0.0, "dsn_downlink_cost": 98_407.43}
-    good = dict(score, net_economic_value=sum(v for k, v in score.items() if k not in ("company_id", "dsn_downlink_cost")))
+    good = dict(score, net_economic_value=3_689_344.17)
     epoch = store.get_cursor()["stream_epoch"]
     store.record_market(epoch, "leaderboard", {"tick": 10, "leaderboard": [{"rank": 3, "score": good}, {"rank": 1, "score": {"company_id": "other"}}]})
     store.record_market(epoch, "leaderboard", {"tick": 20, "leaderboard": [{"rank": 4, "score": dict(good, net_economic_value=good["net_economic_value"] - 500)}]})
@@ -170,5 +170,6 @@ def test_query_nev_lists_components_and_flags_a_residual(tmp_path):
         body = api.get("/query/nev", headers={"X-Internal-Key": "testing"}).json()
     assert body["count"] == 2 and [s["tick"] for s in body["samples"]] == [20, 10]
     assert abs(body["samples"][1]["residual"]) < 0.01 and body["samples"][1]["fleet_value"] == 199_088.90
+    assert body["samples"][1]["depot_inventory_value"] == 2_071.30
     assert abs(body["max_abs_residual"] - 500) < 0.01                 # a $500 gap between server NEV and its parts is surfaced
     store.close()

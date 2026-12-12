@@ -14,7 +14,10 @@ tests/data/nev_live.json), is:
 
     NEV = cash + escrowed_cash + infrastructure_value + fleet_value
           + earth_pads_and_boosters_value + inventory_value
-          + depot_inventory_value - credit_debt          [- penalties ?]
+          - credit_debt          [- penalties ?]
+
+Across 60 leaderboard samples (ticks 2778–3604), adding depot_inventory_value
+overstated NEV by exactly that amount. Keep it as a separate diagnostic.
 
 Verified with the starting state: whoami net_economic_value 4,159,271.12 =
 cash 4,000,000 + fleet_value 159,271.12, where fleet_value is the single
@@ -33,7 +36,7 @@ equals fleet_value here, so it is NOT an extra term (it would double count).
 
 NEV_ADD_FIELDS = ("cash", "escrowed_cash", "infrastructure_value",
                   "fleet_value", "earth_pads_and_boosters_value",
-                  "inventory_value", "depot_inventory_value")
+                  "inventory_value")
 NEV_SUB_FIELDS = ("credit_debt",)
 DEFAULT_SALVAGE_VALUE_FACTOR = 0.8
 

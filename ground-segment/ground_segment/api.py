@@ -285,7 +285,7 @@ def create_app(
         if not settings.internal_api_key:
             raise HTTPException(503, "Market data requires internal authentication")
         company = store.get_cursor()["company_id"]
-        fields = (*NEV_ADD_FIELDS, *NEV_SUB_FIELDS, "net_economic_value", "penalties", "dsn_downlink_cost",
+        fields = (*NEV_ADD_FIELDS, *NEV_SUB_FIELDS, "depot_inventory_value", "net_economic_value", "penalties", "dsn_downlink_cost",
                   "booster_recovered_count", "utility_revenue")
         samples = []
         for snap in store.market_history("leaderboard", since_tick, limit):
