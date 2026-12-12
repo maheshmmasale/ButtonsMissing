@@ -16,9 +16,18 @@ def review(store, world, plan):
         (world.epoch,),
     )
     bindings = {}
+    kit_id = plan.get("kit_id")
+    kit_receipt = None
     for row in rows:
         d = json.loads(row["payload_json"])
         msg = d.get("summary") or ""
+        if (
+            d.get("ok") is True
+            and kit_id
+            and d.get("created_id") == kit_id
+            and msg.startswith("built ")
+        ):
+            kit_receipt = row["seq"]
         if d.get("ok") is not True or msg.split(" to ")[-1].split(" ")[0] != asm:
             continue
         for kind, prefix in (
@@ -27,9 +36,10 @@ def review(store, world, plan):
         ):
             if msg.startswith(prefix):
                 expected = plan.get(kind + "_id")
-                bindings.setdefault(
-                    kind, row["seq"] if expected and f"({expected})" in msg else None
-                )
+                match = bool(expected and f"({expected})" in msg)
+                if kind == "ascent" and plan.get("program"):
+                    match = f"'{plan['program']}'" in msg and (match or not expected)
+                bindings.setdefault(kind, row["seq"] if match else None)
     cost = plan["kit_cost_ceiling_usd"]
     gross = plan["estimated_gross_per_tick"]
     if not (0 < cost < math.inf and 0 < gross < math.inf):
@@ -40,7 +50,7 @@ def review(store, world, plan):
         "site_qualified": plan.get("site_qualified") is True,
         "ascent_pass": plan.get("ascent_pass") is True,
         "payload_qualified": plan.get("payload_qualified") is True,
-        "kit_confirmed": bool(plan.get("kit_id")),
+        "kit_confirmed": bool(kit_receipt),
         "program_confirmed": bool(plan.get("program")),
         "cash_floor": world.cash - cost >= plan["reserve_usd"],
     }
@@ -53,6 +63,9 @@ def review(store, world, plan):
         "assembly_id": asm,
         "missing": missing,
         "bindings": bindings,
+        "kit_receipt": kit_receipt,
+        "program": plan.get("program"),
+        "payload_program": plan.get("payload_program"),
         "payload_t": plan["payload_t"],
         "fuel_t": vehicle.get("fuel_t"),
         "kit_cost_ceiling_usd": cost,

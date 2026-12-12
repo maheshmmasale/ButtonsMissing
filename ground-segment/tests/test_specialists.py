@@ -514,8 +514,21 @@ def test_review_needs_latest_matching_bindings(db):
         "ascent_pass": True,
         "kit_id": "kit",
         "payload_qualified": True,
-        "program": "test",
+        "program": "asc",
     }
+    db.persist_packet(
+        1,
+        {
+            "seq": 1,
+            "tick": 1,
+            "kind": "action_receipt",
+            "data": {
+                "ok": True,
+                "created_id": "kit",
+                "summary": "built 'test kit' (kit)",
+            },
+        },
+    )
     for seq, name in enumerate(
         [
             "Edge Site Autonomy 'site' (edge-1)",
@@ -527,7 +540,7 @@ def test_review_needs_latest_matching_bindings(db):
         db.persist_packet(
             1,
             {
-                "seq": seq,
+                "seq": seq + 1,
                 "tick": seq,
                 "kind": "action_receipt",
                 "data": {"ok": True, "summary": f"bound {name} to {STARTER}"},
