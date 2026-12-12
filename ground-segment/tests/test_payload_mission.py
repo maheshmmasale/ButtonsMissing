@@ -18,6 +18,8 @@ from ground_segment.ingestor import IngestorRuntimeState
 from ground_segment.missions import MissionEngine
 from ground_segment.orbit_mission import (
     MissionRefused,
+    PowerKit,
+    main,
     check_payload_preconditions,
     check_payload_spec,
     payload_mission,
@@ -409,7 +411,7 @@ def test_shipyard_rejection_blocks_without_retry(tmp_path):
     w.engine.approve_step("p1", 1, "dan")
     w.tick()
     w.sim.pending.clear()
-    for name in ("other", "bm-power-leo-2"):
+    for name in ("other", PowerKit.blueprint_name):
         w.packet("action_receipt", {"ok": False, "summary": f"blueprint '{name}' requires Vacuum Orbital Shipyard assembly"})
         w.tick()
         if name == "other":
@@ -522,8 +524,7 @@ def test_an_orphaned_lock_frees_after_a_minute(tmp_path):
 
 SEQ_4362 = json.loads((Path(__file__).parent / "data" / "receipt_seq4362_kit_build_refused.json").read_text())
 # The real refusal named the v1 kit's blueprint; replay it against the kit the template builds now.
-SEQ_4362 = {**SEQ_4362, "summary": SEQ_4362["summary"].replace("bm-power-leo-1", __import__(
-    "ground_segment.orbit_mission", fromlist=["PowerKit"]).PowerKit().blueprint_name)}
+SEQ_4362 = {**SEQ_4362, "summary": SEQ_4362["summary"].replace("bm-power-leo-1", PowerKit.blueprint_name)}
 
 
 def _dispatch_kit_build(w):
@@ -574,11 +575,39 @@ def test_every_payload_step_has_refusal_identifiers_and_placeholders_resolve(tmp
 def test_power_kit_is_earth_buildable():
     """Receipt seq 4362: modules with an off-Earth BOM need an orbital shipyard, so kit_build is refused."""
 
-    from ground_segment.orbit_mission import PowerKit
-
-    off_earth = {"solar_power_transmitter", "compute_cluster", "nuclear_core", "ntp_thruster", "ion_thruster",
-                 "mass_driver", "frame_shipyard"}
+    catalog = json.loads((REPO / "economy/tests/data/catalog.json").read_text())
+    modules = {m["kind"]: m for m in catalog["modules"]}
     kit = PowerKit()
-    assert not off_earth & {kit.frame, *kit.modules}
-    assert len(kit.modules) <= 8
+    parts = [modules[k] for k in (kit.frame, *kit.modules)]
+    for field in ("fab_rare_t", "fab_semiconductors_t", "fab_pgms_t", "fab_thorium_t"):
+        assert all(part[field] == 0 for part in parts)
+    assert len(kit.modules) <= modules[kit.frame]["slot_capacity"]
+    assert sum(p["mass_t"] for p in parts) <= kit.mass_t
+    assert sum(p["power_gen_kw"] - p["power_draw_kw"] for p in parts) > 0
+    assert sum(p["heat_reject_kw"] - p["heat_gen_kw"] for p in parts) > 0
     assert kit.label != "bm-power-kit-1" and kit.blueprint_name != "bm-power-leo-1"
+
+
+def test_replacement_cli_id_includes_kit_label(capsys):
+    flight = REPO / "astrokit/flight_sw"
+    assert main(["--assembly", ASM, "--payload-kit", "power",
+                 "--ascent", str(flight / "ascent_starter_11_6t.py"),
+                 "--payload-fdir", str(flight / "site_payload_leo.py")]) == 0
+    assert f"mission_id payload-{ASM}-{PowerKit.label}-" in capsys.readouterr().out
+
+
+def test_preflight_and_create_detect_blocked_legacy_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARM_WRITE_KEY", "wk")
+    w = World(tmp_path)
+    old = _spec()
+    old["kit_label"] = "old-kit"
+    w.engine.create_mission("old", old)
+    w.store._execute("UPDATE missions SET status='BLOCKED'")
+    c = TestClient(create_app(SETTINGS, w.store, IngestorRuntimeState(), ControlLoopRuntimeState()))
+    header = {"X-Internal-Key": "ik", "X-Swarm-Write-Key": "wk", "X-Approver": "operator"}
+    body = {"mission_id": "replacement", "spec": _spec()}
+    check = c.post("/missions/preflight", json=body, headers=header).json()
+    assert not check["checks_passed"] and any("Blocked payload mission old" in p for p in check["problems"])
+    assert c.post("/missions", json=body, headers=header).status_code == 409
+    assert not w.engine.get_mission("replacement")
+    assert not w.store.get_cache(f"payload_lock:asm:{ASM}")

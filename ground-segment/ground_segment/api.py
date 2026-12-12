@@ -390,6 +390,15 @@ def create_app(
     from .approvals import routes
     routes(app,store,missions)
 
+    def blocked_payload(req: MissionCreateRequest) -> str:
+        # Include missions created before payload locks were introduced.
+        for mission in missions.list_missions("BLOCKED"):
+            prior = mission["spec"]
+            if (mission["mission_id"] != req.mission_id and prior.get("name") == "orbit-payload"
+                    and any(req.spec.get(k) and prior.get(k) == req.spec[k] for k in ("assembly_id", "kit_label"))):
+                return f"Blocked payload mission {mission['mission_id']} requires operator review"
+        return ""
+
     @app.post("/missions", dependencies=[Depends(verify_internal_key)])
     def create_mission(req: MissionCreateRequest, request: Request) -> dict[str, Any]:
         if req.spec.get("name") == "orbit-payload":
@@ -398,6 +407,8 @@ def create_app(
             problems = review(store, req.spec)
             if problems:
                 raise HTTPException(status_code=422, detail="; ".join(problems))
+            if conflict := blocked_payload(req):
+                raise HTTPException(409, conflict)
             # Atomic (insert-if-absent lock rows): no two active payload missions for one launcher or kit.
             for key in (f"payload_lock:asm:{req.spec.get('assembly_id')}", f"payload_lock:kit:{req.spec.get('kit_label')}"):
                 holder = missions.claim_lock(key, req.mission_id)
@@ -435,6 +446,8 @@ def create_app(
             problems.append("Writer unavailable or paused")
         if not os.environ.get("SWARM_WRITE_KEY"):
             problems.append("Approval key unavailable")
+        if conflict := blocked_payload(req):
+            problems.append(conflict)
         if missions.get_mission(req.mission_id):
             problems.append("Mission already present")
         if store.get_directive_counts().get("PENDING",0) or missions.list_missions("RUNNING"):

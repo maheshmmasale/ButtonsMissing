@@ -254,7 +254,7 @@ class PowerKit:
     v1 (2 x solar_power_transmitter) was refused at kit_build, receipt seq 4362: the transmitter has an
     off-Earth BOM and needs a Vacuum Orbital Shipyard. These modules have no off-Earth BOM (catalog
     fab_rare/semiconductors/pgms/thorium all 0). 11.0 t (3.0 + 4 x 0.85 + 2 x 1.8 + 1.0), 7 of 8 slots,
-    480 kW generation vs 17.5 kW draw, 67 kW heat vs 186 kW reject. mass_t is the qualified ascent ceiling.
+    480 kW generation vs 17.5 kW draw, 63 kW heat vs 186 kW reject. mass_t is the qualified ascent ceiling.
     """
 
     blueprint_name: str = "bm-power-leo-2"
@@ -495,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return 2
     mission_id = args.mission_id or (
-        f"payload-{args.assembly}-{spec['ascent_sha12']}-{spec['payload_fdir_sha12']}" if args.payload_kit
+        f"payload-{args.assembly}-{spec['kit_label']}-{spec['ascent_sha12']}-{spec['payload_fdir_sha12']}" if args.payload_kit
         else f"orbit-{spec.get('ascent_sha12', 'build')}-{spec.get('fdir_sha12', '')}".rstrip("-"))
     print(f"mission_id {mission_id}\n{_show(spec)}")
     if not args.post:
