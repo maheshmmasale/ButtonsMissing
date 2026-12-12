@@ -23,6 +23,7 @@ class FakeGame:
     def __init__(self, weather=None, fuel=0.0, launch_outcome="success", refuse=None, launch_weather=None, frozen=False):
         self.frozen = frozen
         self.foreign_refusal: set[str] = set()   # kinds after which ANOTHER writer's refusal arrives instead of ours
+        self.foreign_refusal_summary = "post_market_order refused: limit price out of band"
         self.foreign_launch = False              # someone else's orbit receipt + flight, ours never comes
         self.launch_weather = list(launch_weather or [])
         self.seq, self.tick, self.packets, self.posts = 100, 2000, [], []
@@ -69,7 +70,7 @@ class FakeGame:
         a = actions[0]
         k = a["kind"]
         if k in self.foreign_refusal:
-            self._emit("action_receipt", {"ok": False, "summary": "post_market_order refused: limit price out of band"})
+            self._emit("action_receipt", {"ok": False, "summary": self.foreign_refusal_summary})
             return {"queued": 1}
         if k == "launch_transit" and self.foreign_launch:
             self._emit("action_receipt", {"ok": True, "summary": "ORBIT ACHIEVED (flt-9): Orbit achieved for asm-other"})
@@ -77,7 +78,8 @@ class FakeGame:
             return {"queued": 1}
         if k in self.refuse:
             who = a.get("assembly_id") or a.get("name") or a.get("commodity")
-            self._emit("action_receipt", {"ok": False, "summary": f"{k} refused for {who}: insufficient funds"})
+            amount = f" {a['delta_tonnes']:.2f}t" if k == "spot_trade" else ""
+            self._emit("action_receipt", {"ok": False, "summary": f"{k}{amount} refused for {who}: insufficient funds"})
             return {"queued": 1}
         if k == "spot_trade":
             s = f"bought {a['delta_tonnes']:.2f}t {a['commodity']} at earth_pacific_sea_alpha for $1 ($1/t)"
@@ -346,3 +348,27 @@ def test_live_end_to_end_over_real_keepalive_http(tmp_path, monkeypatch):
         srv.shutdown()
     assert len(game.posts) == 9 and game.posts[-1][1][0]["kind"] == "launch_transit"
     assert "ORBIT: flt-1" in "\n".join(out)
+
+
+def test_buy_refusal_needs_commodity_and_tonnage_to_be_ours(tmp_path):
+    step = {"name": "buy_lox", "actions": [{"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 414.0}]}
+    other = [{"seq": 1, "kind": "action_receipt", "data": {"ok": False, "summary": "refuel failed: insufficient lox"}}]
+    ours = [{"seq": 2, "kind": "action_receipt", "data": {"ok": False, "summary": "spot_trade 414.00t lox refused: insufficient cash"}}]
+    assert L.match_receipt(other, step)[0] == "ambiguous"
+    assert L.match_receipt(ours, step)[0] == "refused"
+    game = FakeGame()
+    game.foreign_refusal = {"spot_trade"}
+    game.foreign_refusal_summary = "refuel failed: insufficient lox"
+    with pytest.raises(L.Stop, match="doesn't name this step"):
+        L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)
+    state_file = L.STATE_DIR / f"launch-{ASM}.json"
+    assert not state_file.exists() or json.loads(state_file.read_text())["attempts"] == {}  # no key bump -> no re-buy
+
+
+def test_send_failure_says_it_may_have_been_queued(tmp_path):
+    class Boom(FakeGame):
+        async def submit(self, key, actions):
+            raise RuntimeError("connection reset")
+    game = Boom()
+    with pytest.raises(L.Stop, match="MAY have been queued"):
+        L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None)

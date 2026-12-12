@@ -202,7 +202,12 @@ def receipt_markers(step: dict[str, Any]) -> list[str]:
 def _attributable(step: dict[str, Any], summary: str, label: str = "") -> bool:
     """A refusal is ours only if it names this step's specifics (assembly/commodity/program)."""
     a = step["actions"][0]
-    ids = [str(a.get(f)) for f in ("assembly_id", "commodity", "name", "program_id") if a.get(f)]
+    if a["kind"] == "spot_trade":
+        # Commodity names are common ("refuel failed: insufficient lox"); a buy refusal must also carry its tonnage.
+        t = float(a["delta_tonnes"])
+        tonnage = {f"{t:.2f}t", f"{t:.2f} t", f"{t:.1f}t", f"{t:.1f} t", f"{t:g}t", f"{t:g} t"}
+        return a["commodity"] in summary and any(x in summary for x in tonnage)
+    ids = [str(a.get(f)) for f in ("assembly_id", "name", "program_id") if a.get(f)]
     return bool(ids) and any(i in summary for i in ids + ([label] if label else []))
 
 
@@ -348,7 +353,10 @@ def run(args: argparse.Namespace, api: Api | None, gate: Any = None, out=print, 
         fuel_txt = f"fuel {fuel:.1f} t -> will buy and load {need:.1f} t"
     ok, wx_txt = weather_ok(weather_of(me), weather)
     out(f"\nPre-flight checklist (tick {me.get('tick')}):")
-    out(f"  [x] home spaceport {me.get('home_spaceport_id') or HOME_SPACEPORT}")
+    if me.get("home_spaceport_id"):
+        out(f"  [x] home spaceport {me['home_spaceport_id']}")
+    else:
+        out(f"  [ ] home spaceport: whoami did not report one; assuming {HOME_SPACEPORT} (assembly node checked below)")
     out(f"  [x] {args.assembly} {label} at {asm.get('node_id')}, idle, health {100 * float(asm.get('health') or 0):.0f}%")
     out(f"  [x] {fuel_txt}")
     out(f"  [x] cash ${float(me.get('cash_usd') or 0):,.0f}")
@@ -403,8 +411,8 @@ def _do_step(s, args, api, runner, state, save, skip, weather, label, out) -> No
     try:
         resp = runner.submit(key, s["actions"])
     except Exception as exc:
-        raise Stop(f"{name}: the batch was not accepted ({type(exc).__name__}: {exc}). Nothing was queued for this "
-                   "step; fix the cause and re-run.") from None
+        raise Stop(f"{name}: sending failed ({type(exc).__name__}: {exc}). The batch MAY have been queued. Check /events; "
+                   "re-running the same command is safe (same key, the server won't double-execute).") from None
 
     if resp.get("deduplicated"):
         # The same key ran before (e.g. a re-run without the resume file): no new receipt will come.
