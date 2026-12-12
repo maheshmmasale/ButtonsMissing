@@ -208,7 +208,8 @@ def run_cycle(db, choice):
     return orch, asyncio.run(orch.step(None, 1)), audit
 
 
-def test_orchestrator_with_specialists_enqueues_and_audits(db):
+def test_orchestrator_with_specialists_enqueues_and_audits(db, monkeypatch):
+    monkeypatch.setenv("SWARM_APPROVAL_USD", "200000")
     pulse(db, 1, fuel=0.0)
     choice = next(
         p.id for p in SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})

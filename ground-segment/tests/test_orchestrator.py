@@ -433,7 +433,11 @@ def test_multistep_gate(world, outcome, status):
         "asm1",
     )
     w = worker(world, spec={"steps": [fuel, launch]})
-    assert step(w)["result"] == "enqueued"
+    from ground_segment.approvals import approve
+
+    assert step(w)["result"] == "proposed"
+    assert not w.engine.list_missions()
+    approve(w.engine, candidate().mid, "operator")
     gate = AsyncMock()
     gate.submit.return_value = {"queued": 1}
     loop = ControlLoop(load_settings(), world, None, gate=gate)
@@ -483,3 +487,28 @@ def test_human_order_conflict(world):
     w = worker(world)
     assert step(w) is None
     w.model.choose.assert_not_awaited()
+
+
+def test_approval_permissions_and_revalidation(world, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ground_segment.approvals import routes
+
+    monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
+    monkeypatch.setenv("SWARM_WRITE_KEY", "test-only")
+    w = worker(world)
+    assert step(w)["result"] == "proposed"
+    app = FastAPI()
+    routes(app, world, w.engine)
+    c = TestClient(app)
+    url = "/swarm/approve/" + candidate().mid
+    assert c.get("/swarm/pending").status_code == 403
+    c.headers.update({"X-Swarm-Write-Key": "test-only", "X-Approver": "ops"})
+    assert len(c.get("/swarm/pending").json()) == 1
+    monkeypatch.setenv("SWARM_MODE", "shadow")
+    assert c.post(url).status_code == 409
+    monkeypatch.setenv("SWARM_MODE", "live")
+    packet(world, 2, cash=10)
+    assert c.post(url).status_code == 409
+    packet(world, 11, cash=100)
+    assert c.post(url).status_code == 409 and not w.engine.list_missions()

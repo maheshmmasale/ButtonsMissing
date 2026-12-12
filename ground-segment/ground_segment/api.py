@@ -254,6 +254,9 @@ def create_app(
 
     missions = MissionEngine(store)  # stateless view over the missions tables; the control loop advances them
 
+    from .approvals import routes
+    routes(app,store,missions)
+
     @app.post("/missions", dependencies=[Depends(verify_internal_key)])
     def create_mission(req: MissionCreateRequest) -> dict[str, Any]:
         try:

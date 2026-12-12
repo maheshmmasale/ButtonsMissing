@@ -19,6 +19,7 @@ from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
 from .resources import conflicts
+from .approvals import human_required
 
 MODEL = "claude-fable-5-2"
 MESSAGES = "https://api.anthropic.com/v1/messages"
@@ -405,6 +406,22 @@ class Orchestrator:
                 or self.engine.get_mission(selected.mid)
             ):
                 result = "held"
+            elif human_required(selected.spec, selected.max_cost_usd):
+                key = "swarm_pending:" + selected.mid
+                prior = (db.get_cache(key) or {}).get("data")
+                if not prior or (
+                    prior["status"] == "PROPOSED"
+                    and prior["proposal"]["expires_tick"] < fresh["tick"]
+                ):
+                    db.set_cache(
+                        key,
+                        dict(
+                            status="PROPOSED",
+                            proposal=selected.model_dump(),
+                            events=events,
+                        ),
+                    )
+                result = "proposed"
             else:
                 db.set_cache("approval:" + selected.mid, selected.model_dump())
                 self.engine.create_mission(selected.mid, selected.spec)

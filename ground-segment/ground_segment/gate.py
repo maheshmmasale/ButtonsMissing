@@ -91,6 +91,12 @@ def allow_dispatch(store, directive):
     approval = (store.get_cache("approval:" + mid) or {}).get("data")
     if not approval or approval["spec"] != spec:
         raise ValueError("Missing swarm approval")
+    from .approvals import human_required
+
+    if human_required(spec, approval["max_cost_usd"]) and not approval.get(
+        "approved_by"
+    ):
+        raise ValueError("Human approval required")
     from .resources import conflicts
 
     if conflicts(store, spec, mid):
