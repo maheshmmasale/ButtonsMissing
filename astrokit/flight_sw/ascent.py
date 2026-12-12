@@ -15,18 +15,28 @@ import math
 # Throttle: Max-Q bucket from dyn_pressure_pa, and an axial-g limit that
 # drops engines when the 0.32 throttle floor is not enough.
 # Staging when the stage runs dry; fairing jettison above the atmosphere.
-# On the stage_sep step (and whenever max_thrust_kn or isp_eff_s is 0, which
-# the server reports for the empty stage) no thrust-based guidance is
-# computed: the last good pitch is held and throttle stays 1.0 so the next
-# stage lights (HITL #5: dividing by max_thrust_kn = 0 at T+133 s).
+# HITL #5: the server's telemetry max_thrust_kn / isp_eff_s are 0 on the empty
+# stage (run 1: the guidance divided by them) and apparently on the upper stage
+# for the whole burn (run 2: a guard on them froze the pitch at -35 deg). So
+# the guidance does NOT depend on either key: the thrust acceleration is
+# measured from g_load and the throttle commanded last step, and the rocket
+# equation uses a constant Isp (ISP_DEFAULT). max_thrust_kn is only a fallback
+# when g_load is unusable. Only the actual stage_sep step holds the last pitch
+# (throttle 1.0, no active_engines key, so the new stage lights).
 
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
 KICK_SPEED = 60.0       # m/s surface speed at which the pitch kick starts
 KICK_DEG = 5.0          # pitch kick size, deg
 GUIDE_ALT = 25000.0     # m, leave the zero-aoa gravity turn above this
-S1_BEND = 5.0           # deg below prograde for lower stages above GUIDE_ALT
+S1_BEND_220 = 14.0      # deg below prograde for lower stages above GUIDE_ALT at a
+S1_BEND_500 = 8.0       # 220 km / 500 km target; linear between, clamped. HITL #5
+                        # run 2 flew a 220 km target (telem target_alt_m) with
+                        # the 400 km-tuned 5 deg bend: S1 left too high, S2 could
+                        # not kill the climb (suborbital). Lower targets need a
+                        # flatter S1.
 S1_PITCH_MIN = 0.0      # deg, lower-stage pitch floor
+ISP_DEFAULT = 385.0     # s, upper-stage Isp for t_go (run 2 measured ~387 s)
 T_GO_MIN = 15.0         # s, stop re-solving the law closer to burnout than this
 PITCH_MIN = -35.0       # deg, final-stage pitch limits
 PITCH_MAX = 25.0
@@ -99,9 +109,22 @@ def step(telem, mem):
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
-    # telemetry of a dry stage reports zero thrust / Isp: no guidance math
-    thrust_ok = f_max > 0.0 and telem["isp_eff_s"] > 0.0 and mass > 0.0
-    guide = thrust_ok and not stage_sep
+    # Thrust acceleration at full throttle, m/s^2, WITHOUT max_thrust_kn /
+    # isp_eff_s (the server reports 0 for them on the dry and upper stages):
+    # g_load is the measured thrust + drag load, the last commanded throttle
+    # (x engine fraction) says how much of full thrust produced it.
+    thr_prev = mem.get("thr_eff", 1.0)
+    if thr_prev < 0.32:
+        thr_prev = 0.32
+    a_meas = 0.0
+    g_meas = telem["g_load"]
+    if g_meas > 0.05:
+        a_meas = g_meas * 9.80665 / thr_prev
+    a_cat = 0.0
+    if f_max > 0.0 and mass > 0.0:
+        a_cat = f_max / mass                # kN / t = m/s^2 (fallback only)
+    a_last = mem.get("a_thr", 0.0)
+    guide = not stage_sep and mass > 0.0
     # (on the separation step stage_fuel_t still describes the empty stage)
     if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
         mem["last_dregs"] = True
@@ -118,8 +141,10 @@ def step(telem, mem):
     fpa_air = fpa
     if v_air > 15.0:
         fpa_air = degrees(atan2(vr, v_rel_t - telem["wind_shear_ms"]))
-    if not guide and mem.get("pitch_ok", False):
-        pitch = mem["pitch"]                # hold the last good pitch
+    if stage_sep:
+        pitch = fpa                         # prograde if nothing is held yet
+        if mem.get("pitch_ok", False):
+            pitch = mem["pitch"]            # hold the last good pitch
     elif v_surf < KICK_SPEED:
         pitch = 90.0
     elif not mem.get("kicked", False):
@@ -130,7 +155,9 @@ def step(telem, mem):
         pitch = fpa
     elif not last_stage:
         # lower stages: open-loop bent gravity turn, flatter than prograde
-        pitch = clamp(fpa - S1_BEND, S1_PITCH_MIN, 90.0)
+        bend = S1_BEND_220 + (S1_BEND_500 - S1_BEND_220) * (target - 220000.0) / 280000.0
+        bend = clamp(bend, min(S1_BEND_220, S1_BEND_500), max(S1_BEND_220, S1_BEND_500))
+        pitch = clamp(fpa - bend, S1_PITCH_MIN, 90.0)
         if q > 500.0 and max_q > 0.0:
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
@@ -139,16 +166,37 @@ def step(telem, mem):
         # that over the time to go T the radial speed reaches 0 exactly at
         # the target altitude. T comes from the rocket equation for the
         # horizontal speed still missing.
-        # (only reached with f_max, isp_eff_s and mass > 0: see `guide`)
         g_net = telem["local_g_ms2"] - vt * vt / r
         dh = target - alt
-        a_thr = f_max * 1000.0 / (mass * 1000.0)
+        a_thr = a_meas
+        if a_thr <= 0.0:
+            a_thr = a_last
+        if a_thr <= 0.0:
+            a_thr = a_cat
         if a_thr < 0.1:
             a_thr = 0.1
+        mem["a_thr"] = a_thr
         v_circ = sqrt(telem["body_mu_m3_s2"] / (telem["body_radius_m"] + target))
-        ve = telem["isp_eff_s"] * 9.80665
+        # Exhaust speed: ISP_DEFAULT until a 10 s window of the last stage
+        # gives measured thrust / mass flow (so a hydrolox upper stage works).
+        ve = mem.get("ve", ISP_DEFAULT * 9.80665)
+        t_now = telem["t"]
+        if mem.get("w_n", 0) == 0:
+            mem["w_t"] = t_now
+            mem["w_m"] = mass
+            mem["w_f"] = 0.0
+        mem["w_f"] = mem["w_f"] + g_meas * 9.80665 * mass * 1000.0
+        mem["w_n"] = mem["w_n"] + 1
+        if t_now - mem["w_t"] >= 10.0:
+            mdot = (mem["w_m"] - mass) * 1000.0 / (t_now - mem["w_t"])
+            if mdot > 0.0:
+                ve_m = mem["w_f"] / mem["w_n"] / mdot
+                if ve_m > 2500.0 and ve_m < 5200.0:
+                    ve = 0.5 * ve + 0.5 * ve_m
+                    mem["ve"] = ve
+            mem["w_n"] = 0
         dv = max(0.0, v_circ - vt)
-        t_go = mass * 1000.0 * ve / (f_max * 1000.0) * (1.0 - exp(-dv / ve))
+        t_go = ve / a_thr * (1.0 - exp(-dv / ve))
         t_go = max(T_GO_MIN, t_go)
         b = (6.0 * vr * t_go - 12.0 * dh) / (t_go * t_go * t_go)
         a_net = -vr / t_go - 0.5 * b * t_go
@@ -168,9 +216,9 @@ def step(telem, mem):
     thr = 1.0
     if max_q > 0.0 and q > Q_SOFT * max_q:
         thr = 1.0 - (q - Q_SOFT * max_q) / ((0.95 - Q_SOFT) * max_q)
-    a_full = 0.0                            # no g limit without live thrust data
-    if thrust_ok:
-        a_full = f_max * 1000.0 / (mass * 1000.0) / 9.80665
+    a_full = a_cat / 9.80665                # g at full throttle
+    if a_full <= 0.0:
+        a_full = a_meas / 9.80665           # measured when the key reads 0
     engines = n_eng
     if a_full * thr > G_MAX:
         thr = G_MAX / a_full
@@ -183,8 +231,12 @@ def step(telem, mem):
 
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
-    if not stage_sep and thrust_ok:
-        # engine_count still describes the old stage on the separation step;
-        # with no live thrust data leave the engines as they are
+    if stage_sep:
+        mem["thr_eff"] = 1.0                # new stage: all engines, full
+        mem["w_n"] = 0                      # restart the Isp window
+    else:
+        # engine_count still describes the old stage on the separation step
         cmd["active_engines"] = engines
+        if n_eng > 0:
+            mem["thr_eff"] = thr * engines / n_eng
     return cmd

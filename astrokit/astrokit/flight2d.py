@@ -23,6 +23,9 @@ one HITL run before trusting margins):
   * aoa uses the pitch commanded for the coming step.
   * The envelope (Q, Q*sin(aoa), heating, g) is checked on the state at the
     start of every step with the new command, and once more at the end.
+  * On stages after the first, telemetry reports max_thrust_kn and isp_eff_s
+    as 0 for the whole burn (fly_ascent(zero_upper_stage_telem=True), the
+    default; HITL #5 run 2 froze the S2 pitch on a guard for exactly that).
   * Telemetry of a DRY stage (stage_fuel_t == 0) reports max_thrust_kn,
     single_engine_thrust_kn and isp_eff_s as 0, like the server does on the
     stage-separation step (verified by HITL #5 for max_thrust_kn; isp_eff_s
@@ -218,6 +221,7 @@ class _Flight:
         self.atm_disp, self.thrust_disp = atm_disp, thrust_disp
         self.wind_disp, self.live_shear = wind_disp, live_shear_ms
         self.stage = 0
+        self.zero_upper_telem = False
         self.fuel_t = [s["propellant_mass_t"] for s in vehicle["stages"]]
         self.fairing_on = vehicle["fairing"] is not None
         fq = vehicle["fairing"]["max_q_pa"] if vehicle["fairing"] else None
@@ -328,6 +332,8 @@ class _Flight:
         s = self.v["stages"][self.stage]
         R, mu = self.R, self.mu
         v_rel_t = vt - self.v_rot * (r / R)
+        if self.zero_upper_telem and self.stage > 0:
+            info = dict(info, f_max=0.0, isp=0.0)     # see fly_ascent()
         return {
             "phase": "ascent", "body_id": self.body, "t": t,
             "alt_m": r - R, "r_m": r, "body_radius_m": R,
@@ -404,7 +410,8 @@ def _validate_cmd(cmd, n_engines):
 def fly_ascent(step, vehicle, lat_deg=28.57, az_deg=45.0, target_alt_m=400e3,
                body="earth", elevation_m=0.0, atm_disp=1.0, thrust_disp=1.0,
                wind_disp=0.0, live_wind_shear_ms=0.0, max_time_s=1500.0,
-               record_every=None, count_ops=False):
+               record_every=None, count_ops=False,
+               zero_upper_stage_telem=True):
     """Fly `step` (a function, or a path/source loaded with load_vm_script)
     on `vehicle` (from build_vehicle). Returns a result dict:
 
@@ -418,11 +425,18 @@ def fly_ascent(step, vehicle, lat_deg=28.57, az_deg=45.0, target_alt_m=400e3,
       max_mem_bytes, warnings, error, history (if record_every),
       max_ops_step (if count_ops: Python line events per step, a rough proxy
       for the VM's 4,000 ops/step budget, not the same unit)
+
+    zero_upper_stage_telem (default True): on every stage after the first,
+    telemetry reports max_thrust_kn, single_engine_thrust_kn and isp_eff_s as
+    0 for the whole burn (HITL #5 run 2: a script guard on those keys froze
+    the S2 pitch at -35 deg, so the server evidently reports them as 0 there).
+    Physics is unchanged; set False for the optimistic, documented behaviour.
     """
     if isinstance(step, str):
         step = load_vm_script(step)
     fl = _Flight(vehicle, body, lat_deg, az_deg, elevation_m, target_alt_m,
                  atm_disp, thrust_disp, wind_disp, live_wind_shear_ms)
+    fl.zero_upper_telem = zero_upper_stage_telem
     y = [fl.R, 0.0, 0.0, fl.v_rot, fl.mass_kg()]
     m_start = y[4]
     t = 0.0
