@@ -116,3 +116,25 @@ def test_orbit_uses_server_verdict_then_145km_fallback(tmp_path: Path) -> None:
         assert _flight_evidence(store)["earth_orbit"].source == "flight f_edge"  # earliest proof kept
     finally:
         store.close()
+
+
+def test_link_follows_ledger_freshness_not_in_process_ws_flag(tmp_path: Path) -> None:
+    """The page may run in a separate process from the ingestor, so its own ws flag is always False."""
+    from datetime import datetime, timedelta, timezone
+
+    from ground_segment.status import StatusTracker, build_snapshot, render_html
+
+    store = GroundStore(db_path=str(tmp_path / "l.db"))
+    try:
+        store.persist_packet(1, {"seq": 1, "tick": 1, "kind": "telemetry_pulse", "data": {"cash": 10.0, "home_weather": {"clearance": "scrub"}}})
+        store.persist_packet(1, {"seq": 2, "tick": 2, "kind": "telemetry_pulse", "data": {"cash": 8.0, "home_weather": {"clearance": "clear"}}})
+        detached = IngestorRuntimeState()  # ws_connected=False, like run_status.py
+        snap = build_snapshot(store, StatusTracker(), detached, ControlLoopRuntimeState())
+        assert snap["health"]["link_live"] is True
+        assert [h["wx"] for h in snap["history"]] == ["scrub", "clear"]
+        page = render_html(snap)
+        assert ">LIVE<" in page and "<svg" in page and "READ-ONLY" in page
+        later = datetime.now(timezone.utc) + timedelta(minutes=5)
+        assert build_snapshot(store, StatusTracker(), detached, ControlLoopRuntimeState(), now=later)["health"]["link_live"] is False
+    finally:
+        store.close()

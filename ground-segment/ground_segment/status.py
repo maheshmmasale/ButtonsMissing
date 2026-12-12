@@ -225,6 +225,44 @@ def _credits(store: GroundStore) -> dict[str, Any]:
     }
 
 
+HISTORY_PULSES = 90
+LINK_FRESH_SECONDS = 15
+
+
+def _history(store: GroundStore) -> list[dict[str, Any]]:
+    """Recent telemetry pulses (oldest first): tick, cash, weather clearance. Feeds the sparkline + weather strip."""
+    rows = store._fetchall(
+        "SELECT tick, payload_json, received_at FROM stream_packets WHERE kind = 'telemetry_pulse' "
+        "ORDER BY stream_epoch DESC, seq DESC LIMIT ?",
+        (HISTORY_PULSES,),
+    )
+    out = []
+    for row in reversed(rows):
+        try:
+            data = json.loads(row["payload_json"])
+        except ValueError:
+            continue
+        out.append(
+            {
+                "tick": int(row["tick"]),
+                "at": row["received_at"],
+                "cash": _num(data.get("cash")),
+                "wx": redact((data.get("home_weather") or {}).get("clearance"), 16) or None,
+            }
+        )
+    return out
+
+
+def _seconds_per_tick(history: list[dict[str, Any]]) -> float | None:
+    if len(history) < 2:
+        return None
+    t0, t1 = _parse_ts(history[0]["at"]), _parse_ts(history[-1]["at"])
+    ticks = history[-1]["tick"] - history[0]["tick"]
+    if not t0 or not t1 or ticks <= 0:
+        return None
+    return round((t1 - t0).total_seconds() / ticks, 2)
+
+
 def build_snapshot(
     store: GroundStore,
     tracker: StatusTracker,
@@ -266,12 +304,19 @@ def build_snapshot(
                 "link_tier": redact(a.get("link_tier"), 32),
                 "health_pct": None if _num(a.get("health")) is None else round(_num(a.get("health")) * 100),
                 "fuel_t": _num(a.get("fuel_t")),
+                "battery_kwh": _num(a.get("battery_kwh")),
+                "bus_temp_k": _num(a.get("bus_temp_k")),
+                "power_ratio": _num(a.get("power_ratio")),
+                "has_fault": bool(a.get("has_fault")),
             }
         )
 
     weather = telem.get("home_weather") or {}
     seconds_since = (now - last_dt).total_seconds() if last_dt else None
     ledger_age = (now - first_dt).total_seconds() if first_dt else None
+    history = _history(store)
+    whoami = (store.get_cache("whoami") or {}).get("data") or {}
+    port = whoami.get("home_spaceport") or {}
 
     return {
         "generated_at": now.isoformat(),
@@ -284,6 +329,20 @@ def build_snapshot(
             "command_queue_len": telem.get("command_queue_len"),
             "home_spaceport": redact(cursor["home_spaceport_id"] or telem.get("home_spaceport_id"), 48),
             "home_weather": redact(weather.get("clearance"), 16) or None,
+            "weather": {
+                "clearance": redact(weather.get("clearance"), 16) or None,
+                "cloud_cover": _num(weather.get("cloud_cover")),
+                "lightning_risk": _num(weather.get("lightning_risk")),
+                "wind_shear_ms": _num(weather.get("wind_shear_ms")),
+                "next_clear_eta_ticks": _num(weather.get("next_clear_eta_ticks")),
+                "base_clear_prob": _num(port.get("base_clear_weather_prob")),
+            },
+            "spaceport": {
+                "name": redact(port.get("name"), 48) or None,
+                "region": redact(port.get("region"), 48) or None,
+                "lat_deg": _num(port.get("lat_deg")),
+                "lon_deg": _num(port.get("lon_deg")),
+            },
             "recent_flights": [
                 {
                     "tick": f["tick"],
@@ -327,8 +386,14 @@ def build_snapshot(
             "packets_recorded": sum(packet_counts.values()),
             "control_loop_active": bool(getattr(control_state, "active", False)),
             "storage_backend": store.backend_name,
+            # The recorder may run in another process, so the ledger's freshness is the link signal.
+            "link_live": seconds_since is not None and seconds_since < LINK_FRESH_SECONDS,
+            "seconds_per_tick": _seconds_per_tick(history),
+            "packet_counts": packet_counts,
         },
         "credits": _credits(store),
+        "company": {"name": redact(whoami.get("name"), 48) or None, "id": redact(cursor["company_id"] or whoami.get("company_id"), 32) or None},
+        "history": history,
     }
 
 
@@ -369,31 +434,93 @@ def _e(v: Any) -> str:
     return html.escape("n/a" if v is None or v == "" else str(v))
 
 
+def _ago(seconds: float | None) -> str:
+    if seconds is None:
+        return "n/a"
+    return f"{seconds:.1f}s ago" if seconds < 60 else f"{_dur(seconds)} ago"
+
+
+def _pct(v: float | None) -> str:
+    return "n/a" if v is None else f"{v * 100:.0f}%"
+
+
+def _bar(frac: float | None, cls: str = "") -> str:
+    width = 0.0 if frac is None else max(0.0, min(1.0, frac)) * 100
+    return f'<div class="bar {cls}"><i style="width:{width:.0f}%"></i></div>'
+
+
+def _risk_cls(frac: float | None) -> str:
+    if frac is None:
+        return ""
+    return "bad" if frac >= 0.6 else "warn" if frac >= 0.3 else "ok"
+
+
+WX_CLASS = {"clear": "ok", "caution": "warn", "scrub": "bad"}
+
+
+def _sparkline(values: list[float | None], w: int = 400, h: int = 60) -> str:
+    pts = [v for v in values if v is not None]
+    if len(pts) < 2:
+        return ""
+    lo, hi = min(pts), max(pts)
+    step = w / (len(pts) - 1)
+
+    def y(v: float) -> float:
+        return h / 2 if hi == lo else h - 4 - (v - lo) / (hi - lo) * (h - 8)
+
+    coords = " ".join(f"{i * step:.1f},{y(v):.1f}" for i, v in enumerate(pts))
+    return (
+        f'<svg class="spark" viewBox="0 0 {w} {h}" preserveAspectRatio="none" aria-hidden="true">'
+        f'<polyline points="{coords}" fill="none" stroke="currentColor" stroke-width="3" '
+        f'vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>'
+    )
+
+
 def render_html(s: dict[str, Any]) -> str:
     eco, ops, swarm, health, credits = s["economy"], s["ops"], s["swarm"], s["health"], s["credits"]
+    history = s.get("history") or []
+    company = s.get("company") or {}
+    port = ops.get("spaceport") or {}
+    wx = ops.get("weather") or {}
     stale = health["seconds_since_last_packet"]
-    link_ok = health["ws_connected"] and stale is not None and stale < 15
-    link_cls, link_txt = ("ok", "LIVE") if link_ok else ("bad", "NO LINK")
+    spt = health.get("seconds_per_tick")
+    link_cls, link_txt = ("ok", "LIVE") if health.get("link_live") else ("bad", "NO LINK")
+    loop_cls, loop_txt = ("warn", "AUTOPILOT ON") if health["control_loop_active"] else ("dim", "READ-ONLY")
 
-    def tile(label: str, value: str, sub: str = "", cls: str = "") -> str:
+    def tile(label: str, value: str, sub: str = "", cls: str = "", extra: str = "") -> str:
         return (
             f'<div class="tile {cls}"><div class="k">{_e(label)}</div>'
-            f'<div class="v">{_e(value)}</div><div class="s">{_e(sub)}</div></div>'
+            f'<div class="v">{_e(value)}</div><div class="s">{_e(sub)}</div>{extra}</div>'
         )
 
+    # --- headline tiles -------------------------------------------------
     nev_sub = eco["nev_source"] or (
         f"cash - debt = {_usd(eco['cash_minus_debt_usd'])}" if eco["cash_minus_debt_usd"] is not None else "awaiting server NEV"
     )
+    cash_series = [h["cash"] for h in history]
+    known_cash = [c for c in cash_series if c is not None]
+    if len(known_cash) >= 2:
+        delta = known_cash[-1] - known_cash[0]
+        ticks = history[-1]["tick"] - history[0]["tick"]
+        cash_sub = f"{'+' if delta >= 0 else ''}{_usd(delta)} over last {ticks} ticks · debt {_usd(eco['credit_debt_usd'])}"
+    else:
+        cash_sub = f"debt {_usd(eco['credit_debt_usd'])}"
+    rev = eco["revenue_usd"]
+    rev_parts = [v for v in (rev["beamed_power"], rev["orbital_compute"]) if v is not None]
+    rev_total = sum(rev_parts) if rev_parts else None
+    tick_sub = f"{spt:.1f} s/tick · {health['ticks_recorded']:,} recorded" if spt else f"{health['ticks_recorded']:,} recorded"
     tiles = "".join(
         [
-            tile("NEV", _usd(eco["nev_usd"]), nev_sub, "hero"),
-            tile("CASH", _usd(eco["cash_usd"]), f"debt {_usd(eco['credit_debt_usd'])}"),
-            tile("ASSETS", _usd(eco["assets_usd"]), "appraisal pending (#8)"),
-            tile("TICK", f"{s['tick']:,}", f"{health['ticks_recorded']:,} recorded"),
-            tile("UPTIME", _dur(health["ledger_age_seconds"]), f"process {_dur(health['process_uptime_seconds'])}"),
-            tile("CREDITS LEFT", _usd(credits["left_usd"]), f"of {_usd(credits['budget_usd'])}"),
+            tile("NET ECONOMIC VALUE", _usd(eco["nev_usd"]), nev_sub, "hero"),
+            tile("CASH", _usd(eco["cash_usd"]), cash_sub, "cash", _sparkline(cash_series)),
+            tile("REVENUE", _usd(rev_total), f"beamed power {_usd(rev['beamed_power'])} · compute {_usd(rev['orbital_compute'])}"),
+            tile("TICK", f"{s['tick']:,}", tick_sub),
         ]
     )
+
+    # --- milestones -----------------------------------------------------
+    done = sum(1 for m in s["milestones"] if m["done"])
+    total = len(s["milestones"]) or 1
 
     def rung(m: dict[str, Any]) -> str:
         stamp = f"{_hhmmss(m['at'])} · tick {m['tick']}" if m["done"] else ""
@@ -404,67 +531,159 @@ def render_html(s: dict[str, Any]) -> str:
 
     rungs = "".join(rung(m) for m in s["milestones"])
 
-    asm_rows = "".join(
-        f"<tr><td>{_e(a['label'] or a['id'])}</td><td>{_e('IN TRANSIT' if a['in_transit'] else a['node'])}</td>"
-        f"<td>{_e(a['link_tier'])}</td><td>{_e(a['health_pct'])}%</td><td>{_e(a['fuel_t'])} t</td></tr>"
-        for a in ops["assemblies"]
-    ) or '<tr><td colspan="5">no assemblies reported</td></tr>'
+    # --- weather --------------------------------------------------------
+    clearance = (wx.get("clearance") or "").lower()
+    eta = wx.get("next_clear_eta_ticks")
+    if clearance == "clear":
+        eta_txt = "launch window open"
+    elif eta is not None:
+        eta_txt = f"clears in ~{eta:.0f} ticks" + (f" (~{_dur(eta * spt)})" if spt else "")
+    else:
+        eta_txt = "no clearance forecast"
+    strip = "".join(
+        f'<i class="{WX_CLASS.get((h["wx"] or "").lower(), "")}" title="tick {h["tick"]}: {_e(h["wx"])}"></i>' for h in history
+    )
+    shear = wx.get("wind_shear_ms")
+    weather = f"""
+<section><h2>WEATHER · HOME PAD</h2>
+<div class="wxtop"><div class="wxbadge {WX_CLASS.get(clearance, 'dim')}">{_e(clearance.upper() or None)}</div>
+<div class="wxeta">{_e(eta_txt)}<div class="s">base clear-sky odds {_pct(wx.get('base_clear_prob'))}</div></div></div>
+<div class="meters">
+<div class="m"><span>cloud cover</span>{_bar(wx.get('cloud_cover'), _risk_cls(wx.get('cloud_cover')))}<b>{_pct(wx.get('cloud_cover'))}</b></div>
+<div class="m"><span>lightning risk</span>{_bar(wx.get('lightning_risk'), _risk_cls(wx.get('lightning_risk')))}<b>{_pct(wx.get('lightning_risk'))}</b></div>
+<div class="m"><span>wind shear</span>{_bar(None if shear is None else shear / 60, _risk_cls(None if shear is None else shear / 60))}<b>{_e(None if shear is None else f'{shear:.0f} m/s')}</b></div>
+</div>
+<div class="strip">{strip}</div><div class="s">last {len(history)} ticks · <span class="okc">clear</span> · <span class="warnc">caution</span> · <span class="badc">scrub</span></div>
+</section>"""
+
+    # --- fleet ----------------------------------------------------------
+    def asm(a: dict[str, Any]) -> str:
+        where = "IN TRANSIT" if a["in_transit"] else a["node"]
+        temp = a.get("bus_temp_k")
+        hp = a["health_pct"]
+        bits = [
+            f"battery {_e(a.get('battery_kwh'))} kWh",
+            f"power {_pct(a.get('power_ratio'))}",
+            f"bus {temp - 273.15:.0f}°C" if temp is not None else "bus n/a",
+            f"fuel {_e(a['fuel_t'])} t",
+        ]
+        fault = '<span class="tag bad">FAULT</span>' if a.get("has_fault") else ""
+        return (
+            f'<div class="asm"><div class="asmh"><b>{_e(a["label"] or a["id"])}</b>{fault}'
+            f'<span class="tag">{_e(where)}</span><span class="tag">{_e(a["link_tier"])}</span></div>'
+            f'<div class="m"><span>health</span>{_bar(None if hp is None else hp / 100, "ok" if (hp or 0) >= 70 else "warn" if (hp or 0) >= 40 else "bad")}<b>{_e(hp)}%</b></div>'
+            f'<div class="s">{" · ".join(bits)}</div></div>'
+        )
+
+    fleet = "".join(asm(a) for a in ops["assemblies"]) or '<div class="s">no assemblies reported</div>'
 
     flights = "".join(
         f"<li>t{f['tick']} · {_e(f['assembly'])} · <b>{_e(f['outcome'])}</b>{' · booster recovered' if f['booster_recovered'] else ''}</li>"
         for f in ops["recent_flights"][:4]
-    ) or "<li>no flights yet</li>"
+    ) or '<li class="dimc">no flights yet</li>'
 
     dc = swarm["directive_counts"]
     decisions = "".join(
         f'<li class="{_e(d["status"]).lower()}">{_e(_hhmmss(d["at"]))} · {_e(d["mission"])} / {_e(d["step"])} · <b>{_e(d["status"])}</b></li>'
         for d in swarm["decisions"][:5]
-    ) or "<li>no decisions yet</li>"
+    ) or '<li class="dimc">no decisions yet</li>'
     rec = swarm["recoveries"]
+    ok_receipts = swarm["receipts_total"] - swarm["receipts_failed"]
+
+    where = " · ".join(x for x in (port.get("name"), port.get("region")) if x) or ops["home_spaceport"]
+    coords = (
+        f" ({port['lat_deg']:.2f}°, {port['lon_deg']:.2f}°)" if port.get("lat_deg") is not None and port.get("lon_deg") is not None else ""
+    )
+    kinds = " · ".join(f"{k} {v:,}" for k, v in sorted((health.get("packet_counts") or {}).items())) or "no packets"
+    credits_txt = (
+        f"Claude credits {_usd(credits['left_usd'])} left of {_usd(credits['budget_usd'])}"
+        if credits["left_usd"] is not None
+        else "Claude credits n/a"
+    )
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="{REFRESH_SECONDS}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ButtonsMissing · Mission Control</title>
+<title>{_e(s['tick'])} · ButtonsMissing Mission Control</title>
 <style>
-:root{{--bg:#06080d;--fg:#f4f7fb;--dim:#8fa0b8;--ok:#39e07a;--bad:#ff5a5a;--warn:#ffc233;--card:#111827}}
+:root{{--bg:#05070c;--fg:#eef3fa;--dim:#8494ab;--ok:#3ee087;--bad:#ff5d5d;--warn:#ffc53d;--card:#0e1522;--line:#1c2840;--accent:#6aa8ff}}
 *{{box-sizing:border-box}}
-body{{margin:0;background:var(--bg);color:var(--fg);font:20px/1.3 -apple-system,Segoe UI,Roboto,sans-serif;padding:20px 28px}}
-header{{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}}
-h1{{font-size:34px;margin:0;letter-spacing:.04em}}
-.pill{{font-size:34px;font-weight:800;padding:2px 22px;border-radius:999px}}
+body{{margin:0;color:var(--fg);font:19px/1.35 -apple-system,"SF Pro Text","Segoe UI",Roboto,sans-serif;padding:20px 28px;
+  background:radial-gradient(1200px 500px at 85% -10%,#12234a55,transparent),radial-gradient(900px 400px at -10% 110%,#0d3a2a40,transparent),var(--bg);min-height:100vh}}
+header{{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:16px}}
+h1{{font-size:32px;margin:0;letter-spacing:.06em}} h1 small{{color:var(--accent);font-weight:600}}
+.where{{color:var(--dim);font-size:18px;margin-top:2px}}
+.pills{{display:flex;gap:10px;align-items:center}}
+.pill{{font-size:22px;font-weight:800;padding:6px 18px;border-radius:999px;letter-spacing:.06em;white-space:nowrap}}
 .pill.ok{{background:var(--ok);color:#03130a}} .pill.bad{{background:var(--bad);color:#1a0303}}
-.tiles{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:18px}}
-.tile{{background:var(--card);border-radius:14px;padding:12px 18px}}
-.tile .k{{color:var(--dim);font-size:20px;letter-spacing:.12em}}
-.tile .v{{font-size:64px;font-weight:800;font-variant-numeric:tabular-nums}}
-.tile.hero .v{{color:var(--ok);font-size:76px}}
-.tile .s{{color:var(--dim);font-size:18px}}
-.cols{{display:grid;grid-template-columns:1.1fr 1fr;gap:18px}}
-section{{background:var(--card);border-radius:14px;padding:14px 18px;margin-bottom:18px}}
-h2{{margin:0 0 8px;font-size:22px;color:var(--dim);letter-spacing:.12em}}
+.pill.warn{{background:var(--warn);color:#1a1203}} .pill.dim{{border:2px solid var(--line);color:var(--dim)}}
+.pill.ok::before{{content:"";display:inline-block;width:12px;height:12px;border-radius:50%;background:#03130a;margin-right:10px;animation:pulse 1.4s infinite}}
+@keyframes pulse{{50%{{opacity:.25}}}}
+.tiles{{display:grid;grid-template-columns:1.25fr 1.25fr 1fr 1fr;gap:14px;margin-bottom:16px}}
+.tile,section{{background:linear-gradient(180deg,#111a2a,var(--card));border:1px solid var(--line);border-radius:16px}}
+.tile{{padding:14px 18px;position:relative;overflow:hidden}}
+.k,h2{{color:var(--dim);font-size:15px;letter-spacing:.16em;font-weight:700;margin:0}}
+.tile .v{{font-size:56px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1;margin:4px 0}}
+.tile.hero .v{{color:var(--ok);font-size:64px}}
+.s{{color:var(--dim);font-size:16px}}
+.spark{{position:absolute;right:14px;top:14px;width:46%;height:56px;color:var(--accent);opacity:.9}}
+.grid{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;align-items:start}}
+section{{padding:14px 18px;margin-bottom:16px}} h2{{margin-bottom:10px}}
 ul{{list-style:none;margin:0;padding:0}} li{{padding:3px 0}}
-.ladder li{{display:flex;gap:12px;align-items:baseline;font-size:26px}}
-.ladder .box{{width:34px;font-weight:800}} .ladder .lbl{{flex:1}} .ladder .ts{{font-size:18px;color:var(--dim)}}
+.progress{{display:flex;align-items:center;gap:12px;margin-bottom:10px}} .progress .bar{{flex:1;height:12px}}
+.progress b{{font-size:22px}}
+.ladder li{{display:flex;gap:10px;align-items:baseline;font-size:22px;padding:5px 0;border-top:1px solid var(--line)}}
+.ladder li:first-child{{border-top:0}}
+.ladder .box{{width:26px;font-weight:800}} .ladder .lbl{{flex:1}} .ladder .ts{{font-size:15px;color:var(--dim);text-align:right}}
 .ladder .done .box{{color:var(--ok)}} .ladder .todo{{color:var(--dim)}}
-table{{width:100%;border-collapse:collapse;font-size:20px}} td{{padding:4px 8px 4px 0;border-top:1px solid #1f2a3d}}
+.bar{{height:10px;background:#1a2438;border-radius:99px;overflow:hidden}} .bar i{{display:block;height:100%;background:var(--accent);border-radius:99px}}
+.bar.ok i{{background:var(--ok)}} .bar.warn i{{background:var(--warn)}} .bar.bad i{{background:var(--bad)}}
+.m{{display:grid;grid-template-columns:130px 1fr 80px;gap:12px;align-items:center;margin:7px 0}} .m span{{color:var(--dim);font-size:16px}} .m b{{text-align:right;font-variant-numeric:tabular-nums}}
+.wxtop{{display:flex;gap:16px;align-items:center;margin-bottom:8px}}
+.wxbadge{{font-size:30px;font-weight:900;letter-spacing:.08em;padding:4px 18px;border-radius:12px}}
+.wxbadge.ok{{background:#3ee08722;color:var(--ok)}} .wxbadge.warn{{background:#ffc53d22;color:var(--warn)}} .wxbadge.bad{{background:#ff5d5d22;color:var(--bad)}} .wxbadge.dim{{color:var(--dim);border:1px solid var(--line)}}
+.wxeta{{font-size:20px}}
+.strip{{display:flex;gap:2px;height:22px;margin:10px 0 4px}} .strip i{{flex:1;background:#1a2438;border-radius:2px}}
+.strip i.ok{{background:var(--ok)}} .strip i.warn{{background:var(--warn)}} .strip i.bad{{background:var(--bad)}}
+.okc{{color:var(--ok)}} .warnc{{color:var(--warn)}} .badc{{color:var(--bad)}} .dimc{{color:var(--dim)}}
+.asm{{padding:8px 0;border-top:1px solid var(--line)}} .asm:first-of-type{{border-top:0}}
+.asmh{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:21px}}
+.tag{{font-size:14px;color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:1px 8px}} .tag.bad{{color:var(--bad);border-color:var(--bad)}}
+.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;text-align:center}}
+.stats div{{background:#0a101b;border-radius:10px;padding:8px 4px}} .stats b{{display:block;font-size:28px}}
 .failed{{color:var(--bad)}} .pending{{color:var(--warn)}} .submitted{{color:var(--ok)}}
-footer{{color:var(--dim);font-size:16px}}
+footer{{color:var(--dim);font-size:15px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}}
+@media (max-width:1100px){{.tiles,.grid{{grid-template-columns:1fr 1fr}}}}
+@media (max-width:700px){{.tiles,.grid{{grid-template-columns:1fr}} .spark{{display:none}}}}
 </style></head><body>
-<header><h1>BUTTONSMISSING · MISSION CONTROL</h1>
-<div class="pill {link_cls}">{link_txt}</div></header>
+<header><div><h1>BUTTONSMISSING · MISSION CONTROL <small>{_e(company.get('id'))}</small></h1>
+<div class="where">{_e(where)}{_e(coords) if coords else ''}</div></div>
+<div class="pills"><div class="pill {loop_cls}">{loop_txt}</div><div class="pill {link_cls}">{link_txt}</div></div></header>
 <div class="tiles">{tiles}</div>
-<div class="cols">
+<div class="grid">
 <div>
-<section><h2>MILESTONES · PROVEN BY TELEMETRY</h2><ul class="ladder">{rungs}</ul></section>
+<section><h2>MILESTONES · PROVEN BY TELEMETRY</h2>
+<div class="progress">{_bar(done / total, 'ok')}<b>{done}/{len(s['milestones'])}</b></div>
+<ul class="ladder">{rungs}</ul></section>
+</div>
+<div>{weather}
+<section><h2>FLEET · {len(ops['assemblies'])} ASSEMBL{'Y' if len(ops['assemblies']) == 1 else 'IES'} · {_e(ops['in_transit_count'] or 0)} IN TRANSIT · QUEUE {_e(ops['command_queue_len'] or 0)}</h2>{fleet}</section>
 </div>
 <div>
-<section><h2>LIVE OPS · {_e(ops['home_spaceport'])} · weather {_e(ops['home_weather'])}</h2>
-<table>{asm_rows}</table><ul style="margin-top:8px">{flights}</ul></section>
-<section><h2>SWARM · {_e(dc.get('SUBMITTED', 0))} sent · {_e(dc.get('PENDING', 0))} pending · {_e(dc.get('FAILED', 0))} failed</h2>
-<ul>{decisions}</ul>
-<div class="s" style="color:var(--dim);margin-top:6px">recoveries: {_e(rec['boosters_recovered'])} boosters · {_e(rec['stream_gap_recoveries'])} stream gaps · {_e(rec['ws_reconnects'])} reconnects · receipts {_e(swarm['receipts_total'] - swarm['receipts_failed'])}/{_e(swarm['receipts_total'])} ok</div></section>
+<section><h2>FLIGHTS</h2><ul>{flights}</ul></section>
+<section><h2>SWARM</h2>
+<div class="stats"><div><b class="okc">{_e(dc.get('SUBMITTED', 0))}</b><span class="s">sent</span></div>
+<div><b class="warnc">{_e(dc.get('PENDING', 0))}</b><span class="s">pending</span></div>
+<div><b class="badc">{_e(dc.get('FAILED', 0))}</b><span class="s">failed</span></div></div>
+<ul style="margin-top:10px">{decisions}</ul>
+<div class="s" style="margin-top:8px">receipts {_e(ok_receipts)}/{_e(swarm['receipts_total'])} ok · {_e(rec['boosters_recovered'])} boosters recovered · {_e(rec['stream_gap_recoveries'])} stream gaps · {_e(rec['ws_reconnects'])} reconnects</div></section>
+<section><h2>RECORDER</h2>
+<div class="m"><span>last packet</span><div></div><b>{_e(_ago(stale))}</b></div>
+<div class="m"><span>ledger age</span><div></div><b>{_e(_dur(health['ledger_age_seconds']))}</b></div>
+<div class="m"><span>packets</span><div></div><b>{health['packets_recorded']:,}</b></div>
+<div class="s">{_e(kinds)}</div></section>
 </div></div>
-<footer>read-only view of the ledger · refreshes every {REFRESH_SECONDS}s · generated {_e(_hhmmss(s['generated_at']))} · last packet {_e(health['seconds_since_last_packet'])}s ago</footer>
+<footer><span>read-only view of the ledger ({_e(health['storage_backend'])}) · refreshes every {REFRESH_SECONDS}s · {_e(credits_txt)}</span>
+<span>generated {_e(_hhmmss(s['generated_at']))} · page process up {_e(_dur(health['process_uptime_seconds']))}</span></footer>
 </body></html>"""
