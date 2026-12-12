@@ -67,8 +67,8 @@ SECO_APO_FRAC = 1.25    # or apoapsis >= this fraction (overshooting),
 
 
 def rd(telem, mem, key, default):
-    """telem[key], else the last good value of that key, else default. Never raises:
-    HITL #5 flight 2 died at T+0 on KeyError 'body_mu_m3_s2' (the server omitted it)."""
+    # telem[key], else the last good value of that key, else default. Never raises:
+    # HITL #5 flight 2 died at T+0 on KeyError 'body_mu_m3_s2' (the server omitted it).
     v = telem.get(key)
     if v == None:
         return mem.get("L_" + key, default)

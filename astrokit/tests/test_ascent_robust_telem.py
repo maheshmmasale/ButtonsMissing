@@ -118,6 +118,15 @@ def test_no_unguarded_telem_subscripts_in_uploaded_scripts():
         assert not bad, (name, bad)
 
 
+def test_no_multiline_string_literals():
+    """The server's VM lexer rejects them (the runtime preflight lint caught one for free)."""
+    import tokenize
+    for name, (path, _) in SCRIPTS.items():
+        with open(path, "rb") as fh:
+            bad = [t.start[0] for t in tokenize.tokenize(fh.readline) if t.type == tokenize.STRING and t.start[0] != t.end[0]]
+        assert not bad, (name, bad)
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):
