@@ -146,7 +146,15 @@ async def run() -> None:
                 state["facts"] = facts
                 if facts.get("tick"):
                     if loop_info["pulses"] % 12 == 0:   # about once a minute: learn from recorded failures
-                        loop_info["strategist"] = strategist.sync(org, ledger, int(facts["tick"]))
+                        try:
+                            loop_info["strategist"] = strategist.sync(org, ledger, int(facts["tick"]))
+                            for w in loop_info["strategist"].get("tripped") or []:
+                                org.raise_attention(f"tripwire:{w['code']}:{w['assembly_id']}", "vp_orbital", "high", f"tripwire:{w['code']}",
+                                                    f"{w['assembly_id']} shows {w['count']} '{w['code']}' warnings, the pattern seen before past losses",
+                                                    int(facts["tick"]))
+                        except Exception as exc:  # noqa: BLE001 - a broken strategist must stop launches, not the loop
+                            ledger.set_cache(strategist.STATE_KEY, {"last_sync_tick": int(facts["tick"]), "ok": False})
+                            log_event("org", "strategist_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
                     items = pulse(org, facts)
                     result = company.cycle(facts, items)
                     loop_info.update(company.stats)

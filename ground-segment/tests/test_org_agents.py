@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ground_segment.db import GroundStore
 from ground_segment.org import constants as k
+from ground_segment.org import strategist
 from ground_segment.org.agents import Company
 from ground_segment.org.portal import render_html, snapshot
 from ground_segment.org.pulse import pulse
@@ -49,6 +50,7 @@ def run(tmp_path, cycles=3, **kw):
     company = Company(org, clock=lambda: clock[0])
     for _ in range(cycles):
         facts = build_facts(db)
+        strategist.sync(org, db, int(facts["tick"]))   # as in the app: refresh rules before the cycle
         company.cycle(facts, pulse(org, facts))
         clock[0] += 5
     return db, org, company

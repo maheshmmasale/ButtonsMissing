@@ -82,3 +82,45 @@ def test_rules_retire_when_losses_age_out_and_failed_flight_grounds(tmp_path):
 def test_no_failures_no_rules(tmp_path):
     db, org = make(tmp_path, events=[], flights=(("success", 10),))
     assert strategist.sync(org, db, 100)["rules"] == 0 and strategist.violations(org, 100, "launch_payload", "leo_equatorial") == []
+
+
+def test_unknown_failure_type_makes_a_blocking_rule(tmp_path):
+    ev = [(4600, "alert", "reactor_breach", "Containment lost: bm-nuke-1 (asm-7) destroyed at geo_ring")]
+    db, org = make(tmp_path, events=ev)
+    strategist.sync(org, db, 4700)
+    rule = next(r for r in strategist.rules(org, 4700) if r["rule_id"] == "unknown_loss:reactor_breach")
+    assert rule["blocking"] and strategist.violations(org, 4700, "launch_payload", "sso_polar")
+
+
+def test_tripwire_learned_from_precursors_fires_on_a_live_asset(tmp_path):
+    ev = [(4500 + i, "warning", "subsystem_fault", f"TELEMETRY ANOMALY [thermal_bus] on dead-1 (asm-dead) at leo_freeflyer: hot") for i in range(3)]
+    ev += [(4510, "alert", "thermal_runaway", "CATASTROPHIC THERMAL RUNAWAY: dead-1 (asm-dead) at leo_freeflyer reached 408K")]
+    ev += [(4650 + i, "warning", "subsystem_fault", f"TELEMETRY ANOMALY [thermal_bus] on live-1 (asm-live) at sso_polar: hot") for i in range(3)]
+    db, org = make(tmp_path, events=ev)
+    out = strategist.sync(org, db, 4700)
+    trip = next(r for r in strategist.rules(org, 4700) if r["rule_id"] == "tripwire:thermal_bus")
+    assert trip["params"]["threshold"] == 3 and not trip["blocking"]
+    assert out["tripped"] == [{"assembly_id": "asm-live", "code": "thermal_bus", "count": 3, "threshold": 3}]
+
+
+def test_fail_closed_when_analysis_is_stale_or_broken(tmp_path):
+    db, org = make(tmp_path, events=[])
+    strategist.init(org)
+    assert any("strategist_stale" in v for v in strategist.violations(org, 100, "launch_payload", "sso_polar"))   # never ran
+    strategist.sync(org, db, 100)
+    assert strategist.violations(org, 150, "launch_payload", "sso_polar") == []
+    assert any("strategist_stale" in v for v in strategist.violations(org, 100 + strategist.STALE_TICKS + 1, "launch", None))
+    db.set_cache(strategist.STATE_KEY, {"last_sync_tick": 150, "ok": False})                                     # it crashed
+    assert strategist.violations(org, 151, "launch_payload", "sso_polar")
+    assert strategist.violations(org, 151, "rfp_bid") == []                                                       # other work continues
+
+
+def test_board_rules_block_and_survive_sync(tmp_path):
+    db, org = make(tmp_path, events=[])
+    strategist.sync(org, db, 100)
+    rid = strategist.add_board_rule(org, "No launches during judging", "Hold all launches until I say so.", "Mahesh", 100)
+    assert rid == "board:no-launches-during-judging" and strategist.violations(org, 101, "launch_payload", "sso_polar")
+    strategist.sync(org, db, 120)
+    assert strategist.violations(org, 121, "launch_payload", "sso_polar")           # code did not retire it
+    strategist.retire_board_rule(org, rid)
+    assert strategist.violations(org, 122, "launch_payload", "sso_polar") == []

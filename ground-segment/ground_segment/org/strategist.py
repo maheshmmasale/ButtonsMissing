@@ -6,6 +6,16 @@ shown on the portal, given to every agent in its review context, and enforced in
 plan that breaks a blocking rule is refused before any money moves.
 
 A person (the board) can waive a rule for a number of ticks; nothing else can.
+
+Fail-safe by construction:
+  * New failure types make new rules by themselves. A loss with a cause no template knows becomes a blocking
+    "unknown loss" rule, so an unfamiliar failure stops launches instead of being ignored.
+  * Tripwires are learned from precursors: the warnings an asset showed before it was lost become a rule that
+    raises an alarm when a live asset shows the same pattern.
+  * Automation can only tighten. Blocking rules are never loosened by code; they age out or a named person
+    waives them. The board can add its own rules; code never retires those.
+  * Fail closed: if the strategist has not refreshed recently (it crashed, or the data is stale), every
+    launch-type proposal is refused until it runs again.
 """
 
 from __future__ import annotations
@@ -21,6 +31,10 @@ SHOTGUN = re.compile(r"\((asm[-_][A-Za-z0-9_-]+)\)")
 NODE = re.compile(r"\bat ([a-z0-9_]+)")
 CODE = re.compile(r"\[([a-z_]+)\]")
 LAUNCH_KINDS = {"launch", "launch_payload", "revenue_asset"}
+STATE_KEY = "org_strategist"
+STALE_TICKS = 300              # no successful refresh for this long -> launches fail closed
+PRECURSOR_TICKS = 150          # warnings this close before a loss count as its precursors
+LOSS_WORDS = ("shattered", "destroyed", "fried", "lost", "wreck", "rud", "exploded", "burn-through", "crashed")
 
 DDL = """CREATE TABLE IF NOT EXISTS org_rules (rule_id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL,
     applies_to TEXT NOT NULL, blocking INTEGER NOT NULL DEFAULT 0, params_json TEXT NOT NULL DEFAULT '{}',
@@ -35,7 +49,7 @@ def init(org) -> None:
 # ---------------------------------------------------------------- findings
 def analyze(ledger, tick: int) -> dict[str, Any]:
     """Losses, warnings and flight failures from the recorded stream (all epochs)."""
-    losses, warnings, avoided, flights_failed = [], {}, {}, []
+    losses, warnings, avoided, flights_failed, timeline = [], {}, {}, [], []
     try:
         rows = ledger._fetchall("SELECT tick, payload_json FROM stream_packets WHERE kind='event' ORDER BY tick")
     except Exception:  # noqa: BLE001
@@ -50,11 +64,19 @@ def analyze(ledger, tick: int) -> dict[str, Any]:
         asm = (SHOTGUN.search(msg) or [None, ""])[1]
         node = (NODE.search(msg) or [None, ""])[1]
         low = msg.lower()
-        if cat == "thermal_runaway" or "shattered" in low or "kessler orbital collision" in low or "avionics fried" in low:
-            cause = "thermal_runaway" if cat == "thermal_runaway" else "debris_collision"
+        is_loss = cat in ("thermal_runaway", "rud") or (sev == "alert" and any(w in low for w in LOSS_WORDS))
+        if is_loss:
+            if cat == "thermal_runaway" or "thermal runaway" in low:
+                cause = "thermal_runaway"
+            elif "kessler" in low or "shattered" in low or "debris" in low:
+                cause = "debris_collision"
+            else:
+                cause = re.sub(r"[^a-z0-9_]", "_", cat.lower()) or "unknown"   # a failure type nobody wrote a template for
             losses.append({"tick": t, "assembly_id": asm, "node": node, "cause": cause, "message": msg[:200]})
         elif cat == "subsystem_fault":
             code = (CODE.search(msg) or [None, "unknown"])[1]
+            if asm:
+                timeline.append((t, asm, code))
             w = warnings.setdefault(code, {"count": 0, "last_tick": 0, "assemblies": set()})
             w["count"] += 1
             w["last_tick"] = max(w["last_tick"], t)
@@ -84,7 +106,23 @@ def analyze(ledger, tick: int) -> dict[str, Any]:
     by_node: dict[str, list] = {}
     for x in recent:
         by_node.setdefault(x["node"] or "unknown", []).append(x)
+    lost_ids = {x["assembly_id"] for x in losses if x["assembly_id"]}
+    precursors: dict[str, dict] = {}     # warning code -> how many warnings each lost asset showed shortly before it died
+    for x in losses:
+        counts: dict[str, int] = {}
+        for t, asm, code in timeline:
+            if asm == x["assembly_id"] and 0 <= x["tick"] - t <= PRECURSOR_TICKS:
+                counts[code] = counts.get(code, 0) + 1
+        for code, n in counts.items():
+            p = precursors.setdefault(code, {"losses": 0, "min_count": n})
+            p["losses"] += 1
+            p["min_count"] = min(p["min_count"], n)
+    live: dict[tuple, int] = {}          # (assembly, code) -> warnings in the recent window, for assets not yet lost
+    for t, asm, code in timeline:
+        if asm not in lost_ids and 0 <= tick - t <= PRECURSOR_TICKS:
+            live[(asm, code)] = live.get((asm, code), 0) + 1
     return {"tick": tick, "losses": losses, "recent_losses": recent, "losses_by_node": by_node,
+            "precursors": precursors, "live_warnings": [{"assembly_id": a, "code": c, "count": n} for (a, c), n in sorted(live.items())],
             "warnings": {k: {"count": v["count"], "last_tick": v["last_tick"], "assemblies": sorted(v["assemblies"])}
                          for k, v in warnings.items()},
             "avoided_by_node": avoided, "flights_total": total, "flights_failed": flights_failed,
@@ -144,6 +182,22 @@ def derive_rules(f: dict[str, Any]) -> list[dict[str, Any]]:
                       "text": f"{cu['count']} cryogenic ullage warnings were recorded. Vent or use leftover propellant after insertion, "
                               "or run the cryocooler from the survival program.",
                       "params": {}, "evidence": {"warnings": cu["count"], "last_tick": cu.get("last_tick")}})
+    known = {"thermal_runaway", "debris_collision"}
+    for cause in sorted({x["cause"] for x in recent} - known):
+        xs = [x for x in recent if x["cause"] == cause]
+        rules.append({"rule_id": f"unknown_loss:{cause}", "blocking": True, "applies_to": ["vp_launch", "vp_orbital", "ceo"],
+                      "title": f"New failure type '{cause}': no launches until it is reviewed",
+                      "text": f"{len(xs)} asset(s) were lost to a failure the strategist has no playbook for ({cause}). Launches and new "
+                              "orbital assets stop until a person reviews it and waives this rule.",
+                      "params": {"kinds": sorted(LAUNCH_KINDS)},
+                      "evidence": {"losses": [{k: x[k] for k in ("tick", "assembly_id", "node")} for x in xs[-3:]], "sample": xs[-1]["message"]}})
+    for code, p in sorted(f.get("precursors", {}).items()):
+        threshold = max(2, int(p["min_count"]))
+        rules.append({"rule_id": f"tripwire:{code}", "blocking": False, "applies_to": ["vp_orbital", "vp_launch"],
+                      "title": f"Act when an asset shows {threshold}+ '{code}' warnings",
+                      "text": f"{p['losses']} lost asset(s) showed '{code}' warnings in the {PRECURSOR_TICKS} ticks before they died. "
+                              f"When a live asset reaches {threshold} of them, cut its load and send it to FDIR before it is lost.",
+                      "params": {"tripwire": code, "threshold": threshold}, "evidence": p})
     if f["flights_failed"]:
         last = f["flights_failed"][-1]
         if tick - int(last["tick"] or 0) <= LOSS_WINDOW_TICKS:
@@ -171,9 +225,38 @@ def sync(org, ledger, tick: int) -> dict[str, Any]:
             (r["rule_id"], r["title"], r["text"], ",".join(r["applies_to"]), 1 if r["blocking"] else 0,
              json.dumps(r["params"]), json.dumps(r["evidence"]), tick, now))
     for row in org.db._fetchall("SELECT rule_id FROM org_rules WHERE status='active'"):
-        if row["rule_id"] not in live:
+        if row["rule_id"] not in live and not row["rule_id"].startswith("board:"):   # code never retires a rule a person wrote
             org.db._execute("UPDATE org_rules SET status='retired', updated_at=? WHERE rule_id=?", (now, row["rule_id"]))
-    return {"summary": f["summary"], "rules": len(rules), "recent_losses": len(f["recent_losses"])}
+    tripped = []
+    for r in rules:
+        code = r["params"].get("tripwire")
+        if code:
+            tripped += [dict(w, threshold=r["params"]["threshold"]) for w in f["live_warnings"]
+                        if w["code"] == code and w["count"] >= r["params"]["threshold"]]
+    org.db.set_cache(STATE_KEY, {"last_sync_tick": tick, "ok": True})
+    return {"summary": f["summary"], "rules": len(rules), "recent_losses": len(f["recent_losses"]), "tripped": tripped}
+
+
+def add_board_rule(org, title: str, text: str, by: str, tick: int, blocking: bool = True,
+                   kinds: list[str] | None = None, node: str | None = None) -> str:
+    """A rule written by a person. Blocking by default; only a person can remove it (waive or retire)."""
+    init(org)
+    if not title.strip() or not by.strip():
+        raise ValueError("a board rule needs a title and an author")
+    rid = "board:" + (re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "rule")
+    params: dict[str, Any] = {"node": node} if node else {"kinds": sorted(kinds or LAUNCH_KINDS)}
+    org.db._execute(
+        "INSERT INTO org_rules (rule_id, title, text, applies_to, blocking, params_json, evidence_json, status, updated_tick, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,'active',?,?) ON CONFLICT (rule_id) DO UPDATE SET text=excluded.text, blocking=excluded.blocking, "
+        "params_json=excluded.params_json, status='active', updated_tick=excluded.updated_tick, updated_at=excluded.updated_at",
+        (rid, title[:160], text[:1000], "ceo,vp_launch,vp_orbital,vp_markets,cfo,vp_infra,vp_ventures", 1 if blocking else 0,
+         json.dumps(params), json.dumps({"written_by": by[:60]}), tick, datetime.now(timezone.utc).isoformat()))
+    return rid
+
+
+def retire_board_rule(org, rule_id: str) -> None:
+    if rule_id.startswith("board:"):
+        org.db._execute("UPDATE org_rules SET status='retired' WHERE rule_id=?", (rule_id,))
 
 
 def rules(org, tick: int, agent: str | None = None) -> list[dict[str, Any]]:
@@ -202,6 +285,10 @@ def waive(org, rule_id: str, by: str, tick: int, for_ticks: int = 600) -> bool:
 def violations(org, tick: int, kind: str, destination: str | None = None) -> list[str]:
     """Blocking rules a proposal or launch plan of this kind (and destination) would break."""
     out = []
+    if kind in LAUNCH_KINDS:   # fail closed: stale or missing analysis refuses launch-type work
+        st = ((org.db.get_cache(STATE_KEY) or {}).get("data")) or {}
+        if not st.get("ok") or tick - int(st.get("last_sync_tick") or -10**9) > STALE_TICKS:
+            out.append("strategist_stale: failure analysis has not refreshed, so launch-type work is refused until it does")
     for r in rules(org, tick):
         if not r["blocking"] or r["waived"]:
             continue
@@ -234,3 +321,14 @@ def routes(app, org, tick_fn, key: str | None = None) -> None:
         if not waive(org, rule_id, x_approver, int(tick_fn() or 0)):
             raise HTTPException(status_code=400, detail="unknown rule or missing X-Approver")
         return {"ok": True, "rule_id": rule_id}
+
+    @app.post("/rules")
+    def new_rule(body: dict, x_board_key: str = Header(""), x_approver: str = Header("")) -> dict[str, Any]:
+        if not key or not hmac.compare_digest(x_board_key, key):
+            raise HTTPException(status_code=403, detail="board key required")
+        try:
+            rid = add_board_rule(org, str(body.get("title", "")), str(body.get("text", "")), x_approver, int(tick_fn() or 0),
+                                 blocking=bool(body.get("blocking", True)), kinds=body.get("kinds"), node=body.get("node"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "rule_id": rid}

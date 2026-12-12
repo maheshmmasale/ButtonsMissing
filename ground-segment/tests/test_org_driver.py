@@ -63,6 +63,8 @@ def facts(fuel=519.9, cash=2_500_000, tick=4400):
 def env(tmp_path):
     kv = GroundStore(db_path=str(tmp_path / "d.db"))
     org = OrgStore(kv)
+    from ground_segment.org import strategist
+    strategist.sync(org, kv, 4395)   # the app refreshes the strategist before every cycle; launches fail closed without it
     org.record_decision("vp_launch", "Fly the kit", "launch_payload", 241650.0, 9e5, {"verdict": "approve"},
                         ["vp_launch", "cfo"], {"vp_launch": "yes", "cfo": "yes"}, "approved", [], 4390, decision_id="launch:asm-9")
     return kv, org
