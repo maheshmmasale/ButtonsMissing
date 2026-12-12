@@ -140,3 +140,14 @@ def test_review_ceo_first_then_vps_with_attention():
     msgs = org.messages(recipient="ceo", types=("report",))
     assert {m["sender"] for m in msgs} == {"vp_launch", "cfo"}
     assert all(m["body"]["status"] == "amber" and len(m["body"]["top_risk"]) <= 160 for m in msgs)
+
+
+def test_gateway_endpoint_is_configurable(monkeypatch):
+    from ground_segment.org import llm
+
+    assert llm.endpoint() == (llm.URL, {})
+    monkeypatch.setenv("ORG_LLM_BASE_URL", "https://gateway.example/v1/messages")
+    monkeypatch.setenv("ORG_LLM_EXTRA_HEADERS", '{"X-Gateway-Key": "k"}')
+    assert llm.endpoint() == ("https://gateway.example/v1/messages", {"X-Gateway-Key": "k"})
+    monkeypatch.setenv("ORG_LLM_EXTRA_HEADERS", "not json")
+    assert llm.endpoint()[1] == {}

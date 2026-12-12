@@ -8,17 +8,19 @@ against a local SQLite ledger (DB_PATH) for development.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import time
 from datetime import datetime, timezone
 
 import uvicorn
+from fastapi import Header, HTTPException
 
 from ..config import load_settings
 from ..db import GroundStore
 from ..log import log_event
-from . import guidance
+from . import execute, guidance
 from .agents import Company
 from .llm import DIRECTIVE_KEY, Brain
 from .portal import create_app, snapshot
@@ -73,6 +75,7 @@ async def run() -> None:
     org = OrgStore(ledger)
     guidance.init(org)
     company = Company(org)
+    executor = execute.Executor.from_env(org)
     loop_info = {"pulses": 0, "last_pulse_at": None, "started_at": datetime.now(timezone.utc).isoformat(),
                  "llm_calls": 0, "llm_usd": 0.0, "pulse_seconds": PULSE_S, "last_error": "", "active": False}
     state = {"facts": {}}
@@ -95,10 +98,28 @@ async def run() -> None:
         tick = int(state["facts"].get("tick") or 0)
         info["guidance"] = [{k: g.get(k) for k in ("recipient", "author", "text", "tick")} for g in guidance.active(org, tick)]
         info["guidance_form"] = bool(os.getenv("ORG_BOARD_KEY"))
+        info["execute_mode"] = executor.mode
+        info["executions"] = [{k: x.get(k) for k in ("execution_id", "decision_id", "status", "detail", "tick")}
+                              for x in execute.executions(org, 20)]
         return snapshot(org, state["facts"], mode="shadow", loop=info)
 
     web_app = create_app(get_snapshot)
     guidance.routes(web_app, org, lambda: state["facts"].get("tick"))   # POST /guidance needs ORG_BOARD_KEY
+
+    @web_app.post("/decisions/{decision_id}/approve")
+    async def approve_decision(decision_id: str, x_board_key: str = Header(""), x_approver: str = Header("")) -> dict:
+        board_key = os.getenv("ORG_BOARD_KEY", "")
+        if not board_key or not hmac.compare_digest(x_board_key, board_key):
+            raise HTTPException(status_code=403, detail="board key required")
+        actor = x_approver.strip()[:40]
+        if not actor:
+            raise HTTPException(status_code=400, detail="X-Approver header (approver name) required")
+        result = await executor.approve(decision_id, actor)
+        log_event("org", "board_approve", decision_id=decision_id, actor=actor, status=result.get("status"))
+        if result.get("detail") in ("not awaiting approval", "decision not found") and not result.get("ok"):
+            raise HTTPException(status_code=404 if result["status"] == "unknown" else 409, detail=result["detail"])
+        return result
+
     server = uvicorn.Server(uvicorn.Config(web_app, host=settings.host, port=settings.port,
                                            access_log=False, log_level="warning"))
     web = asyncio.create_task(server.serve())
@@ -118,6 +139,10 @@ async def run() -> None:
                     items = pulse(org, facts)
                     result = company.cycle(facts, items)
                     loop_info.update(company.stats)
+                    try:
+                        await executor.step(int(facts["tick"]))
+                    except Exception as exc:  # noqa: BLE001 - execution trouble must never stop the loop
+                        log_event("org", "execute_failed", level="error", error=type(exc).__name__, detail=str(exc)[:200])
                     if items or len(result["did"]) > 0:
                         log_event("org", "cycle", tick=facts.get("tick"), new_items=[i["key"] for i in items], did=result["did"])
                 loop_info["pulses"] += 1

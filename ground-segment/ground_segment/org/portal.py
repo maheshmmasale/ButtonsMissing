@@ -298,6 +298,15 @@ th{color:#8c96ab;font-weight:600;font-size:12px}.n{text-align:right;white-space:
 .empty{color:#5b6478;font-style:italic;padding:8px 0}code{color:#b8c2d8;font-size:12px}"""
 
 
+_APPROVE_JS = """<span id=a-out class=d></span><script>
+async function approveDecision(id){var k=document.getElementById('g-key'),o=document.getElementById('a-out');
+ if(!k||!k.value){o.textContent='Type the board key in the guidance form first.';return;}
+ var who=prompt('Approver name');if(!who){return;}
+ var r=await fetch('/decisions/'+encodeURIComponent(id)+'/approve',{method:'POST',headers:{'X-Board-Key':k.value,'X-Approver':who}});
+ o.textContent=r.ok?'Approved. Reloading...':'Failed ('+r.status+')';if(r.ok){setTimeout(function(){location.reload()},800);}}
+</script>"""
+
+
 def render_html(snap: dict) -> str:
     e = lambda v: html.escape("" if v is None else str(v), quote=True)  # noqa: E731
     snap = snap or {}
@@ -345,6 +354,9 @@ def render_html(snap: dict) -> str:
     badge = (f"<div class='badge shadow'>{e(SHADOW_BADGE)}</div>" if mode == "shadow"
              else f"<div class='badge live'>{e(str(mode or 'unknown').upper())} MODE: approved decisions are sent to the game</div>")
     extra = ""
+    exec_mode = loop.get("execute_mode")
+    if exec_mode:
+        extra += f"<div class='badge shadow'>EXECUTION: {e(exec_mode)}</div>"
     cd = loop.get("ceo_directive")
     if isinstance(cd, dict) and cd.get("directive"):
         focus = f" (focus: {who(cd.get('focus_org'))})" if cd.get("focus_org") else ""
@@ -451,6 +463,20 @@ def render_html(snap: dict) -> str:
                  "<th class=n>ΔNEV</th><th class=n>P(success)</th><th>verdict / status</th><th>approvers and votes</th></tr>"
                  + "".join(drows) + "</table>") if drows else "<div class=empty>no decisions yet</div>"
 
+    # execution queue
+    erows = []
+    for x in loop.get("executions") or []:
+        st = x.get("status")
+        btn = ""
+        if st == "awaiting_board":
+            btn = (f" <button data-decision=\"{e(x.get('decision_id'))}\" onclick=\"approveDecision(this.dataset.decision)\">Approve</button>")
+        erows.append(f"<tr><td>{e(x.get('execution_id'))}</td><td>{tag(st, tone(st))}{btn}</td>"
+                     f"<td>{e(x.get('detail'))}</td><td class=n>{tick(x.get('tick'))}</td></tr>")
+    exec_html = ("<table><tr><th>execution</th><th>status</th><th>detail</th><th class=n>tick</th></tr>"
+                 + "".join(erows) + "</table>") if erows else "<div class=empty>no executions yet</div>"
+    if any(x.get("status") == "awaiting_board" for x in loop.get("executions") or []):
+        exec_html += _APPROVE_JS
+
     # feed
     frows = [f"<tr><td class=n>{tick(m.get('tick'))}</td>"
              f"<td>{tag(m.get('type'), _TYPE_COLOR.get(str(m.get('type')), '#8c96ab'))}</td>"
@@ -502,6 +528,7 @@ def render_html(snap: dict) -> str:
 <h2>Capabilities: what each org can do today</h2>{caps_html}
 <h2>Platform build backlog (VP Infra &amp; Platform Engineering)</h2>{backlog_html}
 <h2>Decisions</h2>{decisions}
+<h2>Execution queue</h2>{exec_html}
 <h2>Live feed</h2>{feed}
 <h2>Need-to-know</h2>{access}
 <p class=d>{rules}</p>

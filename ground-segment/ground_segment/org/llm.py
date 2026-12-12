@@ -18,6 +18,23 @@ from .world import view
 
 MODEL = "claude-fable-5-2"
 URL = "https://api.anthropic.com/v1/messages"
+
+
+def endpoint() -> tuple[str, dict]:
+    """Where model calls go. Default: Anthropic directly.
+
+    To route every agent call through a gateway (for example the Durable Intelligence API, which sits in front
+    of the model provider), set ORG_LLM_BASE_URL to the gateway's messages URL and ORG_LLM_EXTRA_HEADERS to a JSON
+    object of extra headers (for example the gateway key). The request body and the cached prefix do not change.
+    """
+    import os
+
+    extra = {}
+    try:
+        extra = json.loads(os.getenv("ORG_LLM_EXTRA_HEADERS", "") or "{}")
+    except ValueError:
+        extra = {}
+    return os.getenv("ORG_LLM_BASE_URL", "") or URL, {str(k): str(v) for k, v in extra.items()} if isinstance(extra, dict) else {}
 MAX_TOKENS = 4096
 KV_KEY = "org_llm"
 DIRECTIVE_KEY = "org_ceo_directive"
@@ -116,11 +133,12 @@ class Brain:
         self._save()
 
     async def _post(self, payload: dict):
-        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+        url, extra_headers = endpoint()
+        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01", **extra_headers}
         if self.http is not None:
-            return await self.http.post(URL, headers=headers, json=payload)
+            return await self.http.post(url, headers=headers, json=payload)
         async with httpx.AsyncClient(timeout=60) as client:
-            return await client.post(URL, headers=headers, json=payload)
+            return await client.post(url, headers=headers, json=payload)
 
     async def call(self, agent: str, context: dict, schema: dict) -> dict | None:
         try:
