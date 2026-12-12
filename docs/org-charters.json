@@ -13,6 +13,7 @@
                        "types": ["goal", "report", "service_request", "service_response", "decision_memo", "alert"]},
   "agents": {
     "ceo": {
+      "title": "CEO",
       "reports_to": null, "review_seconds": 300,
       "mission": "Maximize NEV at match end",
       "owns": ["company_goals", "org_budget_split", "risk_appetite"],
@@ -22,6 +23,7 @@
       "reads": ["company_summary", "org_reports:all", "decision_memos", "cash_totals"]
     },
     "vp_launch": {
+      "title": "VP Launch & Flight",
       "reports_to": "ceo", "review_seconds": 120,
       "mission": "Fly safely, often and further",
       "owns": ["fleet", "flight_programs", "test_stand_runs"],
@@ -33,6 +35,7 @@
       "ics": ["flight_engineer", "mission_planner", "qualification"]
     },
     "vp_orbital": {
+      "title": "VP Orbital Assets",
       "reports_to": "ceo", "review_seconds": 120,
       "mission": "Keep assets alive and earning",
       "owns": ["orbital_assets", "site_programs"],
@@ -44,6 +47,7 @@
       "ics": ["asset_ops", "fdir", "maintenance"]
     },
     "vp_markets": {
+      "title": "VP Markets & Sales",
       "reports_to": "ceo", "review_seconds": 120,
       "mission": "Turn capability into cash",
       "owns": ["exchange", "listings", "rfp_bids", "p2p_contracts", "outbound_comms"],
@@ -55,6 +59,7 @@
       "ics": ["trader", "sales", "pricing"]
     },
     "cfo": {
+      "title": "CFO",
       "reports_to": "ceo", "review_seconds": 120,
       "mission": "Protect and grow value",
       "owns": ["cash", "credit", "delta_nev_scoring", "endgame_playbook"],
@@ -66,17 +71,20 @@
       "ics": ["nev_scorer", "treasury"]
     },
     "vp_infra": {
+      "title": "VP Infra & Platform Engineering",
       "reports_to": "ceo", "review_seconds": 120,
-      "mission": "Keep the company online and honest",
-      "owns": ["ingestor", "gate", "deploys", "running_costs"],
+      "mission": "Keep the company online and build what other orgs need",
+      "owns": ["ingestor", "gate", "deploys", "running_costs", "platform_build_backlog"],
       "kpis": ["data_gaps==0", "paid_telemetry_spend==0", "uptime"],
       "decides_alone": ["pause_dispatch"],
       "escalates": ["deploy_in_critical_window"],
       "reads": ["company_summary", "org_reports:own", "infra_health", "costs", "asset_health_bands", "budget:own"],
-      "serves": {"data_status": {"in": [], "out": ["fresh", "lag_ticks", "dispatch_open"]}},
-      "ics": ["ingest_gate", "cost_watch", "uptime"]
+      "serves": {"data_status": {"in": [], "out": ["fresh", "lag_ticks", "dispatch_open"]},
+                 "build_request": {"in": ["capability", "needed_by_tick", "reason"], "out": ["accepted", "task_id", "eta_tick"]}},
+      "ics": ["ingest_gate", "cost_watch", "uptime", "platform_eng"]
     },
     "vp_ventures": {
+      "title": "VP New Ventures",
       "reports_to": "ceo", "review_seconds": 120,
       "mission": "Find the next revenue line",
       "owns": ["business_cases", "pilots"],
