@@ -1,0 +1,280 @@
+"""CEO and VP behaviour for the org loop. Deterministic policies; SHADOW ONLY (nothing reaches the game).
+
+Each cycle (driven by the 5 s pulse):
+  1. CEO review (every CEO_REVIEW_S): sets company and org goals with deadlines and budgets (goal messages, down).
+  2. Each VP handles the NEW attention items of its own org: opens tasks, asks other orgs through service
+     interfaces, and drafts proposals. Every proposal is scored by the CFO (ΔNEV) and decided by its approvers.
+  3. VP review (every VP_REVIEW_S): each VP sends a fixed-size report up to the CEO.
+
+Agents only see their need-to-know view (world.view) and only talk through messages.send / request_service.
+Numbers in proposals carry a `sources` entry each; a proposal with unsourced numbers is not approvable.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from . import charters, messages, scoring
+from . import constants as k
+from .world import view
+
+CEO_REVIEW_S = 300
+VP_REVIEW_S = 120
+VPS = ["vp_launch", "vp_orbital", "vp_markets", "cfo", "vp_infra", "vp_ventures"]
+LEO_NODES = {"leo_equatorial", "leo_freeflyer", "leo_return"}
+POWER_KIT = {"cost_usd": k.POWER_KIT_COST_USD, "mass_t": k.POWER_KIT_MASS_T, "mwh_per_tick": k.POWER_KIT_MWH_PER_TICK,
+             "source": "catalog import costs 179k x 1.25 site multiplier (org/constants.py)"}
+APPRAISAL = k.APPRAISAL       # assumed 0.8 salvage x 1.10 active; verify on the first asset (#97)
+FUEL_LOAD_USD = k.FUEL_LOAD_USD
+
+
+def _n(x, default=0.0) -> float:
+    try:
+        return float(x) if x is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _laplace(successes: int, total: int) -> float:
+    return round((successes + 1) / (total + 2), 3)
+
+
+class Company:
+    """Holds the org store, the latest facts and per-run timers. One instance per process."""
+
+    def __init__(self, org, clock=time.monotonic) -> None:
+        self.org, self.clock = org, clock
+        self.last_ceo = self.last_vp = None
+        self.facts: dict[str, Any] = {}
+        self.stats = {"cycles": 0, "proposals": 0, "service_requests": 0}
+
+    # ------------------------------------------------------------ service interfaces (answering side)
+    def handlers(self) -> dict:
+        f = self.facts
+
+        def delivery_quote(args):
+            v = view("vp_launch", f)
+            asm = v.get("assemblies") or []
+            ready = [a for a in asm if not a.get("off_earth") and not a.get("in_transit")]
+            fuelled = [a for a in ready if _n(a.get("fuel_t")) >= 500]
+            fl = v.get("flights") or {}
+            total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
+            ok = bool(ready) and _n(args.get("payload_t")) <= 13.5 and args.get("node") in LEO_NODES
+            tick = int(_n(f.get("tick")))
+            return {"feasible": ok, "p_success": _laplace(total - failed, total),
+                    "cost_usd": 0.0 if fuelled else FUEL_LOAD_USD, "earliest_tick": tick + (5 if fuelled else 20),
+                    "internal_note": "not shared"}   # filtered out by the interface contract
+
+        def score(args):
+            return {}
+
+        def asset_status(args):
+            a = next((x for x in (view("vp_orbital", f).get("assemblies") or []) if x.get("assembly_id") == args.get("assembly_id")), None)
+            h = _n(a.get("health"), 0) if a else 0
+            return {"available": bool(a) and not a.get("in_transit"), "health_band": "ok" if h >= 0.8 else "degraded" if h >= 0.4 else "critical",
+                    "revenue_per_tick": _n(f.get("revenue_per_tick"))}
+
+        def price_quote(args):
+            m = (view("vp_markets", f).get("market") or {}).get(args.get("item")) or {}
+            sat = _n(m.get("saturation"))
+            return {"unit_price": _n(m.get("price")), "depth": round(max(0.0, 1 - sat), 3),
+                    "trend": "oversupplied" if sat > 1 else "open"}
+
+        def data_status(args):
+            d = view("vp_infra", f).get("data") or {}
+            return {"fresh": bool(d.get("fresh")), "lag_ticks": int(_n(d.get("last_packet_age_s")) // 2.5), "dispatch_open": False}
+
+        return {("vp_launch", "delivery_quote"): delivery_quote, ("cfo", "score"): score,
+                ("vp_orbital", "asset_status"): asset_status, ("vp_markets", "price_quote"): price_quote,
+                ("vp_infra", "data_status"): data_status}
+
+    def ask(self, sender, provider, interface, args) -> dict:
+        self.stats["service_requests"] += 1
+        return messages.request_service(self.org, self.handlers(), sender, provider, interface, args, self.tick)
+
+    # ------------------------------------------------------------ voting and deciding
+    def vote(self, agent: str, proposal: dict, memo: dict) -> str:
+        """Deterministic approver policy (CFO's vote is set by the memo inside scoring.decide)."""
+        if memo.get("verdict") != "approve":
+            return "no"
+        if agent == "ceo":   # the CEO funds positive-ΔNEV bets inside the proposer's goal budget
+            budgets = [_n(g.get("budget_usd")) for g in self.org.goals(proposal["proposer"])]
+            return "yes" if not budgets or proposal["cost_usd"] <= max(budgets) else "no"
+        if agent != proposal["proposer"]:   # an affected VP agrees only if it has capacity
+            return "yes" if len(self.org.tasks(org=agent, status="open")) < 6 else "no"
+        return "yes"
+
+    def propose(self, p: dict) -> dict:
+        self.stats["proposals"] += 1
+        cfo = view("cfo", self.facts)
+        memo = scoring.score_proposal(p, cfo.get("cash"), int(_n(self.facts.get("ticks_left"))))
+        approvers = charters.approvers(p["proposer"], p["cost_usd"], p.get("new_business", False), tuple(p.get("affected", ())))
+        votes = {a: self.vote(a, p, memo) for a in approvers if a != "cfo"}
+        return scoring.decide(self.org, p, memo, votes, self.tick)
+
+    # ------------------------------------------------------------ CEO
+    def ceo_review(self) -> None:
+        f, t = view("ceo", self.facts)["company"], self.tick
+        nev, left = _n(f.get("nev")), int(_n(f.get("ticks_left")))
+        reports = self.org.latest_reports()
+        tight = reports.get("cfo", {}).get("status") == "red"   # reserve under pressure: halve discretionary budgets
+        scale = 0.5 if tight else 1.0
+        self.org.set_goal("ceo", "ceo", "Maximize NEV at match end", "nev", round(nev + 250_000, 0), t, deadline_tick=t + min(1200, left))
+        plan = [
+            ("vp_launch", "Launch the ready vehicle and keep it alive in orbit", "vehicles_in_orbit", 1, 600, 400_000),
+            ("vp_orbital", "Bring the first revenue asset online", "revenue_per_tick", 1000, 1500, 700_000),
+            ("vp_markets", "Close the first paid contract", "contracts_completed", 1, 800, 50_000),
+            ("cfo", "Hold the cash reserve; score every proposal", "cash", scoring.RESERVE_FLOOR_USD, left, 0),
+            ("vp_infra", "Zero data gaps and zero paid-telemetry spend", "gaps", 0, left, 20_000),
+            ("vp_ventures", "Bring one new revenue line to the Investment Committee", "ventures_proposed", 1, 900, 25_000),
+        ]
+        for owner, objective, kpi, target, horizon, budget in plan:
+            deadline, budget = t + min(horizon, left), budget * scale
+            self.org.set_goal(owner, "ceo", objective, kpi, target, t, deadline_tick=deadline, budget_usd=budget)
+            messages.send(self.org, "goal", "ceo", owner, t,
+                          {"objective": objective, "kpi": kpi, "target": target, "deadline_tick": deadline, "budget_usd": budget}, ttl_ticks=400)
+
+    # ------------------------------------------------------------ VP reactions to attention items
+    def handle(self, item: dict) -> None:
+        owner, kind, key, t = item["org"], item["kind"], item["key"], self.tick
+        fn = getattr(self, f"_{owner}_{kind.split(':')[0]}", None)
+        if fn:
+            fn(item)
+        elif item["severity"] == "high" and owner != "ceo":   # anything unhandled and serious goes up as an alert
+            messages.send(self.org, "alert", owner, "ceo", t, {"severity": "high", "summary": item["summary"][:200]})
+        self.org.add_task(owner, "ic", f"Follow up: {item['summary'][:120]}", t, due_tick=t + 120, task_id=f"att:{key}")
+
+    def _vp_launch_vehicle_idle_on_pad(self, item):
+        v, t = view("vp_launch", self.facts), self.tick
+        asm = next((a for a in v.get("assemblies") or [] if not a.get("off_earth") and _n(a.get("fuel_t")) >= 500), None)
+        if not asm:
+            return
+        fl = v.get("flights") or {}
+        total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
+        price = self.ask("vp_launch", "vp_markets", "price_quote", {"item": "beamed_energy", "node": "leo_equatorial"})
+        hull = _n(self.facts.get("fleet_value"), 200_000.0)
+        self.propose({
+            "id": f"launch:{asm['assembly_id']}", "proposer": "vp_launch", "kind": "launch", "new_business": False, "affected": [],
+            "title": f"Launch {asm['assembly_id']} to leo_equatorial (az 87.5)", "cost_usd": 0.0,
+            "p_success": _laplace(total - failed, total), "value_success": 0.0, "value_loss": hull,
+            "earnings_per_tick": 0.0, "ticks_to_revenue": 0,
+            "actions": [{"kind": "launch_transit", "assembly_id": asm["assembly_id"], "destination_node": "leo_equatorial", "launch_azimuth_deg": 87.5}],
+            "sources": {"p_success": f"flight record {total - failed}/{total}, Laplace", "value_success": "empty flight earns nothing by itself",
+                        "value_loss": "leaderboard fleet_value", "cost_usd": "vehicle already fuelled",
+                        "note": f"beamed_energy quote {price.get('unit_price')} ({price.get('trend')})"}})
+        self.org.add_task("vp_launch", "human:launch_director", "Go/no-go for the fuelled vehicle (payload decision)", t,
+                          due_tick=t + 200, task_id=f"gonogo:{asm['assembly_id']}")
+
+    def _vp_launch_flight_failed(self, item):
+        t = self.tick
+        self.org.add_task("vp_launch", "flight_engineer", "Root-cause the failed flight and requalify (sweep + stand)", t,
+                          due_tick=t + 300, task_id=f"rca:{self.facts.get('flights', {}).get('last_tick')}")
+        messages.send(self.org, "alert", "vp_launch", "ceo", t, {"severity": "high", "summary": "Flight failed; launches grounded until requalified"})
+
+    def _vp_orbital_no_revenue_asset(self, item):
+        t = self.tick
+        quote = self.ask("vp_orbital", "vp_markets", "price_quote", {"item": "beamed_energy", "node": "leo_equatorial"})
+        lift = self.ask("vp_orbital", "vp_launch", "delivery_quote", {"payload_t": POWER_KIT["mass_t"], "node": "leo_equatorial", "by_tick": t + 600})
+        cost = POWER_KIT["cost_usd"] + _n(lift.get("cost_usd"))
+        self.propose({
+            "id": "asset:power_kit_leo", "proposer": "vp_orbital", "kind": "revenue_asset", "new_business": False, "affected": ["vp_launch"],
+            "title": "Build and fly a 2x power-beaming kit to leo_equatorial", "cost_usd": cost,
+            "p_success": _n(lift.get("p_success"), 0.5) if lift.get("feasible") else 0.0,
+            "value_success": round(APPRAISAL * POWER_KIT["cost_usd"], 2), "value_loss": _n(self.facts.get("fleet_value"), 200_000.0),
+            "earnings_per_tick": round(POWER_KIT["mwh_per_tick"] * _n(quote.get("unit_price")), 2),
+            "ticks_to_revenue": max(0, int(_n(lift.get("earliest_tick"), t)) - t + 20),
+            "actions": [{"kind": "register_blueprint", "name": "bm-power-kit", "frame": "frame_orbital",
+                         "modules": ["solar_power_transmitter", "solar_power_transmitter", "radiator"]}],
+            "sources": {"p_success": "vp_launch delivery_quote", "value_success": f"{APPRAISAL} x build cost (appraisal assumption, #97)",
+                        "value_loss": "lifter hull lost with a failed launch (leaderboard fleet_value); build cost is already in cost", "cost_usd": POWER_KIT["source"] + " + launch quote",
+                        "earnings_per_tick": "vp_markets price_quote x 2.97 MWh/tick"}})
+
+    def _vp_orbital_asset_unhealthy(self, item):
+        t = self.tick
+        self.org.add_task("vp_orbital", "fdir", f"Stabilise asset: {item['summary'][:100]}", t, due_tick=t + 40, task_id=f"fdir:{item['key']}")
+        messages.send(self.org, "alert", "vp_orbital", "ceo", t, {"severity": "high", "summary": item["summary"][:200]})
+
+    def _vp_markets_rfp_open(self, item):
+        t, rfp_id = self.tick, item["kind"].split(":", 1)[-1]
+        rfp = next((r for r in (view("vp_markets", self.facts).get("rfps") or {}).get("open", []) if r.get("id") == rfp_id), None)
+        if not rfp:
+            return
+        lift = self.ask("vp_markets", "vp_launch", "delivery_quote", {"payload_t": 10.0, "node": "leo_equatorial", "by_tick": int(_n(rfp.get("bid_deadline_tick")))})
+        deliverable = bool(lift.get("feasible")) and str(rfp.get("kind")) in ("comms_coverage", "sustained_power")
+        payout, cost = _n(rfp.get("payout")), _n(lift.get("cost_usd")) + POWER_KIT["cost_usd"]
+        self.propose({
+            "id": f"rfp:{rfp_id}", "proposer": "vp_markets", "kind": "rfp_bid", "new_business": False, "affected": ["vp_launch", "vp_orbital"],
+            "title": f"Bid on RFP {rfp_id} (ceiling ${payout:,.0f})", "cost_usd": cost + 0.10 * payout,
+            "p_success": round(_n(lift.get("p_success")) * 0.6, 3) if deliverable else 0.0,
+            "value_success": round(0.9 * payout, 2), "value_loss": round(0.10 * payout, 2), "earnings_per_tick": 0.0, "ticks_to_revenue": 0,
+            "actions": [{"kind": "submit_rfp_bid", "rfp_id": rfp_id, "ask_payout": round(0.9 * payout, 2)}],
+            "sources": {"p_success": "vp_launch delivery_quote x 0.6 service-delivery prior" if deliverable else "not deliverable with current capability",
+                        "value_success": "bid at 90% of ceiling", "value_loss": "10% performance bond", "cost_usd": "bond + kit + launch quote"}})
+
+    def _vp_markets_no_listings(self, item):
+        self.org.add_task("vp_markets", "sales", "Publish house listings (survival autopilot, ascent licence)", self.tick,
+                          due_tick=self.tick + 100, task_id="sales:list-house")
+
+    def _cfo_reserve_breach(self, item):
+        messages.send(self.org, "alert", "cfo", "ceo", self.tick, {"severity": "high", "summary": "Cash below the $1.0M reserve floor: freeze discretionary spend"})
+
+    def _vp_infra_stream_stale(self, item):
+        messages.send(self.org, "alert", "vp_infra", "ceo", self.tick, {"severity": "high", "summary": "Stream stale: decisions are running on old data"})
+        self.org.add_task("vp_infra", "uptime", "Restore the stream; pause dispatch until fresh", self.tick, due_tick=self.tick + 20, task_id="infra:stream")
+
+    def _vp_infra_dsn_spend(self, item):
+        messages.send(self.org, "alert", "vp_infra", "cfo", self.tick, {"severity": "high", "summary": item["summary"][:200]})
+        self.org.add_task("vp_infra", "cost_watch", "Find the client pulling paid telemetry", self.tick, due_tick=self.tick + 40, task_id="infra:dsn")
+
+    def _vp_ventures_no_revenue_line(self, item):
+        t, v = self.tick, view("vp_ventures", self.facts)
+        listings = v.get("listings") or {}
+        median = _n(listings.get("software_median"), 9000.0)
+        ours = len(listings.get("ours") or [])
+        self.propose({
+            "id": "venture:transfer_planning", "proposer": "vp_ventures", "kind": "new_business", "new_business": True, "affected": ["vp_launch", "vp_markets"],
+            "title": "New line: transfer-window planning as a paid service", "cost_usd": 0.0,
+            "p_success": 0.2, "value_success": round(2 * median, 2), "value_loss": 0.0, "earnings_per_tick": 0.0, "ticks_to_revenue": 0,
+            "actions": [{"kind": "publish_service_listing", "service_kind": "survey_intel", "node_id": "earth", "unit_price": median, "capacity": 20.0,
+                         "description": "Integer-tick transfer plans (departure tick, tof_hours, dv) for GEO, Gateway, SEL1."}],
+            "sources": {"p_success": f"prior: no sale yet across our {ours} listings", "value_success": "2 sales at the market median software price",
+                        "value_loss": "no capital at risk", "cost_usd": "reuses the existing planner"}})
+        self.org.set_goal("vp_ventures", "vp_ventures", "Pilot the transfer-planning service", "ventures_proposed", 1, t, deadline_tick=t + 600, budget_usd=0)
+
+    # ------------------------------------------------------------ reports up
+    def vp_reports(self) -> None:
+        latest = self.org.latest_reports()
+        for vp in VPS:
+            r = latest.get(vp)
+            if r:
+                kp = {k: v for k, v in list((r.get("kpis") or {}).items())[:6]}
+                messages.send(self.org, "report", vp, "ceo", self.tick,
+                              {"status": r["status"], "kpis": kp, "top_risk": r.get("top_risk", "")[:160], "ask": r.get("ask", "")[:160]})
+
+    # ------------------------------------------------------------ one cycle
+    @property
+    def tick(self) -> int:
+        return int(_n(self.facts.get("tick")))
+
+    def cycle(self, facts: dict, new_items: list[dict]) -> dict:
+        self.facts = facts
+        self.stats["cycles"] += 1
+        now, did = self.clock(), []
+        if self.last_ceo is None or now - self.last_ceo >= CEO_REVIEW_S:
+            self.ceo_review()
+            self.last_ceo = now
+            did.append("ceo_review")
+        for item in new_items:
+            try:
+                self.handle(item)
+                did.append(f"handled:{item['key']}")
+            except (messages.MessageError, ValueError, KeyError, TypeError) as exc:   # one bad item must not stop the org
+                self.org.add_task(item.get("org", "ceo"), "ic", f"Handler error {type(exc).__name__}: {str(exc)[:120]}", self.tick,
+                                  task_id=f"err:{item.get('key')}")
+                did.append(f"error:{item.get('key')}")
+        if self.last_vp is None or now - self.last_vp >= VP_REVIEW_S:
+            self.vp_reports()
+            self.last_vp = now
+            did.append("vp_reports")
+        return {"did": did, **self.stats}

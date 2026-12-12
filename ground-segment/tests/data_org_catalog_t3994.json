@@ -1,0 +1,205 @@
+{
+ "earth_spaceports": [
+  {
+   "id": "earth_pacific_sea_alpha",
+   "manufacturing_cost_mult": 1.25,
+   "propellant_cost_mult": 1.22
+  }
+ ],
+ "economy": {
+  "company": {
+   "commercial_rideshare_per_t": 9500.0,
+   "credit_interest_per_tick": 0.00015,
+   "dsn_downlink_fee_per_mb": 180.0,
+   "dsn_free_full_polls_per_window": 2,
+   "dsn_window_ticks": 8,
+   "earth_import_markup": 1.25,
+   "earth_pad_storage_t": 2400.0,
+   "hitl_autonomy_fee_usd": 750.0,
+   "hitl_flight_fee_usd": 2000.0,
+   "hitl_max_runs_per_10_ticks": 16,
+   "hitl_team_concurrency": 2,
+   "hub_base_storage_t": 65.0,
+   "hull_insurance_payout": 0.45,
+   "hull_insurance_premium": 0.08,
+   "inference_usd_to_sim_cost": 0.0,
+   "inventory_liquidation_factor": 0.85,
+   "lh2_boiloff_per_tick": 0.0022,
+   "local_fab_cash_overhead": 0.0,
+   "max_credit_line": 1000000.0,
+   "outpost_base_storage_t": 32.0,
+   "salvage_value_factor": 0.8,
+   "starting_cash": 4000000.0,
+   "surface_inventory_liquidation_factor": 0.08
+  }
+ },
+ "meta": {
+  "default_match_ticks": 10080,
+  "sim_hours_per_tick": 8.64
+ },
+ "modules": [
+  {
+   "import_cost": 18000.0,
+   "kind": "frame_static",
+   "mass_t": 4.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 24000.0,
+   "kind": "frame_mobile",
+   "mass_t": 2.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 34000.0,
+   "kind": "frame_orbital",
+   "mass_t": 3.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 46000.0,
+   "kind": "frame_launcher",
+   "mass_t": 6.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 95000.0,
+   "kind": "frame_shipyard",
+   "mass_t": 14.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 52000.0,
+   "kind": "shipyard_core",
+   "mass_t": 4.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 15000.0,
+   "kind": "solar_array",
+   "mass_t": 0.85,
+   "power_gen_kw": 120.0
+  },
+  {
+   "import_cost": 76000.0,
+   "kind": "nuclear_core",
+   "mass_t": 4.5,
+   "power_gen_kw": 320.0
+  },
+  {
+   "import_cost": 16000.0,
+   "kind": "battery_bank",
+   "mass_t": 2.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 9000.0,
+   "kind": "radiator",
+   "mass_t": 1.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 25000.0,
+   "kind": "power_beamer",
+   "mass_t": 1.8,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 20000.0,
+   "kind": "extractor",
+   "mass_t": 2.5,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 27000.0,
+   "kind": "processor",
+   "mass_t": 3.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 36000.0,
+   "kind": "fabricator",
+   "mass_t": 3.5,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 21000.0,
+   "kind": "thruster",
+   "mass_t": 1.4,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 26000.0,
+   "kind": "heavy_booster",
+   "mass_t": 3.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 46000.0,
+   "kind": "ntp_thruster",
+   "mass_t": 2.8,
+   "power_gen_kw": 16.0
+  },
+  {
+   "import_cost": 58000.0,
+   "kind": "ion_thruster",
+   "mass_t": 1.9,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 8500.0,
+   "kind": "cargo_bay",
+   "mass_t": 1.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 7500.0,
+   "kind": "propellant_tank",
+   "mass_t": 1.0,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 12000.0,
+   "kind": "heatshield",
+   "mass_t": 1.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 15000.0,
+   "kind": "sensor_suite",
+   "mass_t": 0.8,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 18000.0,
+   "kind": "comms_relay",
+   "mass_t": 0.9,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 19000.0,
+   "kind": "landing_pad",
+   "mass_t": 3.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 64000.0,
+   "kind": "mass_driver",
+   "mass_t": 4.2,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 72000.0,
+   "kind": "compute_cluster",
+   "mass_t": 2.4,
+   "power_gen_kw": 0.0
+  },
+  {
+   "import_cost": 68000.0,
+   "kind": "solar_power_transmitter",
+   "mass_t": 3.8,
+   "power_gen_kw": 420.0
+  }
+ ],
+ "tick": 3994
+}
