@@ -276,6 +276,32 @@ def test_full_state_pull_is_capped_and_never_retried() -> None:
     asyncio.run(_run())
 
 
+def test_client_uses_shared_wire_rules() -> None:
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"packets": [], "has_more": False, "queued": 1})
+
+    async def _run() -> None:
+        settings = _make_settings()
+        http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
+        client = SpaceRaceClient(settings, http_client=http)
+        await client.get_stream_page(after_seq=0)
+        assert seen[-1]["limit"] == "1000"  # one backfill page size, shared with astrokit
+        n = len(seen)
+        for key, acts in (("", [{"kind": "x"}]), ("k", []), ("k" * 65, [{"kind": "x"}]), ("k", [{"kind": "launch_transit"}] * 5)):
+            try:
+                await client.submit_actions(key, acts)
+            except ValueError:
+                continue
+            raise AssertionError("preflight did not refuse")
+        assert len(seen) == n  # refused locally, nothing sent
+        await http.aclose()
+
+    asyncio.run(_run())
+
+
 def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
     store = GroundStore(db_path=str(tmp_path / "control.db"))
     submitted_keys: list[str] = []

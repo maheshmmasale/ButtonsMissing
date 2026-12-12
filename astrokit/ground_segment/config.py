@@ -11,6 +11,8 @@ import dataclasses
 import os
 import urllib.parse
 
+from astrokit import wire
+
 DEFAULT_BASE_URL = "https://mntnview-hack.durableintel.com"
 
 
@@ -43,7 +45,7 @@ class Config:
     source: str = "custom"
     http_timeout_s: float = 15.0
     # Safe-retry backoff on 429/502/503/504/reset (/docs/protocol 2)
-    http_retry_delays_s: tuple = (0.35, 0.8, 1.6)
+    http_retry_delays_s: tuple = wire.RETRY_DELAYS_S
     use_env_proxy: bool = True
 
     # --- storage ---------------------------------------------------------
@@ -55,7 +57,7 @@ class Config:
     # --- stream ingestor -------------------------------------------------
     # Reconnect backoff 0.5 -> 1 -> 2 -> 5 s, capped (/docs/protocol 4.1)
     ws_backoff_s: tuple = (0.5, 1.0, 2.0, 5.0)
-    backfill_limit: int = 1000               # limit 1..=1000 (/docs/protocol 3.2)
+    backfill_limit: int = wire.BACKFILL_LIMIT  # 1..=1000 (/docs/protocol 3.2)
     # ASSUMED: seq is contiguous per (company, epoch); a jump triggers an
     # HTTP backfill. Set False if the server turns out to skip seqs.
     backfill_on_seq_gap: bool = True
@@ -71,15 +73,15 @@ class Config:
     # /v1/company/telemetry?compact=0) per process. The free quota is 1 per
     # 32 ticks; beyond it each pull bills $2.5k-$25k of DSN overage
     # (/docs/protocol 3). Calls past the cap are refused locally ($0).
-    max_full_state_calls: int = 1
+    max_full_state_calls: int = wire.DEFAULT_MAX_FULL_STATE_CALLS
 
     # --- daemon ----------------------------------------------------------
     tick_period_s: float = 1.0               # ~1 s/tick (SKILL.md)
     home_spaceport_id: str = ""              # SPACERACE_HOME_SPACEPORT
     # ASSUMED: server does not document a max idempotency_key length
-    idempotency_key_max_len: int = 64
-    max_actions_per_batch: int = 64          # /docs/actions 1
-    max_launch_transit_per_tick: int = 4     # /docs/actions 1
+    idempotency_key_max_len: int = wire.IDEMPOTENCY_KEY_MAX_LEN
+    max_actions_per_batch: int = wire.MAX_ACTIONS_PER_BATCH  # /docs/actions 1
+    max_launch_transit_per_tick: int = wire.MAX_LAUNCH_TRANSIT_PER_TICK  # /docs/actions 1
 
     def __post_init__(self):
         self.base_url = self.base_url.rstrip("/")
@@ -89,8 +91,7 @@ class Config:
             raise ValueError("cold_resync must be off|compact|full")
         if self.max_full_state_calls < 0:
             raise ValueError("max_full_state_calls must be >= 0")
-        if not 1 <= self.backfill_limit <= 1000:
-            raise ValueError("backfill_limit must be in 1..1000")
+        wire.check_stream_limit(self.backfill_limit)
 
     @classmethod
     def from_env(cls, **overrides):
@@ -105,7 +106,8 @@ class Config:
             http_timeout_s=_env_float("SPACERACE_HTTP_TIMEOUT", 15.0),
             backfill_on_seq_gap=_env_bool("SPACERACE_BACKFILL_ON_GAP", True),
             cold_resync=os.environ.get("SPACERACE_COLD_RESYNC", "off"),
-            max_full_state_calls=_env_int("SPACERACE_MAX_FULL_STATE", 1),
+            max_full_state_calls=wire.parse_max_full_state_calls(
+                os.environ.get(wire.FULL_STATE_ENV)),
             tick_period_s=_env_float("SPACERACE_TICK_PERIOD", 1.0),
             home_spaceport_id=os.environ.get("SPACERACE_HOME_SPACEPORT", ""),
             idempotency_key_max_len=_env_int("SPACERACE_IDEM_KEY_MAX_LEN", 64),

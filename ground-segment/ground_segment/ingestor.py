@@ -70,16 +70,17 @@ class StreamIngestor:
         pages = 0
         count = 0
         while True:
-            page = await self.client.get_stream_page(after_seq=cursor, limit=500)
+            page = await self.client.get_stream_page(after_seq=cursor)
             pages += 1
+            before = cursor
             for pkt in page.get("packets", []):
                 if "seq" in pkt:
                     cursor = max(cursor, self.store.persist_packet(epoch, pkt))
                     count += 1
                     self.runtime.packets_ingested_session += 1
                     self.runtime.last_packet_monotonic = time.monotonic()
-            if not page.get("has_more"):
-                break
+            if not page.get("has_more") or cursor == before:
+                break  # caught up, or no progress (avoid spinning on a stuck cursor)
         log_event("ingestor", "http_backfill_complete", epoch=epoch, after_seq=after_seq, new_seq=cursor, packets=count, pages=pages)
         return cursor
 

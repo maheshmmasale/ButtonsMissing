@@ -20,6 +20,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from astrokit import wire
+from astrokit.wire import (FULL_STATE_PATH, RETRY_STATUSES,  # noqa: F401
+                           StateBudgetExceeded, is_full_state_request)
+
 from .config import Config
 
 log = logging.getLogger("ground_segment.http")
@@ -27,25 +31,9 @@ log = logging.getLogger("ground_segment.http")
 PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINT_VM_PATH = os.path.join(PACKAGE_ROOT, "tools", "lint_vm.py")
 
-RETRY_STATUSES = (429, 502, 503, 504)
 FLIGHT_PHASES = ("ascent", "booster_landing", "powered_descent",
                  "atmospheric_reentry", "orbital_docking")
 FLIGHT_STAND_FEE_USD = 2000
-FULL_STATE_PATH = "/v1/company/state"
-TELEMETRY_PATH = "/v1/company/telemetry"
-
-
-def is_full_state_request(path, query=None):
-    """True for the $2.5k-$25k metered full snapshot: /v1/company/state or
-    its alias /v1/company/telemetry?compact=0 (/docs/protocol 3)."""
-    path = urllib.parse.urlsplit(path).path.rstrip("/")
-    if path == FULL_STATE_PATH:
-        return True
-    if path == TELEMETRY_PATH and query:
-        compact = query.get("compact")
-        return compact is not None and str(compact).strip().lower() in (
-            "0", "false", "no", "off")
-    return False
 
 
 class ApiError(Exception):
@@ -65,10 +53,6 @@ class PreflightError(ValueError):
                                     if problems else ""))
         self.problems = list(problems)
 
-
-class StateBudgetExceeded(PreflightError):
-    """A full-state pull was refused locally: the per-process cap
-    (Config.max_full_state_calls) is spent. Read the stream instead."""
 
 
 _lint_mod = None
@@ -125,7 +109,8 @@ class SpaceRaceAPI:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
         self.sleep = time.sleep
-        self.full_state_calls = 0
+        self.full_state_budget = wire.FullStateBudget(
+            self.config.max_full_state_calls)
 
     # ---------------------------------------------------------- transport
     def _url(self, path, query=None):
@@ -165,7 +150,7 @@ class SpaceRaceAPI:
         if retry is None:
             retry = method == "GET"
         if is_full_state_request(path, query):
-            self._charge_full_state(path)
+            self.full_state_budget.charge(path)
             retry = False   # a retried 5xx may be billed twice
         data = json.dumps(body).encode("utf-8") if body is not None else None
         url = self._url(path, query)
@@ -184,12 +169,9 @@ class SpaceRaceAPI:
                 payload = self._decode(exc.read() or b"",
                                        exc.headers.get("Content-Encoding"))
                 if exc.code in RETRY_STATUSES and attempt < len(delays):
-                    wait = delays[attempt]
-                    ra = exc.headers.get("Retry-After")
-                    try:
-                        wait = max(wait, float(ra)) if ra else wait
-                    except ValueError:
-                        pass
+                    wait = wire.retry_delay(attempt,
+                                            exc.headers.get("Retry-After"),
+                                            delays)
                     log.warning("%s %s -> %s, retry in %.2fs", method, path,
                                 exc.code, wait)
                     attempt += 1
@@ -206,20 +188,9 @@ class SpaceRaceAPI:
                     continue
                 raise
 
-    def _charge_full_state(self, path):
-        cap = self.config.max_full_state_calls
-        if self.full_state_calls >= cap:
-            log.warning("refusing full-state pull %s: %d/%d used this "
-                        "session (overage $2.5k-$25k each); use the stream",
-                        path, self.full_state_calls, cap)
-            raise StateBudgetExceeded(
-                "full-state pull cap reached (%d/%d); read cash/inventory "
-                "from WS /ws/company/stream or raise "
-                "SPACERACE_MAX_FULL_STATE" % (self.full_state_calls, cap))
-        # counted before sending: a request that errors may still be billed
-        self.full_state_calls += 1
-        log.info("full-state pull %s (%d/%d this session)", path,
-                 self.full_state_calls, cap)
+    @property
+    def full_state_calls(self):
+        return self.full_state_budget.used
 
     # -------------------------------------------------- public / discovery
     def health(self):
@@ -293,22 +264,9 @@ class SpaceRaceAPI:
 
     # --------------------------------------------------------- actions
     def validate_actions(self, actions):
-        problems = []
-        if not isinstance(actions, list) or not actions:
-            problems.append("actions must be a non-empty list")
-            return problems
-        if len(actions) > self.config.max_actions_per_batch:
-            problems.append("%d actions > batch cap %d" % (
-                len(actions), self.config.max_actions_per_batch))
-        for i, a in enumerate(actions):
-            if not isinstance(a, dict) or not a.get("kind"):
-                problems.append("action %d has no 'kind'" % i)
-        n_launch = sum(1 for a in actions if isinstance(a, dict)
-                       and a.get("kind") == "launch_transit")
-        if n_launch > self.config.max_launch_transit_per_tick:
-            problems.append("%d launch_transit > %d per tick" % (
-                n_launch, self.config.max_launch_transit_per_tick))
-        return problems
+        return wire.validate_actions(
+            actions, self.config.max_actions_per_batch,
+            self.config.max_launch_transit_per_tick)
 
     def post_actions(self, actions, idempotency_key, allow_unkeyed=False):
         """POST /v1/company/actions {"actions": [...], "idempotency_key"}.

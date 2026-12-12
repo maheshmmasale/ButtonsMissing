@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from astrokit import wire
+
 
 def _clean(val: str | None) -> str:
     if not val:
@@ -30,7 +32,7 @@ class Settings:
     durable_api_key: str
     # Hard cap on metered full-state pulls (GET /v1/company/state) per process.
     # 1 free per 32 ticks, then $2.5k-$25k DSN overage each (/docs/protocol).
-    max_full_state_calls: int = 1
+    max_full_state_calls: int = wire.DEFAULT_MAX_FULL_STATE_CALLS
 
     @property
     def ws_base_url(self) -> str:
@@ -63,5 +65,5 @@ def load_settings() -> Settings:
         internal_api_key=_clean(os.getenv("INTERNAL_API_KEY")),
         anthropic_api_key=_clean(os.getenv("ANTHROPIC_API_KEY")),
         durable_api_key=_clean(os.getenv("DURABLE_API_KEY")),
-        max_full_state_calls=int(_clean(os.getenv("SPACERACE_MAX_FULL_STATE")) or "1"),
+        max_full_state_calls=wire.parse_max_full_state_calls(_clean(os.getenv(wire.FULL_STATE_ENV))),
     )

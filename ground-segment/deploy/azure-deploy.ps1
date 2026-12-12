@@ -68,14 +68,14 @@ function Build-And-PushImage {
     $loginServer = az acr show -g $ResourceGroup -n $Registry --query loginServer -o tsv
     $fullImage = "$loginServer/${AppName}:$Tag"
 
-    Push-Location $ProjectRoot
+    Push-Location (Split-Path -Parent $ProjectRoot)   # repo root: image also needs astrokit/
     try {
         if ($UseAcrBuild) {
             Write-Host "==> Building image in ACR Tasks ($fullImage)..." -ForegroundColor Cyan
-            az acr build -r $Registry -t "${AppName}:$Tag" .
+            az acr build -r $Registry -t "${AppName}:$Tag" -f ground-segment/Dockerfile .
         } else {
             Write-Host "==> Building linux/amd64 image locally via Docker ($fullImage)..." -ForegroundColor Cyan
-            docker build --platform linux/amd64 --tag $fullImage .
+            docker build --platform linux/amd64 -f ground-segment/Dockerfile --tag $fullImage .
             if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
 
             Write-Host "==> Logging into ACR & pushing image..." -ForegroundColor Cyan
