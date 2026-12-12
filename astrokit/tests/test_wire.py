@@ -45,6 +45,33 @@ def test_actions_and_keys():
     assert wire.check_idempotency_key("  ") and wire.check_idempotency_key("k" * 65)
 
 
+def test_draw_credit_blocked_unless_env_allows():
+    import logging
+    seen = []
+    h = logging.Handler(); h.emit = lambda r: seen.append(r.getMessage())
+    wire.log.addHandler(h)
+    old = os.environ.pop(wire.ALLOW_CREDIT_ENV, None)
+    batch = [{"kind": "spot_trade"}, {"kind": "draw_credit", "amount": 5e5}]
+    try:
+        for off in (None, "0", "true"):          # only the exact value 1 allows
+            if off is not None:
+                os.environ[wire.ALLOW_CREDIT_ENV] = off
+            assert any("draw_credit is blocked" in p
+                       for p in wire.validate_actions(batch))
+        assert "BLOCKED draw_credit from" in seen[-1] and "500000" in seen[-1]
+        assert "test_draw_credit" in seen[-1]    # names who tried
+        os.environ[wire.ALLOW_CREDIT_ENV] = "1"
+        assert wire.validate_actions(batch) == []
+        assert "ALLOWED draw_credit" in seen[-1]
+        os.environ.pop(wire.ALLOW_CREDIT_ENV)
+        assert wire.validate_actions([{"kind": "repay_credit", "amount": 1}]) == []
+    finally:
+        wire.log.removeHandler(h)
+        os.environ.pop(wire.ALLOW_CREDIT_ENV, None)
+        if old is not None:
+            os.environ[wire.ALLOW_CREDIT_ENV] = old
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

@@ -53,6 +53,8 @@ def make_config() -> Config:
     if not url or not token:
         sys.exit("Set SR_API_URL and SR_API_TOKEN first.")
     DATA.mkdir(parents=True, exist_ok=True)
+    # a URL pasted from chat can arrive as a markdown link "[https://x](https://x)" or "<https://x>"
+    url = url.strip().lstrip("[<").split("]")[0].split(">")[0].rstrip("/")
     if "://" not in url:
         url = "https://" + url
     return Config.from_env(base_url=url, token=token, db_path=str(DATA / "stream.db"),

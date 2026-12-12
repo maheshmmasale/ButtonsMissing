@@ -13,7 +13,9 @@ no I/O, standard library only.
 import contextlib
 import hashlib
 import logging
+import os
 import re
+import sys
 import urllib.parse
 
 log = logging.getLogger("astrokit.wire")
@@ -293,6 +295,26 @@ MAX_LAUNCH_TRANSIT_PER_TICK = 4
 # ASSUMED: the server does not document a max idempotency_key length
 IDEMPOTENCY_KEY_MAX_LEN = 64
 _KEY_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
+# Credit never raises NEV (debt is subtracted) and costs a 2% fee plus
+# interest, so draw_credit is refused unless a human opts in.
+ALLOW_CREDIT_ENV = "SPACERACE_ALLOW_CREDIT"
+
+
+def credit_allowed():
+    return os.environ.get(ALLOW_CREDIT_ENV, "").strip() == "1"
+
+
+def _submitter():
+    """module.function of the first caller outside this module, for the log."""
+    f = sys._getframe(1)
+    while f and f.f_globals.get("__name__") == __name__:
+        f = f.f_back
+    while f and f.f_code.co_name in ("validate_actions", "submit_actions",
+                                     "post_actions", "submit"):
+        f = f.f_back or f
+        if f.f_back is None:
+            break
+    return "%s.%s" % (f.f_globals.get("__name__"), f.f_code.co_name) if f else "?"
 
 
 def validate_actions(actions, max_actions=MAX_ACTIONS_PER_BATCH,
@@ -313,6 +335,17 @@ def validate_actions(actions, max_actions=MAX_ACTIONS_PER_BATCH,
     if n_launch > max_launch_transit:
         problems.append("%d launch_transit > %d per tick"
                         % (n_launch, max_launch_transit))
+    draws = [a for a in actions if isinstance(a, dict)
+             and a.get("kind") == "draw_credit"]
+    if draws and not credit_allowed():
+        log.warning("BLOCKED draw_credit from %s (pid %d): %r; set %s=1 to "
+                    "allow", _submitter(), os.getpid(), draws,
+                    ALLOW_CREDIT_ENV)
+        problems.append("draw_credit is blocked (set %s=1 to allow)"
+                        % ALLOW_CREDIT_ENV)
+    elif draws:
+        log.warning("ALLOWED draw_credit from %s (pid %d): %r", _submitter(),
+                    os.getpid(), draws)
     return problems
 
 
