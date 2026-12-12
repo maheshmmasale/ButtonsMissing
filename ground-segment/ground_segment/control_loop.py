@@ -9,7 +9,9 @@ from typing import Any
 from .client import SpaceRaceAPIError, SpaceRaceClient
 from .config import Settings
 from .db import GroundStore
+from .gate import ActionGate, DirectGate
 from .log import log_event
+from .missions import MissionEngine
 
 
 @dataclass
@@ -30,11 +32,16 @@ class ControlLoop:
         store: GroundStore,
         client: SpaceRaceClient,
         runtime: ControlLoopRuntimeState | None = None,
+        gate: ActionGate | None = None,
+        missions: MissionEngine | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.client = client
         self.runtime = runtime or ControlLoopRuntimeState()
+        # The ONLY path that sends actions to the sim; #6's single-writer gate wraps this.
+        self.gate: ActionGate = gate or DirectGate(client)
+        self.missions = missions or MissionEngine(store)
 
     @staticmethod
     def is_directive_ready(directive: dict[str, Any], telemetry: dict[str, Any] | None) -> tuple[bool, str]:
@@ -73,6 +80,11 @@ class ControlLoop:
 
     async def step_once(self) -> int:
         self.runtime.iterations += 1
+        try:
+            self.missions.step_all()  # verified packets -> enqueue the next directive
+        except Exception as exc:
+            self.runtime.last_error = f"missions: {exc}"
+            log_event("control_loop", "mission_engine_error", level="error", error=str(exc))
         pending = self.store.list_directives(status="PENDING", limit=50)
         if not pending:
             self.runtime.held_batches_last_tick = 0
@@ -92,7 +104,7 @@ class ControlLoop:
                 continue
 
             try:
-                res = await self.client.submit_actions(
+                res = await self.gate.submit(
                     idempotency_key=idem_key,
                     actions=directive["actions"],
                 )
@@ -159,6 +171,7 @@ class ControlLoop:
             return
 
         self.runtime.active = True
+        self.missions.resume()  # restart log: where each unfinished mission continues from
         while stop_event is None or not stop_event.is_set():
             try:
                 await self.step_once()

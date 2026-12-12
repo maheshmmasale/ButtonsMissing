@@ -80,3 +80,22 @@ az account show
 | `GET /query/assays` | `X-Internal-Key` | Node survey discoveries |
 | `GET /query/receipts` | `X-Internal-Key` | Executed `action_receipt` history |
 | `POST /directives` | `X-Internal-Key` | Enqueue idempotent action batch (supports `min_tick`, `require_weather`, `require_assembly_id` + `require_link_tier`) |
+
+
+## Durable missions (issue #7)
+
+`ground_segment/missions.py` runs missions (pad build -> fueling -> launch -> arrival -> deploy, or any step list) as
+DB-persisted state machines. Create one with `POST /missions {"mission_id", "spec"}` (see `standard_mission()`); the 1 s control
+loop advances it. State lives in new tables `missions`, `mission_verifications`, `mission_log`, so a restarted process resumes
+at the last verified step (`mission_resumed` log line shows the resume point) and re-sends nothing new: directive keys are
+deterministic and the server dedups.
+
+A step advances only on verified stream packets. **Receipt matching rule** (receipts carry no idempotency key): a receipt verifies
+a step iff it is after the step's stream baseline, the directive is SUBMITTED, its `idempotency_key` equals ours if present else
+the step's `receipt.contains` strings (default: an id/node/spaceport value of the step's actions) appear in `summary`+`created_id`,
+and no other step already owns that packet. `flight_playback` / `assay_discovery` / `event` evidence uses the same baseline and
+one-packet-one-step rule. A receipt with `ok=false` retries under a new key up to `max_attempts`; any timeout, rejected directive
+or failed evidence BLOCKS the mission (never auto-resent: an unknown outcome could duplicate the order); `POST /missions/{id}/unblock` resumes.
+
+Only `gate.py`'s `ActionGate` sends actions to the sim (`DirectGate` by default), so the single-writer gate (#6) can wrap it.
+`astrokit/ground_segment` (sync ingestor/daemon) is now a dev/offline library and CLI; deploy only this service.

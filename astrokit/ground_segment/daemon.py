@@ -59,20 +59,9 @@ def default_receipt_match(dispatch, receipt):
     or action index): exact key match if the server ever includes
     idempotency_key; otherwise any *_id / *_node / spaceport value of the
     dispatched actions appearing in the receipt summary or created_id."""
-    key = receipt.get("idempotency_key")
-    if key is not None:
-        return key == dispatch["idempotency_key"]
-    actions = json.loads(dispatch["actions_json"])
-    text = "%s %s" % (receipt.get("summary") or "",
-                      receipt.get("created_id") or "")
-    for a in actions:
-        for k, v in a.items():
-            if isinstance(v, str) and v and (k.endswith("_id") or
-                                             k.endswith("_node") or
-                                             k.endswith("spaceport")):
-                if v in text:
-                    return True
-    return False
+    return wire.receipt_matches_actions(
+        dispatch["idempotency_key"], json.loads(dispatch["actions_json"]),
+        receipt)
 
 
 @dataclasses.dataclass

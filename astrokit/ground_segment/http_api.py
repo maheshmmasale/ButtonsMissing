@@ -34,6 +34,7 @@ LINT_VM_PATH = os.path.join(PACKAGE_ROOT, "tools", "lint_vm.py")
 FLIGHT_PHASES = ("ascent", "booster_landing", "powered_descent",
                  "atmospheric_reentry", "orbital_docking")
 FLIGHT_STAND_FEE_USD = 2000
+ACTIONS_PATH = "/v1/company/actions"
 
 
 class ApiError(Exception):
@@ -149,6 +150,12 @@ class SpaceRaceAPI:
         defaults to True for GET and False otherwise."""
         if retry is None:
             retry = method == "GET"
+        if method == "POST" and path.split("?", 1)[0].rstrip("/") == ACTIONS_PATH \
+                and not self.config.allow_legacy_writer:
+            raise PreflightError(
+                "refusing live POST %s: ground-segment's ActionGate is the "
+                "only writer; set SPACERACE_ALLOW_LEGACY_WRITER=1 to opt in"
+                % ACTIONS_PATH)
         if is_full_state_request(path, query):
             self.full_state_budget.charge(path)
             retry = False   # a retried 5xx may be billed twice
