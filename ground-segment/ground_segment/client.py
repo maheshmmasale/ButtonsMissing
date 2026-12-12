@@ -74,10 +74,9 @@ class SpaceRaceClient:
                     params=self._with_gate_params(params),
                     json=json_body,
                 )
-                if resp.status_code == 429 or resp.status_code >= 502:
-                    if attempt + 1 < max_attempts:
-                        retry_after = float(resp.headers.get("Retry-After") or 0.0)
-                        delay = max(retry_after, RETRY_DELAYS_S[attempt])
+                if wire.is_retryable_status(resp.status_code):
+                    delay = wire.retry_delay(attempt, resp.headers.get("Retry-After")) if allow_retry else None
+                    if delay is not None:
                         log_event(
                             "http_client",
                             "retrying_http",
@@ -94,7 +93,7 @@ class SpaceRaceClient:
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 if attempt + 1 < max_attempts:
-                    delay = RETRY_DELAYS_S[attempt]
+                    delay = wire.retry_delay(attempt) or 0.0
                     log_event(
                         "http_client",
                         "retrying_transport",
