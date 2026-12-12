@@ -643,3 +643,25 @@ def test_swarm_drops_a_stockpile_dump_in_the_endgame(world):
     w2 = worker(world, live=False, expires_tick=20_000, spec=dump)
     assert step(w2, now=100)["result"] == "wait"
     w2.model.choose.assert_not_called()
+
+
+def test_human_approved_spend_counts_against_its_envelope(world, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ground_segment.approvals import routes
+
+    monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
+    monkeypatch.setenv("SWARM_WRITE_KEY", "test-only")
+    monkeypatch.setenv("SWARM_MODE", "live")
+    w = worker(world)
+    assert step(w)["result"] == "proposed" and econ_spent_any(world) == {}
+    app = FastAPI()
+    routes(app, world, w.engine)
+    app.state.writer = SimpleNamespace(valid=lambda: True)
+    c = TestClient(app)
+    c.headers.update({"X-Swarm-Write-Key": "test-only", "X-Approver": "ops"})
+    assert c.post("/swarm/approve/" + candidate().mid).status_code == 200
+    assert econ_spent_any(world) == {"launch": 60}
