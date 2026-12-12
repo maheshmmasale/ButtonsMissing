@@ -116,6 +116,69 @@ def test_leak_cryo_sel_seu_flare():
     assert step(tel(flare_active=True, solar_gen_kw=400.0), {})["duty_cycle"] == FLOOR
 
 
+def test_high_heat_replay_no_bang_bang_and_peak_bounded():
+    """Stand v1 failure: duty cycled 0.1 <-> 1.0 and the bus swung 300 <-> 400 K. Plant model fitted
+    to that trace: next-tick bus = 290 + 100 * duty (one-tick lag), starting hot at 358 K."""
+    mem, bus, peaks, duties = {}, 358.0, [], []
+    for i in range(72):
+        t = tel(bus_temp_k=bus, solar_gen_kw=400.0, battery_kwh=850.0, battery_cap_kwh=850.0, battery_pct=1.0)
+        d = step(t, mem)["duty_cycle"]
+        duties.append(d)
+        bus = 290.0 + 100.0 * d
+        peaks.append(bus)
+    assert max(peaks[1:]) <= 350.0, max(peaks[1:])
+    assert sum(1 for b in peaks if b > 395.0) == 0
+    tail = duties[20:]
+    assert max(tail) - min(tail) < 0.1, (min(tail), max(tail))     # settled, not cycling
+    assert 0.2 < tail[-1] < 0.6                                   # revenue not thrown away
+
+
+def test_lunar_night_replay_battery_never_zero_and_heater_first():
+    """Stand v1 failure: 850 kWh gone in 12 ticks at duty 0.1 (87 kWh/tick), then freeze. A 63-tick
+    night must be budgeted: draw = base + duty*span fits the battery to the end, heater has priority."""
+    base, full, cap = 0.4, 100.0, 850.0                       # draw 10.1 kW at duty 0.1 = the stand's 87 kWh/tick
+    for ttl_known in (True, False):
+        mem, batt, bus, duties, heat = {}, cap, 269.0, [], []
+        for i in range(72):
+            night = 4 <= i < 67
+            ttl = float(67 - i) if (ttl_known and night) else (-1.0 if not ttl_known else 0.0)
+            t = tel(bus_temp_k=bus, solar_gen_kw=0.0 if night else 150.0, battery_kwh=batt, battery_cap_kwh=cap,
+                    battery_pct=batt / cap, base_draw_kw=base, full_duty_draw_kw=full,
+                    ticks_to_lighting_change=ttl)
+            c = step(t, mem)
+            assert c["duty_cycle"] > 0.0 and c["evade_conjunction"] is True
+            duties.append(c["duty_cycle"])
+            heat.append(c["heater_kw"])
+            draw = base + c["duty_cycle"] * (full - base) + c["heater_kw"]
+            gen = 0.0 if night else 150.0
+            batt = min(cap, max(0.0, batt + (gen - draw) * TICK_H))
+            bus = 245.0 if c["heater_kw"] > 0.0 else max(230.0, bus - 0.5)    # crude: heat held while heated
+            if night and i > 8:
+                assert batt > 0.0, (ttl_known, i, batt)
+        assert batt > 0.0
+        assert max(duties[10:60]) < 0.1, max(duties[10:60])         # deep night: far below the v1 duty 0.1
+        assert min(duties) >= 0.005
+    # heater priority: when cold in deep night the heater takes budget before the duty does
+    mem = {"n_dark": 9}
+    c = step(tel(bus_temp_k=225.0, solar_gen_kw=0.0, battery_kwh=400.0, battery_cap_kwh=850.0, battery_pct=0.47,
+                 base_draw_kw=0.4, full_duty_draw_kw=100.0, ticks_to_lighting_change=40.0), mem)
+    assert c["heater_kw"] > 0.0 and c["coolant_loop"] == "stowed" and c["duty_cycle"] >= 0.005
+
+
+def test_dual_power_beaming_kit_runs_flat_out_and_keeps_floor_in_the_dark():
+    """Ryan's final payload: frame + 2 solar_power_transmitters (2 x 420 kW gen, 2 x 12 kW draw)."""
+    spec = dict(base_draw_kw=4.0, full_duty_draw_kw=28.0, battery_cap_kwh=200.0)
+    mem, ds = {}, []
+    for i in range(12):
+        dark = 5 <= i < 7
+        t = tel(bus_temp_k=310.0, solar_gen_kw=0.0 if dark else 840.0, battery_kwh=150.0, battery_pct=0.75,
+                **spec)
+        c = step(t, mem)
+        ds.append(c["duty_cycle"])
+        assert c["evade_conjunction"] is True
+    assert ds[0] == 1.0 and min(ds) > 0.0 and min(ds[:6]) >= FLOOR   # deep-night mode may go below the floor, never 0
+
+
 def _ops(t):
     fn = step.__code__.co_filename
     n = [0]
