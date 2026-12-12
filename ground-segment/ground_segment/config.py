@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from astrokit import wire
 
@@ -30,9 +30,13 @@ class Settings:
     internal_api_key: str
     anthropic_api_key: str
     durable_api_key: str
-    # Hard cap on metered full-state pulls (GET /v1/company/state) per process.
-    # 1 free per 32 ticks, then $2.5k-$25k DSN overage each (/docs/protocol).
-    max_full_state_calls: int = wire.DEFAULT_MAX_FULL_STATE_CALLS
+    # Metered state pulls (/docs/protocol 3): per-window allowance persisted in
+    # the ledger DB (Postgres in Azure, SQLite locally) and shared by every
+    # process; fails closed. See astrokit/astrokit/wire.py.
+    dsn_policy: wire.DsnPolicy = field(default_factory=wire.DsnPolicy)
+    # SQLite only: "" -> db_path. Point astrokit's SPACERACE_DSN_BUDGET_DB at
+    # the same file to share one budget.
+    dsn_budget_db: str = ""
 
     @property
     def ws_base_url(self) -> str:
@@ -65,5 +69,6 @@ def load_settings() -> Settings:
         internal_api_key=_clean(os.getenv("INTERNAL_API_KEY")),
         anthropic_api_key=_clean(os.getenv("ANTHROPIC_API_KEY")),
         durable_api_key=_clean(os.getenv("DURABLE_API_KEY")),
-        max_full_state_calls=wire.parse_max_full_state_calls(_clean(os.getenv(wire.FULL_STATE_ENV))),
+        dsn_policy=wire.DsnPolicy.from_env({k: _clean(v) for k, v in os.environ.items()}),
+        dsn_budget_db=_clean(os.getenv("SPACERACE_DSN_BUDGET_DB")),
     )

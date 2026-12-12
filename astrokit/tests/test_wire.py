@@ -20,27 +20,6 @@ def test_full_state_detection_incl_embedded_query():
     assert not f("/v1/company/whoami")
 
 
-def test_budget_and_env_parsing():
-    b = wire.FullStateBudget(1)
-    b.charge("/v1/company/state")
-    try:
-        b.charge("/v1/company/state")
-    except wire.StateBudgetExceeded:
-        pass
-    else:
-        raise AssertionError("not refused")
-    assert b.used == 1
-    assert wire.parse_max_full_state_calls(None) == 1
-    assert wire.parse_max_full_state_calls(" 3 ") == 3
-    for bad in ("x", "-1"):
-        try:
-            wire.parse_max_full_state_calls(bad)
-        except ValueError as exc:
-            assert wire.FULL_STATE_ENV in str(exc)
-        else:
-            raise AssertionError(bad)
-
-
 def test_retry_delay_and_limits():
     assert wire.retry_delay(0) == 0.35 and wire.retry_delay(3) is None
     assert wire.retry_delay(0, "2") == 2.0 and wire.retry_delay(1, "junk") == 0.8

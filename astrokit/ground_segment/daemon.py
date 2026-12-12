@@ -108,6 +108,9 @@ class Daemon:
         self.sleep = sleep or time.sleep
         self.receipt_timeout_ticks = receipt_timeout_ticks
         self.last_tick = None
+        if getattr(self.api, "tick_fn", 1) is None:
+            self.api.tick_fn = lambda: self.store.latest_tick(
+                self.store.cursor()[0])
         self.matchers = {}            # idempotency_key -> fn
         self.stop_requested = False
 

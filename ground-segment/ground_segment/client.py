@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from astrokit import wire
 from astrokit.wire import (FULL_STATE_PATH, RETRY_DELAYS_S,  # noqa: F401
-                           StateBudgetExceeded, is_full_state_request)
+                           BudgetUnavailable, StateBudgetExceeded, is_full_state_request)
 
 from .config import Settings
+from .dsn_budget import make_budget
 from .log import log_event
 
 
@@ -26,14 +27,21 @@ class SpaceRaceAPIError(RuntimeError):
 class SpaceRaceClient:
     """Async Space Race HTTP client adhering to Wire Protocol Section 2 retry rules."""
 
-    def __init__(self, settings: Settings, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: httpx.AsyncClient | None = None,
+        budget: wire.DsnBudget | None = None,
+        tick_fn: Callable[[], int | None] | None = None,
+    ) -> None:
         self.settings = settings
+        self.tick_fn = tick_fn  # newest stream tick (e.g. from the ledger cursor)
+        self._budget = budget
         headers = {
             "Authorization": f"Bearer {settings.spacerace_api_token}",
             "Accept-Encoding": "gzip",
             "X-Spacerace-Source": "daemon",
         }
-        self.full_state_budget = wire.FullStateBudget(settings.max_full_state_calls)
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             base_url=settings.spacerace_api_url,
@@ -60,8 +68,9 @@ class SpaceRaceClient:
         json_body: dict[str, Any] | None = None,
         allow_retry: bool = True,
     ) -> dict[str, Any]:
-        if is_full_state_request(path, params):
-            self.full_state_budget.charge(path)
+        kind = wire.metered_kind(path, params)
+        if kind is not None:
+            await self._charge(kind, path)
             allow_retry = False  # a retried 5xx may be billed twice
         max_attempts = (len(RETRY_DELAYS_S) + 1) if allow_retry else 1
         last_exc: Exception | None = None
@@ -109,12 +118,32 @@ class SpaceRaceClient:
         assert last_exc is not None
         raise last_exc
 
-    @property
-    def full_state_calls(self) -> int:
-        return self.full_state_budget.used
+    def _get_budget(self) -> wire.DsnBudget:
+        if self._budget is None:
+            self._budget = make_budget(self.settings, lambda: self.tick_fn() if self.tick_fn else None)
+        return self._budget
+
+    async def _charge(self, kind: str, path: str) -> None:
+        """Charge the shared per-window allowance BEFORE sending; fail closed. DB calls run off-loop."""
+        try:
+            budget = await asyncio.to_thread(self._get_budget)
+        except Exception as exc:  # DB unreachable / not configured
+            raise BudgetUnavailable(f"DSN budget DB unavailable: {exc}") from exc
+        await asyncio.to_thread(budget.charge, kind, path)
+
+    async def _observe_tick(self, resp: dict[str, Any]) -> dict[str, Any]:
+        """Remember the server tick from a $0 reply so the first metered pull has a clock (best effort)."""
+        tick = resp.get("tick") if isinstance(resp, dict) else None
+        if tick is not None:
+            try:
+                budget = await asyncio.to_thread(self._get_budget)
+                await asyncio.to_thread(budget.observe_tick, tick)
+            except Exception as exc:
+                log_event("http_client", "tick_not_recorded", level="warning", error=str(exc))
+        return resp
 
     async def get_whoami(self) -> dict[str, Any]:
-        return await self._request_safe("GET", "/v1/company/whoami", allow_retry=True)
+        return await self._observe_tick(await self._request_safe("GET", "/v1/company/whoami", allow_retry=True))
 
     async def get_catalog(self) -> dict[str, Any]:
         return await self._request_safe("GET", "/v1/catalog", allow_retry=True)

@@ -18,7 +18,7 @@ from .log import log_event
 async def run_supervisor() -> None:
     settings = load_settings()
     store = GroundStore(database_url=settings.database_url, db_path=settings.db_path)
-    client = SpaceRaceClient(settings=settings)
+    client = SpaceRaceClient(settings=settings, tick_fn=lambda: int(store.get_cursor()["last_tick"] or 0))
 
     ingestor_state = IngestorRuntimeState()
     control_state = ControlLoopRuntimeState()
