@@ -107,7 +107,7 @@ Only `gate.py`'s `ActionGate` sends actions to the sim (`DirectGate` by default)
 
 ### Strategy worker (issue 6)
 
-The existing supervisor reads SWARM_MODE. Default off. Shadow ranks proposals and records decisions without creating swarm missions. Live can create a one-step mission. The existing control loop still processes other team directives in all modes. Do not launch a second supervisor on the shared ledger for a shadow test.
+The existing supervisor reads SWARM_MODE. Default off. Shadow ranks proposals and records decisions without creating swarm missions. Live accepts reviewed static proposals only. Generated specialist proposals are shadow-only. The existing control loop still processes other team directives in all modes. Do not launch a second supervisor on the shared ledger for a shadow test.
 
 For an offline replay from ground-segment with the existing requirements installed, run
 ```sh
@@ -120,7 +120,7 @@ For eventual shadow use, set ANTHROPIC_API_KEY and SWARM_CONFIG to the path of a
 - `rates` — four verified USD prices per million tokens in order of ordinary input, output, five-minute cache writes, cache reads. No assumed prices.
 - `cap_usd` — worker lifetime allowance in this ledger. `external_usd` — known Claude spend outside this worker, refreshed by the operator. Both limits apply. Unknown charges retain the estimate. Alerts are log events at 50% and 80% of the shared $500. An external account cap remains necessary.
 - `static_specs` — stable public strategy rules for the cached prompt. Keep changing telemetry out. Check the provider's actual cache_read_input_tokens. Zero reads do not demonstrate a hit.
-- `proposals` — up to 16 reviewed entries. See Proposal in ground_segment/orchestrator.py and candidate() in tests/test_orchestrator.py. Use a unique id, epoch, trigger, expires_tick, maximum simulated cost in max_cost_usd, optional revenue_usd, and a MissionEngine spec with one step and no automatic retry under a new key. Bind crash and rfp to source_seq. Trusted operators supply the actual commands and price bounds. Reload on configuration changes. The model chooses an ID or WAIT.
+- `proposals` — up to 16 reviewed entries. See Proposal in ground_segment/orchestrator.py and candidate() in tests/test_orchestrator.py. Use a unique id, epoch, trigger, expires_tick, maximum simulated cost in max_cost_usd, optional revenue_usd, and a MissionEngine spec with up to 12 action steps and no automatic retry under a new key. Bind crash and fault to source_seq, and rfp to snapshot_tick and the offered contract ID. Trusted operators supply the actual commands and price bounds. Reload on configuration changes. The model chooses an ID or WAIT.
 
 To pause new action batches and strategy calls, run the following from ground-segment with the same ledger settings as the supervisor. Check the reported flag. Existing in-flight requests cannot be recalled. Recording continues. Use resume only after checking outstanding orders.
 ```sh
@@ -207,6 +207,14 @@ python -m ground_segment.audit tail -n 20
 
 ### Standalone Azure shadow worker (#73, #74)
 
-Run one replica of the ground-segment image with command `python3 -m ground_segment.shadow`, ingress disabled, SWARM_MODE=shadow, DATABASE_URL, ANTHROPIC_API_KEY and SWARM_CONFIG_JSON (same schema as SWARM_CONFIG above). Use only the team secret. Omit all simulator credentials. Set the runtime cap, token rates and external spend reserve in the configuration. The worker rejects a simulator token and never starts the action loop. Automatic specialist proposals are restricted to shadow review.
+Run one replica of the ground-segment image with command `python3 -m ground_segment.shadow`, HTTPS ingress on port 8080 for the optional redacted dashboard, SWARM_MODE=shadow, DATABASE_URL, ANTHROPIC_API_KEY and SWARM_CONFIG_JSON (same schema as SWARM_CONFIG above). Use only the team secret. Omit all simulator credentials. Set the runtime cap, token rates and external spend reserve in the configuration. The worker rejects a simulator token and never starts the action loop. Automatic specialist proposals are restricted to shadow review.
 
 The worker reads public recorder tables through non-updatable views and keeps decisions, budget counters and audit entries in the swarm_shadow schema. It takes a PostgreSQL advisory lock to prevent duplicate observers. Inspect Azure logs for shadow ready, swarm usage, and swarm decision. An idle WAIT without usage is not evidence of a Claude call. Stop the separate app to halt shadow spending without interrupting the recorder.
+
+### Shadow evidence and proposal boundaries
+
+The standalone observer serves a redacted, read-only /status page. GET /swarm?limit=10 requires X-Internal-Key and returns at most 50 decisions. No simulator credentials, action routes or launch authority belong on this service. The worker pause and spending figures are scoped to its own schema.
+
+The bidder requires a delivery_quotes entry in the specialist configuration keyed by the exact RFP ID. Each quote must carry epoch, qualified=true, cost_usd and completion_tick within the delivery window. Only fresh open reverse auctions can generate an offer. Quotes are operator assessments. Never infer qualification from the existence of an auction.
+
+The planner uses orbit_mission.fuel_plan, with a separate receipt per purchase and refuel. A flight_qualified record must include the current epoch, matching assembly_id, program, set_at_seq, bound, site_qualified and site_bound. Adding a kit_id also requires payload_qualified. A flight playback must confirm success before kit deployment. For in-orbit transfer review, swarm_directive.transfer must specify simultaneous Earth-centered position and velocity vectors in km and km/s, matching origin, destination and assembly_id, an exact integer departure_tick, epoch, qualified, candidate hours, available_km_s and max_cost_usd. No flight state is inferred from a missing record.
