@@ -31,20 +31,11 @@ from typing import Any
 
 from astrokit.azimuth import corridor_azimuth
 
-from .orchestrator import Proposal
+from .orchestrator import FAILED, Proposal
 
 ID_OK = re.compile(r"^[a-zA-Z0-9_-]{1,36}$")
 SHELL_INC = {"leo_equatorial": 2.5, "leo_freeflyer": 28.5, "leo_return": 51.64}
 SHELL_ALT_KM = {"leo_equatorial": 400.0, "leo_freeflyer": 560.0, "leo_return": 400.0}
-FAILED = (
-    "crash",
-    "crashed",
-    "failed",
-    "rud",
-    "failed_orbit",
-    "script_error",
-    "vm_error",
-)
 
 
 def pid(*parts: str) -> str:
@@ -325,6 +316,13 @@ class SpecialistPool:
             if s.name not in enabled:
                 continue
             by_name[s.name] = s.propose(w)
+            if isinstance(s, FDIR) and events.get("fault"):
+                by_name[s.name] = [
+                    p.model_copy(
+                        update={"trigger": "fault", "source_seq": events["fault"][-1]}
+                    )
+                    for p in by_name[s.name]
+                ]
             if isinstance(s, FlightEngineer):
                 grounded = s.grounded(w)
         props, vetoed = [], []

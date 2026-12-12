@@ -132,7 +132,7 @@ def test_shadow_and_restart(world):
 @pytest.mark.parametrize(
     "kind,data,event",
     [
-        ("event", {"category": "rfp_opened"}, "rfp"),
+        ("event", {"category": "subsystem_fault"}, "fault"),
         (
             "flight_playback",
             {
@@ -143,7 +143,7 @@ def test_shadow_and_restart(world):
             },
             "crash",
         ),
-        ("event", {"category": "milestone"}, "milestone"),
+        ("event", {"category": "launch", "severity": "milestone"}, "milestone"),
     ],
 )
 def test_event_once(world, kind, data, event):
@@ -157,10 +157,8 @@ def test_event_once(world, kind, data, event):
 def test_expiry_and_cash(world):
     assert step(worker(world, max_cost_usd=101))["result"] == "wait"
     assert step(worker(world, expires_tick=0), 62)["result"] == "wait"
-    packet(world, 2, "event", category="rfp")
-    assert (
-        step(worker(world, trigger="rfp", source_seq=2, revenue_usd=60), 63)["result"]
-        == "wait"
+    assert not candidate(trigger="rfp", revenue_usd=60).eligible(
+        {"tick": 1, "cash": 100}, {"rfp": {}}, 1
     )
 
 
@@ -278,13 +276,13 @@ def test_provider(world, mode, capsys):
 
 
 def test_event_survives_provider_failure(world):
-    assert step(worker(world, trigger="rfp", source_seq=2))["result"] == "wait"
-    packet(world, 2, "event", category="rfp")
-    w = worker(world, trigger="rfp", source_seq=2)
+    assert step(worker(world, trigger="fault", source_seq=2))["result"] == "wait"
+    packet(world, 2, "event", category="impact")
+    w = worker(world, trigger="fault", source_seq=2)
     w.model.choose.side_effect = httpx.ReadTimeout("unknown")
     with pytest.raises(httpx.ReadTimeout):
         step(w, 2)
-    assert step(worker(world, trigger="rfp", source_seq=2), 3)["result"] == "enqueued"
+    assert step(worker(world, trigger="fault", source_seq=2), 3)["result"] == "enqueued"
 
 
 def test_unresolved_order_prevents_new_spending(world):
@@ -367,11 +365,11 @@ def test_reviewed_economy_bid_through_swarm(world):
         "rfp_id": rfp["id"],
         "ask_payout": bid["ask_payout"],
     }
-    packet(world, 2, "event", category="rfp_opened", rfp_id=rfp["id"])
+    world.record_market(1, "rfps", {"tick": 1, "rfps": [dict(rfp, bid_count=0)]})
     w = worker(
         world,
         trigger="rfp",
-        source_seq=2,
+        snapshot_tick=1,
         max_cost_usd=int(bid["cost"]),
         revenue_usd=int(bid["ask_payout"]),
         expires_tick=rfp["bid_deadline_tick"] - 1,
@@ -388,3 +386,24 @@ def test_reviewed_economy_bid_through_swarm(world):
     assert asyncio.run(loop.step_once()) == 0
     assert w.engine.get_mission(candidate().mid)["status"] == "DONE"
     assert gate.submit.await_count == 1
+
+
+def test_recorded_signals():
+    from pathlib import Path
+
+    from ground_segment.orchestrator import signals
+
+    rows = json.loads(
+        (Path(__file__).parent / "data/recorded_signals.json").read_text()
+    )
+    triggers = signals(
+        [
+            {"seq": seq, "kind": kind, "payload_json": json.dumps(d)}
+            for seq, kind, d in rows
+        ]
+    )
+    assert len(triggers["fault"]) == 32
+    assert len(triggers["milestone"]) == 3
+    assert not signals(
+        [{"seq": 9, "kind": "event", "payload_json": '{"category":"rfp_opened"}'}]
+    )

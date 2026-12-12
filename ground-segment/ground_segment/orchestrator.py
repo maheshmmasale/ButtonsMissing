@@ -35,12 +35,13 @@ class Proposal(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,36}$")
-    trigger: Literal["crash", "rfp", "milestone", "heartbeat"]
+    trigger: Literal["crash", "rfp", "milestone", "heartbeat", "market", "fault"]
     epoch: int
     expires_tick: int
     max_cost_usd: int = Field(ge=0)
     revenue_usd: int = Field(default=0, ge=0)
     source_seq: int | None = Field(default=None, gt=0)
+    snapshot_tick: int | None = None
     spec: dict
 
     @property
@@ -55,7 +56,7 @@ class Proposal(BaseModel):
         ):
             return False
         if (
-            self.trigger in ("rfp", "crash")
+            self.trigger in ("fault", "crash")
             and self.source_seq not in triggers[self.trigger]
         ):
             return False
@@ -66,6 +67,15 @@ class Proposal(BaseModel):
         step = self.spec["steps"][0]
         if not step.get("actions") or step.get("max_attempts", 1) != 1:
             return False
+        if self.trigger == "rfp":
+            actions = step["actions"]
+            if (
+                len(actions) != 1
+                or actions[0].get("kind") != "submit_rfp_bid"
+                or self.snapshot_tick is None
+                or triggers["rfp"].get(actions[0].get("rfp_id")) != self.snapshot_tick
+            ):
+                return False
         try:
             check_funds(pulse, self.max_cost_usd)
         except ValueError:
@@ -157,22 +167,53 @@ class Claude:
         return Decision.model_validate_json(text)
 
 
+FAILED = (
+    "crash",
+    "crashed",
+    "failed",
+    "rud",
+    "failed_orbit",
+    "script_error",
+    "vm_error",
+)
+
+
+EVENTS = {
+    "impact": "fault",
+    "subsystem_fault": "fault",
+    "fault": "fault",
+    "thermal_runaway": "fault",
+    "rud": "fault",
+    "settlement": "milestone",
+    "logistics": "milestone",
+    "rfp_award": "milestone",
+}
+
+
 def signals(rows):
     found = {}
     for row in rows:
         data = json.loads(row["payload_json"])
-        if row["kind"] == "flight_playback" and data.get("outcome") in (
-            "crash",
-            "crashed",
-            "failed",
-        ):
-            found.setdefault("crash", []).append(row["seq"])
-        if row["kind"] == "event":
+
+        def add(name, row=row):
+            found.setdefault(name, []).append(row["seq"])
+
+        if row["kind"] == "flight_playback":
+            outcome = str(data.get("outcome", "")).lower()
+            if outcome in FAILED:
+                add("crash")
+                add("fault")
+            elif outcome == "success":
+                add("milestone")
+        elif row["kind"] == "event":
             category = str(data.get("category", "")).lower()
-            if category in ("rfp", "rfp_opened", "new_rfp"):
-                found.setdefault("rfp", []).append(row["seq"])
-            if category == "milestone":
-                found.setdefault("milestone", []).append(row["seq"])
+            signal = EVENTS.get(category)
+            if signal:
+                add(signal)
+            elif data.get("severity") == "milestone":
+                add("milestone")
+            if category == "rud":
+                add("crash")
     return found
 
 
@@ -227,8 +268,12 @@ class Orchestrator:
         except (TypeError, KeyError, ValueError, ArithmeticError):
             market = {}
         opportunities = [r["id"] for r in market.get("rfps", {}).get("facts", [])]
-        if set(opportunities) - set(state.get("open_rfps", [])):
-            events["market"] = []
+        previous_ids = state.get("open_rfps", [])
+        new_ids = set(opportunities) - set(state.get("open_rfps", []))
+        if new_ids:
+            snapshot = market["rfps"]["tick"]
+            events["market"] = [snapshot]
+            events["rfp"] = {rid: snapshot for rid in new_ids}
         if "rfps" in market:
             state["open_rfps"] = opportunities
         done = db._fetchone("SELECT COUNT(*) AS n FROM missions WHERE status='DONE'")[
@@ -241,10 +286,12 @@ class Orchestrator:
         if rows:
             state["seq"] = rows[-1]["seq"]
         if not events:
-            if rows:
+            if rows or opportunities != previous_ids:
                 db.set_cache("swarm_cursor", state)
             return
-        state.update(done=done, next=now + HEARTBEAT)
+        state["done"] = done
+        if "heartbeat" in events:
+            state["next"] = now + HEARTBEAT
         # Commit consumption only after an outcome. Mission IDs survive a crash before checkpoint.
         if self.busy():
             return
