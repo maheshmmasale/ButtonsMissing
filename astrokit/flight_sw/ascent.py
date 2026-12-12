@@ -15,14 +15,18 @@ import math
 # Throttle: Max-Q bucket from dyn_pressure_pa, and an axial-g limit that
 # drops engines when the 0.32 throttle floor is not enough.
 # Staging when the stage runs dry; fairing jettison above the atmosphere.
-# HITL #5 lessons: the server's max_thrust_kn / isp_eff_s are 0 on the empty
-# stage (run 1: the guidance divided by them), so the guidance does NOT depend
-# on either key: thrust acceleration is measured from g_load and the throttle
-# commanded last step, and the exhaust speed comes from a measured 10 s window
-# (default ISP_DEFAULT). It does not depend on telem target_alt_m either (runs
-# 2 and 3: the S2 pitch swung between its limits as if the target moved); it
-# flies TARGET_ALT. Only the actual stage_sep step holds the last pitch
-# (throttle 1.0, no active_engines key, so the new stage lights).
+# HITL #5 lessons (runs 1-4): the upper-stage closed-loop law (flight_sw/ascent_peg.py,
+# twin-only) flew fine in the twin, whose S1/S2 trajectory matches the server to <1%,
+# but on the server its S2 pitch came out as +25 (PITCH_MAX) for the first ~60 s and
+# then -35, i.e. as if its thrust-acceleration / target inputs were several times
+# off; the cause could not be pinned from the 9-row trace. So the upper stage now
+# flies an OPEN-LOOP pitch schedule S2_T/S2_P (seconds since separation -> deg),
+# generated in the twin by tools/gen_s2_schedule.py from that law, and the ONLY
+# closed loop left is SECO on the vehicle's own apsides (r, vr, vt only). Nothing
+# in the upper stage depends on max_thrust_kn, isp_eff_s, g_load or target_alt_m.
+# Regenerate S2_T/S2_P for any other vehicle (different stages / propellant).
+# Only the actual stage_sep step holds the last pitch (throttle 1.0, no
+# active_engines key, so the new stage lights).
 
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
@@ -43,10 +47,15 @@ S1_BEND = 12.0          # deg below prograde for lower stages above GUIDE_ALT
                         # (5 deg, tuned for 400 km, left the stack too high for
                         # a 220-280 km orbit: run 2 suborbital)
 S1_PITCH_MIN = 0.0      # deg, lower-stage pitch floor
-ISP_DEFAULT = 385.0     # s, upper-stage Isp for t_go (run 2 measured ~387 s)
-T_GO_MIN = 15.0         # s, stop re-solving the law closer to burnout than this
 PITCH_MIN = -35.0       # deg, final-stage pitch limits
 PITCH_MAX = 25.0
+# S2 pitch schedule: seconds since stage separation -> pitch, deg (twin nominal
+# for bp-37389: S1 300 t, S2 60 t, 10 t payload; see tools/gen_s2_schedule.py)
+S2_T = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0, 230.0]
+S2_P = [-35.00, -34.12, -30.75, -27.66, -24.78, -22.12, -19.66, -17.38, -15.28, -13.35, -11.58, -9.99, -8.55, -7.27, -6.14, -5.17, -4.35, -3.67, -3.15, -2.77, -2.52, -2.41, -2.41, -2.41]
+S2_V = [1968, 1824, 1684, 1548, 1418, 1294, 1175, 1061, 953, 851, 754, 662, 577, 496, 422, 353, 290, 232, 181, 135, 94, 60, 30, 7]
+KR_TRIM = 0.06         # deg of pitch per m/s of radial-speed error vs the table
+TRIM_MAX = 12.0         # deg, trim limit
 Q_SOFT = 0.70           # start throttling at this fraction of max Q
 AOA_Q_FRAC = 0.22       # keep Q * sin(aoa) below this fraction of max Q
 G_MAX = 11.5            # g, axial-load target (RUD at 13 g)
@@ -73,6 +82,20 @@ def apsides(telem):
         return [1.0e12, h * h / mu / (1.0 + e) - rb, e]
     a = -mu / (2.0 * energy)
     return [a * (1.0 + e) - rb, a * (1.0 - e) - rb, e]
+
+
+def s2_interp(tab, ts):
+    """Piecewise-linear value of table `tab` (same grid as S2_T) at ts seconds."""
+    n = len(S2_T)
+    if ts <= S2_T[0]:
+        return tab[0]
+    i = 1
+    while i < n:
+        if ts <= S2_T[i]:
+            f = (ts - S2_T[i - 1]) / (S2_T[i] - S2_T[i - 1])
+            return tab[i - 1] + (tab[i] - tab[i - 1]) * f
+        i = i + 1
+    return tab[n - 1]
 
 
 def step(telem, mem):
@@ -120,21 +143,11 @@ def step(telem, mem):
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
-    # Thrust acceleration at full throttle, m/s^2, WITHOUT max_thrust_kn /
-    # isp_eff_s (the server reports 0 for them on the dry and upper stages):
-    # g_load is the measured thrust + drag load, the last commanded throttle
-    # (x engine fraction) says how much of full thrust produced it.
-    thr_prev = mem.get("thr_eff", 1.0)
-    if thr_prev < 0.32:
-        thr_prev = 0.32
-    a_meas = 0.0
-    g_meas = telem["g_load"]
-    if g_meas > 0.05:
-        a_meas = g_meas * 9.80665 / thr_prev
+    # Lower-stage thrust acceleration (kN / t = m/s^2) for the g limit only;
+    # the upper stage never reads max_thrust_kn / isp_eff_s / g_load.
     a_cat = 0.0
     if f_max > 0.0 and mass > 0.0:
-        a_cat = f_max / mass                # kN / t = m/s^2 (fallback only)
-    a_last = mem.get("a_thr", 0.0)
+        a_cat = f_max / mass
     guide = not stage_sep and mass > 0.0
     # (on the separation step stage_fuel_t still describes the empty stage)
     if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
@@ -171,52 +184,15 @@ def step(telem, mem):
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     else:
-        # Linear radial-acceleration law (PEG-like): pick a_r(t) = A + B t so
-        # that over the time to go T the radial speed reaches 0 exactly at
-        # the target altitude. T comes from the rocket equation for the
-        # horizontal speed still missing.
-        g_net = telem["local_g_ms2"] - vt * vt / r
-        dh = target - alt
-        a_thr = a_meas
-        if a_thr <= 0.0:
-            a_thr = a_last
-        if a_thr <= 0.0:
-            a_thr = a_cat
-        if a_thr < 0.1:
-            a_thr = 0.1
-        mem["a_thr"] = a_thr
-        v_circ = sqrt(telem["body_mu_m3_s2"] / (telem["body_radius_m"] + target))
-        # Exhaust speed: ISP_DEFAULT until a 10 s window of the last stage
-        # gives measured thrust / mass flow (so a hydrolox upper stage works).
-        ve = mem.get("ve", ISP_DEFAULT * 9.80665)
-        t_now = telem["t"]
-        if mem.get("w_n", 0) == 0:
-            mem["w_t"] = t_now
-            mem["w_m"] = mass
-            mem["w_f"] = 0.0
-            mem["w_n"] = 0
-        mem["w_f"] = mem["w_f"] + g_meas * 9.80665 * mass * 1000.0
-        mem["w_n"] = mem["w_n"] + 1
-        if t_now - mem["w_t"] >= 10.0:
-            mdot = (mem["w_m"] - mass) * 1000.0 / (t_now - mem["w_t"])
-            if mdot > 0.0:
-                ve_m = mem["w_f"] / mem["w_n"] / mdot
-                if ve_m > 2500.0 and ve_m < 5200.0:
-                    ve = 0.5 * ve + 0.5 * ve_m
-                    mem["ve"] = ve
-            mem["w_n"] = 0
-        dv = max(0.0, v_circ - vt)
-        t_go = ve / a_thr * (1.0 - exp(-dv / ve))
-        t_go = max(T_GO_MIN, t_go)
-        b = (6.0 * vr * t_go - 12.0 * dh) / (t_go * t_go * t_go)
-        a_net = -vr / t_go - 0.5 * b * t_go
-        a_r = a_net + g_net
-        pitch = degrees(asin(clamp(a_r / a_thr, -0.95, 0.95)))
+        # Open-loop schedule from stage separation (twin-generated).
+        if mem.get("t_sep", -1.0) < 0.0:
+            pitch = clamp(fpa, PITCH_MIN, PITCH_MAX)    # never saw a separation
+        else:
+            ts = telem["t"] - mem["t_sep"] - 0.5
+            pitch = s2_interp(S2_P, ts)
+            # trim: climbing too slowly -> pitch up, too fast -> down (vr only)
+            pitch = pitch + clamp(KR_TRIM * (s2_interp(S2_V, ts) - vr), -TRIM_MAX, TRIM_MAX)
         pitch = clamp(pitch, PITCH_MIN, PITCH_MAX)
-        # stay inside the Q * sin(aoa) envelope while the air still matters
-        if q > 500.0 and max_q > 0.0:
-            allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
-            pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
     pitch = clamp(pitch, -90.0, 90.0)
     if guide:
         mem["pitch"] = pitch
@@ -227,10 +203,8 @@ def step(telem, mem):
     if max_q > 0.0 and q > Q_SOFT * max_q:
         thr = 1.0 - (q - Q_SOFT * max_q) / ((0.95 - Q_SOFT) * max_q)
     a_full = a_cat / 9.80665                # g at full throttle
-    if a_full <= 0.0:
-        a_full = a_meas / 9.80665           # measured when the key reads 0
     engines = n_eng
-    if a_full * thr > G_MAX:
+    if not last_stage and a_full * thr > G_MAX:
         thr = G_MAX / a_full
         if thr < 0.32:
             engines = int(floor(n_eng * G_MAX / (a_full * 0.32)))
@@ -242,11 +216,8 @@ def step(telem, mem):
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
     if stage_sep:
-        mem["thr_eff"] = 1.0                # new stage: all engines, full
-        mem["w_n"] = 0                      # restart the Isp window
+        mem["t_sep"] = telem["t"]           # the upper-stage schedule starts here
     else:
         # engine_count still describes the old stage on the separation step
         cmd["active_engines"] = engines
-        if n_eng > 0:
-            mem["thr_eff"] = thr * engines / n_eng
     return cmd
