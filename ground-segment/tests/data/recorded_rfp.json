@@ -1,0 +1,29 @@
+{
+  "tick": 2375,
+  "rfps": [
+    {
+      "auction_mode": "reverse_auction",
+      "awarded_bidders": {},
+      "bid_count": 0,
+      "bid_deadline_tick": 340,
+      "bids": {},
+      "commodity": null,
+      "deadline_tick": 6200,
+      "id": "crater_night_power_sla",
+      "kind": "sustained_power",
+      "max_winners": 1,
+      "min_bandwidth": null,
+      "min_kw": 65.0,
+      "min_nodes_surveyed": null,
+      "my_bid": null,
+      "payout": 285000.0,
+      "quantity": null,
+      "release_tick": 200,
+      "sustain_ticks": 180,
+      "target_node": "shackleton_crater",
+      "template_id": "crater_night_power_sla",
+      "title": "Shackleton Polar Observatory Continuous Power SLA",
+      "winners": []
+    }
+  ]
+}

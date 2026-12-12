@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from astrokit.azimuth import corridor_azimuth
+from astrokit.economy import price_rfp_bid
 
+from .market import market_brief
 from .orchestrator import FAILED, Proposal
 
 ID_OK = re.compile(r"^[a-zA-Z0-9_-]{1,36}$")
@@ -57,6 +60,7 @@ class World:
     weather: str
     assemblies: list[dict[str, Any]]
     last_seq: int
+    rfps: dict = field(default_factory=dict)
     failed_flights: list[dict[str, Any]] = field(default_factory=list)
     directive: dict[str, Any] = field(default_factory=dict)
     qualified: dict[str, Any] | None = None
@@ -292,7 +296,54 @@ class FDIR:
         return out
 
 
-ALL = {c.name: c for c in (MissionPlanner, FlightEngineer, Trader, FDIR)}
+class RfpBidder:
+    """Only reviewed delivery quotes can produce bids. A listing alone cannot."""
+
+    name = "rfp_bidder"
+
+    def __init__(self, cfg):
+        self.quotes = cfg.get("delivery_quotes", {})
+
+    def propose(self, w):
+        out = []
+        for r in w.rfps.get("facts", []):
+            rid = r["id"]
+            q = self.quotes.get(rid, {})
+            if not q or q.get("epoch") != w.epoch or q.get("qualified") is not True:
+                continue
+            cost = q.get("cost_usd")
+            eta = q.get("completion_tick")
+            if (
+                type(cost) not in (int, float)
+                or not math.isfinite(cost)
+                or cost <= 0
+                or type(eta) is not int
+                or not w.tick < r["closes"] <= eta <= r.get("deliver_by", 0)
+            ):
+                continue
+            bid = price_rfp_bid(rid, r["ceiling"], cost, bond_on="ceiling")
+            reserve = math.ceil(cost + r["bond_reserve"])
+            if not bid.bid or reserve > w.cash or bid.ask_payout <= reserve:
+                continue
+            step = {
+                "name": "bid",
+                "actions": [bid.action()],
+                "receipt": {"contains": ["bid", rid]},
+            }
+            proposal = _proposal(w, pid("bid", rid), step, reserve, int(bid.ask_payout))
+            out.append(
+                proposal.model_copy(
+                    update={
+                        "trigger": "rfp",
+                        "snapshot_tick": w.rfps["tick"],
+                        "expires_tick": r["closes"] - 1,
+                    }
+                )
+            )
+        return out
+
+
+ALL = {c.name: c for c in (MissionPlanner, FlightEngineer, Trader, FDIR, RfpBidder)}
 
 
 class SpecialistPool:
@@ -308,6 +359,8 @@ class SpecialistPool:
         self, store, epoch: int, pulse: dict[str, Any], events: dict[str, Any]
     ) -> list[Proposal]:
         w = self.world_fn(store, epoch, pulse)
+        if events.get("rfp"):
+            w.rfps = market_brief(store, w.tick).get("rfps", {})
         enabled = set(w.directive.get("enabled", [s.name for s in self.specialists]))
         cap = float(w.directive.get("risk_cap_usd", float("inf")))
         by_name: dict[str, list[Proposal]] = {}

@@ -341,3 +341,42 @@ def test_shadow_database(monkeypatch):
     finally:
         store.close()
         source.close()
+
+
+def test_recorded_rfp_shadow(db):
+    # Replay the recorded terms at release with a hypothetical qualified delivery quote.
+    snapshot = json.loads(
+        (Path(__file__).parent / "data/recorded_rfp.json").read_text()
+    )
+    contract = snapshot["rfps"][0]
+    rid = contract["id"]
+    tick = contract["release_tick"]
+    pulse(db, tick, fuel=520)
+    db.record_market(1, "rfps", dict(snapshot, tick=tick))
+    quote = {"epoch": 1, "qualified": True, "cost_usd": 150000, "completion_tick": 5500}
+    provider = SpecialistPool(dict(CFG, delivery_quotes={rid: quote}))
+    events = {"rfp": {rid: tick}}
+    assert not SpecialistPool(CFG)(db, 1, latest(db), events)
+    (bid,) = provider(db, 1, latest(db), events)
+    assert bid.max_cost_usd == 178500 and bid.revenue_usd == 180000
+    assert not bid.eligible(dict(latest(db), cash=100), events, 1)
+    assert not bid.eligible(
+        dict(latest(db), tick=contract["bid_deadline_tick"]), events, 1
+    )
+    assert not bid.eligible(latest(db), {"rfp": {rid: tick - 1}}, 1)
+    step = bid.spec["steps"][0]
+    assert MissionEngine._receipt_matches(
+        step, "key", {"summary": "bid accepted " + rid}
+    )
+    assert not MissionEngine._receipt_matches(
+        step, "key", {"summary": "bid accepted another"}
+    )
+    model = AsyncMock()
+    model.choose.return_value = Decision(choice=bid.id, reason="margin")
+    worker = Orchestrator(MissionEngine(db), model, provider)
+    result = asyncio.run(worker.step(None, now=1))
+    assert result["result"] == "shadow" and result["decision"]["choice"] == bid.id
+    assert not db.list_directives()
+    assert asyncio.run(worker.step(None, now=2)) is None
+    quote["qualified"] = False
+    assert not provider(db, 1, latest(db), events)
