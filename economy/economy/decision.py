@@ -20,7 +20,8 @@ Every input is a Num with a source tag:
 UNRESOLVED SPEC QUESTIONS (each one is a GUESS below)
  1. How is hardware appraised? We assume appraised = build cost x salvage_value_factor (0.8), because the
     lifter's fleet_value fits that pattern. The spec only gives the 1.10x (active) and 0.05x (wreck) multipliers.
- 2. Does a successful launch change the lifter's fleet value (Stage 1 expended, Stage 2 in orbit)? Assumed unchanged.
+ 2. The launch cost is taken to include the rocket (Ryan), so a failed launch loses cost minus the 0.05x wreck
+    residual and the lifter's fleet_value is not subtracted again. The $250k is all-in (rocket + fuel).
  3. Build cost stacking: import_cost x manufacturing_cost_mult x earth_import_markup (from economy.payback). Unverified.
  4. Stage 1's share of the lifter build cost, and what a recovered booster is booked at in NEV.
  5. Ticks from launch to first revenue.
@@ -45,6 +46,7 @@ TRANSFER_USD_PER_T_KM = 0.08                  # SPEC /docs/actions earth_surface
 FLIGHT_STAND_USD = 2_000                      # SPEC /docs/protocol
 PAYLOAD = "Compute sat, LEO"                  # design from economy.payback; fits the starter lifter
 SWEEP = (0.3, 0.5, 0.7, 0.9)
+LAUNCH_COST_USD = 250_000                     # Ryan, 12 Dec: one launch all-in, rocket + fuel. Not from data or docs.
 
 
 @dataclass
@@ -138,6 +140,7 @@ def live_inputs(now=None):
         "booster_booked": Num(0.5 * lifter_build * company["salvage_value_factor"], "GUESS", "recovered booster in NEV = Stage 1 build x 0.8 (open question 4)"),
         "landing_dev_cost": Num(5 * FLIGHT_STAND_USD, "GUESS", "5 extra flight-stand runs at $2,000 (SPEC price) to qualify the landing script"),
         "rebuilds_before_deadline": Num(1, "GUESS", "Stage 1 rebuilds we would actually do before 3:00 PM"),
+        "launch_cost": Num(LAUNCH_COST_USD, "GUESS", "Ryan: one launch all-in, rocket + fuel; nothing else is added on top"),
         "p_default": default_p(weather),
     }
 
@@ -161,17 +164,20 @@ def launch_now(inp, p=None, wait_ticks=None, p_wait=None, cash_floor=None):
     scrub = weather.get("clearance") == "scrub"
     if wait_ticks is None:
         wait_ticks = (weather.get("next_clear_eta_ticks") or 0) or 120          # GUESS: 120 ticks if already clear
+    no_forecast = not (weather.get("next_clear_eta_ticks") or 0)                # already "clear": no data on a better window
     wf = inp["p_default"].value / 0.5                                           # weather part of the default guess
     success = inp["payload_appraised"].value * ACTIVE_MULT
-    # a failed launch wrecks lifter and payload: both drop to 0.05x
-    lost = inp["lifter_value"].value * (1 - WRECK_MULT) - inp["payload_appraised"].value * WRECK_MULT
-    cost = inp["payload_build"].value + inp["fuel_home"].value
+    # The launch cost already includes rocket and fuel (Ryan, 12 Dec), so a failure loses only what was spent, minus the
+    # 0.05x wreck residual. Do NOT add fleet value here: that would count the rocket twice.
+    lost = -inp["payload_appraised"].value * WRECK_MULT
+    cost = inp["launch_cost"].value                      # all-in: no separate fuel or build line
     earn = lambda delay: inp["rev_per_tick"].value * max(0.0, inp["ticks_left"].value - inp["ticks_to_revenue"].value - delay)
 
     now_name = "Launch now: scrubbed on the pad, nothing happens" if scrub else "Launch now"
 
     def options(q):
-        qw = p_wait if p_wait is not None else q                                # waiting removes the weather penalty
+        # waiting until the forecast clear tick removes the weather penalty; with no forecast, assume weather as now
+        qw = p_wait if p_wait is not None else q * (wf if no_forecast else 1)
         return {now_name: 0.0 if scrub else expected_delta_nev(q * wf, success, lost, cost, earn(0)),   # SPEC: scrub aborts safely
                 f"Wait {wait_ticks:.0f} ticks, then launch": expected_delta_nev(qw, success, lost, cost, earn(wait_ticks)),
                 "Do not launch": 0.0}
@@ -182,7 +188,10 @@ def launch_now(inp, p=None, wait_ticks=None, p_wait=None, cash_floor=None):
     notes = [f"Waiting {wait_ticks:.0f} ticks gives up ${inp['rev_per_tick'].value * wait_ticks:,.0f} of revenue if the launch works."]
     cash_after = inp["cash"].value - cost
     notes.append(f"Cash after spending: ${cash_after:,.0f}; floor ${floor:,.0f} (one refuel + one stand run): " + ("OK" if cash_after >= floor else "BELOW FLOOR"))
-    if wf < 1:
+    if wf < 1 and no_forecast and p_wait is None:
+        notes.append(f"Weather is 'clear' but multiplies P by {wf:.2f} (GUESS): {inp['p_default'].why.split('; ', 1)[1]}. "
+                     "No forecast of a better window, so waiting is assumed to face the same weather. Pass --p-wait if you know better.")
+    elif wf < 1:
         notes.append(f"Weather now multiplies P by {wf:.2f} (GUESS): {inp['p_default'].why.split('; ', 1)[1]}. Next clear in {weather.get('next_clear_eta_ticks')} ticks.")
     elif p_wait is None:
         notes.append("Weather is already clear, so waiting changes nothing but the clock. Pass --p-wait if waiting buys a better-tested rocket.")
@@ -191,7 +200,7 @@ def launch_now(inp, p=None, wait_ticks=None, p_wait=None, cash_floor=None):
     return _result("Launch compute sat now vs. wait", opts, p, "launch succeeds", options, {
         "Launch beats not launching above": None if scrub else be_now / wf,
         "Launch now beats waiting above": be_wait / wf if p_wait is not None and not scrub else None,
-    }, {k: inp[k] for k in ("payload_build", "fuel_home", "payload_appraised", "lifter_value", "rev_per_tick", "ticks_left",
+    }, {k: inp[k] for k in ("launch_cost", "payload_appraised", "rev_per_tick", "ticks_left",
                              "ticks_to_revenue", "manufacturing_mult", "propellant_mult", "cash", "p_default")}, notes)
 
 

@@ -29,6 +29,7 @@ class Inp:
     source: str
     tick: int | None = None      # None = static (does not go stale)
     note: str = ""
+    max_age_ticks: int = STALE_TICKS
 
     @property
     def missing(self):
@@ -104,8 +105,9 @@ def gather(now: float | None = None) -> dict:
     wsrc = "edward:/query/telemetry whoami" if e_who else "recorder:whoami.jsonl"
     if boards:
         b, sc = boards[-1], boards[-1]["row"]["score"]
-        out["nev_usd"] = Inp(sc.get("net_economic_value"), "recorder:leaderboard.jsonl", b.get("tick"))
-        out["fleet_value_usd"] = Inp(sc.get("fleet_value"), "recorder:leaderboard.jsonl", b.get("tick"), "whole fleet; today that is the one rocket")
+        # the leaderboard row is polled every 60 s (about 24 ticks), so it gets a longer shelf life than the per-tick pulse
+        out["nev_usd"] = Inp(sc.get("net_economic_value"), "recorder:leaderboard.jsonl", b.get("tick"), max_age_ticks=60)
+        out["fleet_value_usd"] = Inp(sc.get("fleet_value"), "recorder:leaderboard.jsonl", b.get("tick"), "whole fleet; today that is the one rocket", 60)
         out["nev_parts"] = Inp({k: sc.get(k) for k in ("cash", "escrowed_cash", "fleet_value", "infrastructure_value", "inventory_value",
                                                        "earth_pads_and_boosters_value", "credit_debt")}, "recorder:leaderboard.jsonl", b.get("tick"))
     else:
@@ -137,7 +139,7 @@ def gather(now: float | None = None) -> dict:
 
 
 def stale(inp: Inp, tick_now) -> bool:
-    return inp.tick is not None and tick_now is not None and tick_now - inp.tick > STALE_TICKS
+    return inp.tick is not None and tick_now is not None and tick_now - inp.tick > inp.max_age_ticks
 
 
 if __name__ == "__main__":

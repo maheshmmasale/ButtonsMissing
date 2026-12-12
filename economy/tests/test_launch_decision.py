@@ -70,6 +70,15 @@ def test_stale_data_warns_and_blocks():
     assert any(w.startswith("STALE clearance") for w in r["warn"]) and r["verdict"] == "NO-GO"
 
 
+def test_value_at_risk_never_silently_zero():
+    old = run(inputs(fleet_value_usd=Inp(159_271.0, "t", 900, max_age_ticks=60)))      # 100 ticks old: stale, still used
+    assert old["terms"]["value_lost_if_failure"] > 150_000 and any("STALE fleet_value_usd" in w for w in old["warn"])
+    fresh_enough = run(inputs(fleet_value_usd=Inp(159_271.0, "t", 975, max_age_ticks=60)))   # 25 ticks: normal for a 60 s poll
+    assert not fresh_enough["warn"] and fresh_enough["verdict"] == "GO"
+    gone = run(inputs(fleet_value_usd=MISSING("no leaderboard row")))
+    assert gone["verdict"] == "NO-GO" and any("value at risk is unknown" in h for h in gone["hard"])
+
+
 def test_cash_floor_and_azimuth():
     assert run(floor=3_800_000)["verdict"] == "NO-GO"
     assert run(azimuth=200.0)["verdict"] == "NO-GO"

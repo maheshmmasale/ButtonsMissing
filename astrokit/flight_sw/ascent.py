@@ -31,7 +31,10 @@ import math
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
 KICK_SPEED = 60.0       # m/s surface speed at which the pitch kick starts
-KICK_DEG = 5.0          # pitch kick size, deg
+KICK_MAX = 5.0          # deg, kick at or above TWR_FULL (bp-37389)
+TWR_FULL = 1.74         # liftoff TWR (telem max_thrust_kn / weight, sea level) of bp-37389
+KICK_PER_TWR = 7.65     # deg less kick per unit of TWR below TWR_FULL: a low-TWR vehicle
+KICK_MIN = 1.0          # (Starter Lifter 1.22 -> 1 deg) turns over sooner under gravity
 GUIDE_ALT = 25000.0     # m, leave the zero-aoa gravity turn above this
 TARGET_ALT = 280000.0   # m, the orbit this script flies to. It IGNORES telem
                         # target_alt_m: HITL #5 runs 2-3 showed the guidance
@@ -108,6 +111,10 @@ def step(telem, mem):
 
     if mem.get("seps", -1) == -1:
         mem["seps"] = 0
+        mem["kick"] = KICK_MAX              # no thrust key at liftoff: biggest kick
+        if f_max > 0.0 and mass > 0.0:
+            mem["kick"] = clamp(KICK_MAX - KICK_PER_TWR * (TWR_FULL - f_max / (mass * telem["local_g_ms2"])),
+                                KICK_MIN, KICK_MAX)
 
     ap = apsides(telem)
     apo = ap[0]
@@ -162,8 +169,8 @@ def step(telem, mem):
     elif v_surf < KICK_SPEED:
         pitch = 90.0
     elif not mem.get("kicked", False):
-        pitch = 90.0 - KICK_DEG             # hold the kick until the turn
-        if fpa <= 90.0 - KICK_DEG:          # has actually developed
+        pitch = 90.0 - mem["kick"]          # hold the kick until the turn
+        if fpa <= 90.0 - mem["kick"]:       # has actually developed
             mem["kicked"] = True
     elif alt < GUIDE_ALT:
         pitch = fpa
