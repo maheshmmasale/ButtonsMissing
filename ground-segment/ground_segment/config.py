@@ -28,6 +28,9 @@ class Settings:
     internal_api_key: str
     anthropic_api_key: str
     durable_api_key: str
+    # Hard cap on metered full-state pulls (GET /v1/company/state) per process.
+    # 1 free per 32 ticks, then $2.5k-$25k DSN overage each (/docs/protocol).
+    max_full_state_calls: int = 1
 
     @property
     def ws_base_url(self) -> str:
@@ -60,4 +63,5 @@ def load_settings() -> Settings:
         internal_api_key=_clean(os.getenv("INTERNAL_API_KEY")),
         anthropic_api_key=_clean(os.getenv("ANTHROPIC_API_KEY")),
         durable_api_key=_clean(os.getenv("DURABLE_API_KEY")),
+        max_full_state_calls=int(_clean(os.getenv("SPACERACE_MAX_FULL_STATE")) or "1"),
     )
