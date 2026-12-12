@@ -368,6 +368,10 @@ class MissionEngine:
             rows = self.store._fetchall(
                 f"SELECT * FROM action_receipts WHERE {clause} ORDER BY stream_epoch, seq", params
             )
+            if m["mission_id"].startswith("swarm-"):
+                sent = self.store.get_cache("dispatch:" + key)
+                rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]
+                        and r["seq"] > sent["data"]]
             for r in rows:
                 data = json.loads(r["payload_json"])
                 if not self._receipt_matches(step, key, data):

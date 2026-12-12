@@ -172,5 +172,6 @@ class SpaceRaceClient:
             "POST",
             "/v1/company/actions",
             json_body={"idempotency_key": idempotency_key, "actions": actions},
-            allow_retry=True,
+            # Re-enter the gate on the next tick, including for a newly pressed stop.
+            allow_retry=False,
         )
