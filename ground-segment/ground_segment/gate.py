@@ -83,15 +83,26 @@ def allow_dispatch(store, directive):
 
     from .missions import MissionEngine
 
-    row = store._fetchone("SELECT spec_json FROM missions WHERE mission_id=?", (mid,))
+    row = store._fetchone(
+        "SELECT spec_json,step_index,phase,status,attempt FROM missions WHERE mission_id=?",
+        (mid,),
+    )
     spec = json.loads(row["spec_json"]) if row else {}
     approval = (store.get_cache("approval:" + mid) or {}).get("data")
     if not approval or approval["spec"] != spec:
         raise ValueError("Missing swarm approval")
-    step = spec["steps"][0]
+    index = row["step_index"]
+    if (
+        row["status"] != "RUNNING"
+        or row["phase"] != "SENT"
+        or row["attempt"] != 0
+        or not 0 <= index < len(spec["steps"])
+    ):
+        raise ValueError("Inactive or invalid mission step")
+    step = spec["steps"][index]
     if directive["actions"] != step["actions"] or directive[
         "idempotency_key"
-    ] != MissionEngine.step_key(mid, 0, step["name"], 0):
+    ] != MissionEngine.step_key(mid, index, step["name"], 0):
         raise ValueError("Unapproved batch")
     epoch = store.get_cursor()["stream_epoch"]
     if epoch != approval["epoch"]:

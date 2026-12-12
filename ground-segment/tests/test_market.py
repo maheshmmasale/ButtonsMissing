@@ -2,13 +2,14 @@ import asyncio
 
 import httpx
 from fastapi.testclient import TestClient
+from test_ground_segment import _make_settings
+
 from ground_segment.api import create_app
 from ground_segment.client import SpaceRaceClient
 from ground_segment.control_loop import ControlLoopRuntimeState
 from ground_segment.db import GroundStore
 from ground_segment.ingestor import IngestorRuntimeState
 from ground_segment.market import SOURCES, poll_market, sample
-from test_ground_segment import _make_settings
 
 
 def test_history(tmp_path, monkeypatch):
@@ -99,10 +100,11 @@ def test_throttle_stops_all_sources(tmp_path, monkeypatch):
 
 
 def test_new_opportunity_triggers_once_and_never_authorizes_dispatch(tmp_path):
+    from test_orchestrator import packet
+
     from ground_segment.market import market_brief
     from ground_segment.missions import MissionEngine
     from ground_segment.orchestrator import Orchestrator
-    from test_orchestrator import packet
 
     store = GroundStore(db_path=str(tmp_path / "shadow.db"))
     store.reset_epoch(1)
@@ -122,7 +124,7 @@ def test_new_opportunity_triggers_once_and_never_authorizes_dispatch(tmp_path):
         1, "rfps", {"tick": 1, "rfps": [rfp, dict(rfp, id="b", my_bid={})]}
     )
     result = asyncio.run(worker.step(None, now=2))
-    assert result["summary"]["events"] == ["market"]
+    assert result["summary"]["events"] == ["market", "rfp"]
     assert result["summary"]["market"]["rfps"]["facts"] == [
         {"id": "a", "closes": 9, "ceiling": 1000, "bids": 0, "bond_reserve": 100}
     ]

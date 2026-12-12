@@ -417,6 +417,11 @@ class MissionEngine:
                 f"SELECT * FROM stream_packets WHERE kind = ? AND {clause} ORDER BY stream_epoch, seq",
                 (ev["kind"], *params),
             )
+            if m["mission_id"].startswith("swarm-") and step.get("actions"):
+                key = self.step_key(m["mission_id"], m["step_index"], step["name"], m["attempt"])
+                sent = self.store.get_cache("dispatch:" + key)
+                rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]
+                        and r["seq"] > sent["data"]]
             for r in rows:
                 data = json.loads(r["payload_json"])
                 if not _fields_match(data, ev["match"]):
