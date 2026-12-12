@@ -30,11 +30,11 @@ loop), Physics & GNC (flight code), Durable + Claude (workflows, strategic agent
 - `docs/strategy.md` — market angle, supply chain, open questions (living doc)
 - `ECONOMY_BRIEF.md` — brief for the team: NEV formula, costs, revenue ranking
 - `economy/` — Python module, stdlib only, read-only against the server. Run from this
-  folder: `python3 -m economy.nev_model | costs | starting_state | recorder`
+  folder: `python3 -m economy.recorder | dashboard | nev_model | costs | starting_state`. The recorder reuses the team ingestor in `astrokit/ground_segment`; the dashboard reads only `data/`.
 - `data/` — recorder output and starting snapshot (gitignored)
 - `notes/` — scratch observations, price logs, decision log for the demo
 
-Env vars: `SR_SERVER_URL` (match server), `SR_TOKEN` (team token; never print or commit).
+Env vars: `SR_API_URL` (match server), `SR_API_TOKEN` (team token; never print or commit).
 Never submit state-changing or money-spending actions without Ryan's say-so.
 
 ## Rules for working here

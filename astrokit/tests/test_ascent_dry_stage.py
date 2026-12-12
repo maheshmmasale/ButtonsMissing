@@ -24,21 +24,28 @@ SCRIPT = os.path.join(ROOT, "flight_sw", "ascent.py")
 # Equatorial home pad, as flown: lat 0.05, az 87.5, elevation 22 m, live shear 7.12
 PAD = dict(lat_deg=0.05, az_deg=87.5, target_alt_m=400000.0, elevation_m=22.0,
            live_wind_shear_ms=7.12)
-# The server's total dry mass for bp-37389 is 31.9 t (liftoff 401.9 t with 10 t
-# payload and 360 t propellant); the twin's floor model gives 28.2 t. The trace
-# cannot split the difference, so it goes on S1 (the heavy, 9-engine stage).
-SERVER_DRY_EXTRA_T = 3.7
+# bp-37389 on the server: liftoff 401.9 t (10 t payload + 360 t propellant, so
+# 31.9 t dry incl. the fairing); the twin's floor model gives 28.2 t. HITL run 2
+# splits it: mass 78.02 t at T+135 s, 2 s after separation at 0.2376 t/s, is
+# 78.5 t at separation = 70 t (60 prop + 10 payload) + S2 dry 8.5 t. The rest is
+# S1 = 31.9 - 1.885 (fairing) - 8.5 = 21.5 t (the twin's 21.93 t).
+SERVER_S2_DRY_T = 8.5
+SERVER_TOTAL_DRY_T = 31.9
 
 
-def vehicle(extra_s1_dry=SERVER_DRY_EXTRA_T):
+def vehicle(s2_dry=SERVER_S2_DRY_T):
     veh = flight2d.build_vehicle(copy.deepcopy(VEHICLE["stages"]),
                                  VEHICLE["fairing"], VEHICLE["payload_mass_t"])
-    veh["stages"][0]["dry_mass_t"] += extra_s1_dry
+    veh["stages"][1]["dry_mass_t"] = s2_dry
+    veh["stages"][0]["dry_mass_t"] = (SERVER_TOTAL_DRY_T - s2_dry
+                                      - veh["fairing"]["mass_t"])
     return veh
 
 
 def test_server_dry_mass_matches_the_run():
     assert abs(flight2d.liftoff_mass_t(vehicle()) - 401.9) < 0.05
+    veh = vehicle()
+    assert abs(veh["stages"][1]["dry_mass_t"] + 70.0 - 78.5) < 0.01
 
 
 def test_twin_reports_zero_thrust_and_isp_on_a_dry_stage():
@@ -54,7 +61,13 @@ def test_twin_reports_zero_thrust_and_isp_on_a_dry_stage():
     for t in dry:
         assert t["max_thrust_kn"] == 0.0 and t["single_engine_thrust_kn"] == 0.0
         assert t["isp_eff_s"] == 0.0
-    assert all(t["max_thrust_kn"] > 0.0 and t["isp_eff_s"] > 0.0 for t in wet)
+    # stage 1 reports live thrust; later stages report 0 for the whole burn
+    # (the twin's pessimistic default, HITL #5 run 2)
+    assert all(t["max_thrust_kn"] > 0.0 and t["isp_eff_s"] > 0.0
+               for t in wet if t["stage_idx"] == 0)
+    assert all(t["max_thrust_kn"] == 0.0 and t["isp_eff_s"] == 0.0
+               for t in wet if t["stage_idx"] == 1)
+    assert any(t["stage_idx"] == 1 for t in wet)
     assert r["outcome"] == "orbit", r
 
 
@@ -66,10 +79,12 @@ def test_nominal_ascent_reaches_orbit_with_server_dry_mass():
 
 
 def test_dispersions_at_the_equatorial_pad_all_reach_orbit():
-    n_ok, res = flight2d.sweep(flight2d.load_vm_script(SCRIPT), vehicle(),
-                               flight2d.dispersion_cases(24), **PAD)
-    assert n_ok == 24, [x["outcome"] for x in res]
-    assert not [x for x in res if x["error"]]
+    for tgt in (220e3, 400e3):
+        n_ok, res = flight2d.sweep(flight2d.load_vm_script(SCRIPT), vehicle(),
+                                   flight2d.dispersion_cases(24),
+                                   **dict(PAD, target_alt_m=tgt))
+        assert n_ok == 24, (tgt, [x["outcome"] for x in res])
+        assert not [x for x in res if x["error"]]
 
 
 def _sep_telemetry():
@@ -111,8 +126,8 @@ def test_step_on_zero_thrust_telemetry_does_not_divide_by_zero():
             out = step(t, m)                  # must not raise
             assert out["throttle"] > 0.0 or out["throttle"] == 0.0
             assert out["pitch_deg"] == out["pitch_deg"]          # not NaN
-            if f <= 0.0 or isp <= 0.0 or mass <= 0.0:
-                assert "active_engines" not in out
+            # not the sep step: engines stay commanded whatever the keys say
+            assert out.get("active_engines", 1) >= 1
 
 
 def test_without_a_held_pitch_it_falls_back_to_prograde_safely():
@@ -122,6 +137,71 @@ def test_without_a_held_pitch_it_falls_back_to_prograde_safely():
     assert out["stage_sep"] is True and -90.0 <= out["pitch_deg"] <= 90.0
 
 
+OLD_SCRIPT = os.path.join(HERE, "data", "ascent_frozen_pitch_v2.py")
+
+
+def _s2_rows(script, **kw):
+    r = flight2d.fly_ascent(flight2d.load_vm_script(script), vehicle(),
+                            record_every=20, **dict(PAD, **kw))
+    return r, [h for h in r["history"] if h["stage_idx"] == 1]
+
+
+# HITL run 2 (diagnosis): the pitch was pinned at PITCH_MIN (-35) on every S2 row
+# because the server's target_alt_m is ~220 km (telemetry has no target echo, but
+# the twin at 220 km reproduces the run to ~3%: -1736 x 1574 km vs the server's
+# -1692 x 1535 km, fuel_exhausted at 385.5 s, S2 pitch -35 throughout), not
+# because the thrust keys were zero. The 400 km-tuned S1 (5 deg bend) left the
+# stack too high for S2 to cancel the climb inside PITCH_MIN.
+RUN2 = {"apoapsis_m": 1534.5e3, "periapsis_m": -1691.8e3, "t": 385.5}
+
+
+def test_regression_run2_is_reproduced_and_fixed():
+    r, rows = _s2_rows(OLD_SCRIPT, target_alt_m=220e3, zero_upper_stage_telem=False)
+    assert rows and all(h["pitch_deg"] == -35.0 for h in rows), \
+        sorted(set(h["pitch_deg"] for h in rows))
+    assert r["outcome"] == "fuel_exhausted" and r["t"] == RUN2["t"], (r["outcome"], r["t"])
+    assert abs(r["apoapsis_m"] - RUN2["apoapsis_m"]) < 0.1 * RUN2["apoapsis_m"]
+    assert abs(r["periapsis_m"] - RUN2["periapsis_m"]) < 0.1 * abs(RUN2["periapsis_m"])
+    # the same flight with the fixed script: steered S2, orbit at 220 km
+    for zero in (True, False):
+        r3, rows3 = _s2_rows(SCRIPT, target_alt_m=220e3, zero_upper_stage_telem=zero)
+        assert r3["outcome"] == "orbit" and r3["error"] is None, (zero, r3["outcome"])
+        assert 145e3 < r3["periapsis_m"] and r3["apoapsis_m"] < 300e3
+        pitches = [h["pitch_deg"] for h in rows3]
+        assert max(pitches) - min(pitches) > 10.0, pitches
+
+
+def test_orbit_for_any_target_altitude_180_to_500_km():
+    for tgt in (180e3, 220e3, 300e3, 400e3, 500e3):
+        r = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), vehicle(),
+                                **dict(PAD, target_alt_m=tgt))
+        assert r["outcome"] == "orbit", (tgt, r["outcome"])
+        assert r["periapsis_m"] > tgt - 60e3, (tgt, r["periapsis_m"])
+
+
+def test_hydrolox_upper_stage_orbits_via_measured_exhaust_speed():
+    st = copy.deepcopy(VEHICLE["stages"])
+    st[1].update(propellant="hydrolox", propellant_mass_t=45.0,
+                 engine_count=1, thrust_per_engine_kn=900.0)
+    veh = flight2d.build_vehicle(st, VEHICLE["fairing"], 10.0)
+    veh["stages"][1]["dry_mass_t"] += 3.5
+    for tgt in (220e3, 400e3):
+        r = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), veh,
+                                **dict(PAD, target_alt_m=tgt))
+        assert r["outcome"] == "orbit", (tgt, r["outcome"])
+
+
+def test_guidance_does_not_need_thrust_keys_or_isp():
+    """Orbit with the S2 keys zero (default) or live; the result must not
+    depend on them."""
+    base = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), vehicle(), **PAD)
+    live = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), vehicle(),
+                               zero_upper_stage_telem=False, **PAD)
+    assert base["outcome"] == live["outcome"] == "orbit"
+    assert abs(base["periapsis_m"] - live["periapsis_m"]) < 25000.0
+    assert abs(base["apoapsis_m"] - live["apoapsis_m"]) < 25000.0
+
+
 def test_lint_strict_and_vm_budget():
     lint = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tools", "lint_vm.py"),
@@ -129,7 +209,7 @@ def test_lint_strict_and_vm_budget():
     assert lint.returncode == 0, lint.stdout + lint.stderr
     r = flight2d.fly_ascent(flight2d.load_vm_script(SCRIPT), vehicle(),
                             count_ops=False, **PAD)
-    assert len(repr(r["max_mem_bytes"])) and r["max_mem_bytes"] < 1024
+    assert r["max_mem_bytes"] < 1024
 
 
 if __name__ == "__main__":

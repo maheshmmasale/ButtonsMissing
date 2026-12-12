@@ -20,10 +20,13 @@ SCRIPT = os.path.join(ROOT, "flight_sw", "ascent.py")
 EXTRA = vehicles.unexplained_dry_t()
 
 
-def _variants():
+PAYLOADS_T = (0.0, 10.0)             # empty, and a ~10 t compute-station kit (cargo capacity 13.5 t)
+
+
+def _variants(payload):
     for extra, on in ((0.0, 1), (EXTRA, 0), (EXTRA, 1)):
         for zt in ((), (1,)):
-            yield vehicles.starter_lifter(extra_dry_t=extra, extra_on=on), zt
+            yield vehicles.starter_lifter(payload_t=payload, extra_dry_t=extra, extra_on=on), zt
 
 
 def test_blueprint_masses():
@@ -42,26 +45,28 @@ def test_zero_telemetry_option_zeroes_only_the_chosen_stage():
             seen[telem["stage_idx"]].append((telem["max_thrust_kn"], telem["isp_eff_s"]))
         return step(telem, mem)
 
-    flight2d.fly_ascent(spy, vehicles.starter_lifter(), zero_telem_stages=(1,), **vehicles.STARTER_PAD)
+    flight2d.fly_ascent(spy, vehicles.starter_lifter(), zero_upper_stage_telem=True, **vehicles.STARTER_PAD)
     assert all(f > 0 and i > 0 for f, i in seen[0])
     assert seen[1] and all(f == 0.0 and i == 0.0 for f, i in seen[1])
 
 
 def test_nominal_reaches_orbit_in_every_variant():
     step = flight2d.load_vm_script(SCRIPT)
-    for veh, zt in _variants():
-        r = flight2d.fly_ascent(step, veh, zero_telem_stages=zt, **vehicles.STARTER_PAD)
-        assert r["outcome"] == "orbit", (zt, r["outcome"], r["error"])
-        assert r["peak_q_pa"] < 40000.0 and r["peak_g"] < 8.0
+    for payload in PAYLOADS_T:
+        for veh, zt in _variants(payload):
+            r = flight2d.fly_ascent(step, veh, zero_upper_stage_telem=bool(zt), **vehicles.STARTER_PAD)
+            assert r["outcome"] == "orbit", (payload, zt, r["outcome"], r["error"])
+            assert r["peak_q_pa"] < 40000.0 and r["peak_g"] < 8.0
 
 
 def test_dispersion_sweep_with_30ms_shear():
     step = flight2d.load_vm_script(SCRIPT)
     cases = flight2d.dispersion_cases(24)
-    for veh, zt in _variants():
-        n_ok, res = flight2d.sweep(step, veh, cases, zero_telem_stages=zt,
-                                   **dict(vehicles.STARTER_PAD, live_wind_shear_ms=30.0))
-        assert n_ok == len(cases), (zt, [r["outcome"] for r in res if r["outcome"] != "orbit"])
+    for payload in PAYLOADS_T:
+        for veh, zt in _variants(payload):
+            n_ok, res = flight2d.sweep(step, veh, cases, zero_upper_stage_telem=bool(zt),
+                                       **dict(vehicles.STARTER_PAD, live_wind_shear_ms=30.0))
+            assert n_ok == len(cases), (payload, zt, [r["outcome"] for r in res if r["outcome"] != "orbit"])
 
 
 if __name__ == "__main__":
