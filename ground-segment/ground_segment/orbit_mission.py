@@ -249,13 +249,20 @@ VEHICLE_FDIR_FOR_PAYLOAD = "ad14d67d30fd"   # must already be bound to the launc
 
 @dataclass(frozen=True)
 class PowerKit:
-    """dan-24's LEO power-beaming kit: packed at the pad, flown in launch_transit.kits, deployed in orbit."""
+    """Earth-buildable LEO power kit: packed at the pad, flown in launch_transit.kits, deployed in orbit.
 
-    blueprint_name: str = "bm-power-leo-1"
+    v1 (2 x solar_power_transmitter) was refused at kit_build, receipt seq 4362: the transmitter has an
+    off-Earth BOM and needs a Vacuum Orbital Shipyard. These modules have no off-Earth BOM (catalog
+    fab_rare/semiconductors/pgms/thorium all 0). 11.0 t (3.0 + 4 x 0.85 + 2 x 1.8 + 1.0), 7 of 8 slots,
+    480 kW generation vs 17.5 kW draw, 63 kW heat vs 186 kW reject. mass_t is the qualified ascent ceiling.
+    """
+
+    blueprint_name: str = "bm-power-leo-2"
     frame: str = "frame_orbital"
-    modules: tuple[str, ...] = ("solar_power_transmitter", "solar_power_transmitter", "radiator")
-    label: str = "bm-power-kit-1"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
-    deploy_label: str = "bm-power-1"
+    modules: tuple[str, ...] = ("solar_array", "solar_array", "solar_array", "solar_array",
+                                "power_beamer", "power_beamer", "radiator")
+    label: str = "bm-power-kit-2"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
+    deploy_label: str = "bm-power-2"
     mass_t: float = 11.6
     duty_cycle: float = 1.0
     beam_target: str = ""                  # optional power_beam_target_node (the docs don't require it)
@@ -309,7 +316,7 @@ def payload_mission(
         {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
          "require_weather": weather.directive(), "preapprove": ["kit_deploy", "bind_payload_fdir"], **ok},
         _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
-              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240,
+              capture={"var": "DEPLOYED", "prefix": "asm", "new_assembly": True}, receipt_timeout_ticks=240,
               fail_hint=("the kit may need unloading to node inventory first: deploy_kit unpacks a stowed kit at its "
                          "current node, and whether a kit carried by the lifter counts is unverified; read the receipt "
                          "text, unload/transfer the kit, then unblock"), **ok),
@@ -317,6 +324,21 @@ def payload_mission(
               ["bound", f"'{pay_name}'", "{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
         _step("payload_policy", [policy], ["{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
     ]
+    # Identifiers that make a server refusal (ok:false) attributable to the step, so it BLOCKS with the
+    # summary at once instead of timing out as "outcome unknown" (#121; live seq 4362 named the blueprint).
+    refusal = {
+        "kit_blueprint": [f"'{kit.blueprint_name}'"],
+        "kit_build": [f"'{kit.blueprint_name}'", kit.label, "{BP}"],
+        "upload_ascent": [f"'{asc_name}'"],
+        "bind_ascent": [f"'{asc_name}'"],
+        "upload_payload_fdir": [f"'{pay_name}'"],
+        "launch": [assembly_id, kit.label],
+        "kit_deploy": [kit.label, kit.deploy_label],
+        "bind_payload_fdir": [f"'{pay_name}'", "{DEPLOYED}"],
+        "payload_policy": ["{DEPLOYED}"],
+    }
+    for st in steps:
+        st["refusal_contains"] = refusal[st["name"]]
     spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "kit_label": kit.label, "ascent_sha12": asc, "payload_fdir_sha12": pay,
             "seeded": {"vehicle_fdir_sha12": VEHICLE_FDIR_FOR_PAYLOAD, "min_fuel_t": 519.0,
                        "note": "steps 1-6 (buy x3, refuel, vehicle FDIR upload+bind) done live, receipts 2833-2843"},
@@ -381,6 +403,11 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     if by["bind_payload_fdir"]["actions"][0].get("assembly_id") != "{DEPLOYED}" or \
             by["payload_policy"]["actions"][0].get("assembly_id") != "{DEPLOYED}":
         problems.append("payload FDIR bind and set_policy must target the captured {DEPLOYED} assembly")
+    if (by["kit_deploy"].get("capture") or {}).get("new_assembly") is not True:
+        problems.append("kit_deploy must capture DEPLOYED as a NEW assembly (never the launcher or a pre-existing one)")
+    for st in steps:
+        if not st.get("refusal_contains"):
+            problems.append(f"step {st['name']} needs refusal_contains so a server refusal blocks with its summary (#121)")
     if (by["kit_blueprint"].get("capture") or {}).get("var") != "BP" or (by["kit_deploy"].get("capture") or {}).get("var") != "DEPLOYED":
         problems.append("kit_blueprint must capture BP and kit_deploy must capture DEPLOYED")
     return problems
@@ -468,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return 2
     mission_id = args.mission_id or (
-        f"payload-{args.assembly}-{spec['ascent_sha12']}-{spec['payload_fdir_sha12']}" if args.payload_kit
+        f"payload-{args.assembly}-{spec['kit_label']}-{spec['ascent_sha12']}-{spec['payload_fdir_sha12']}" if args.payload_kit
         else f"orbit-{spec.get('ascent_sha12', 'build')}-{spec.get('fdir_sha12', '')}".rstrip("-"))
     print(f"mission_id {mission_id}\n{_show(spec)}")
     if not args.post:

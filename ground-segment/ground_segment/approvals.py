@@ -4,9 +4,12 @@ import hmac
 import json
 import os
 
-from fastapi import Depends, Header, HTTPException
+from decimal import Decimal
+
+from fastapi import Body, Depends, Header, HTTPException
 
 from .audit import AuditLog
+from .budget import MICRO, TEAM_USD
 from .gate import econ_ok, econ_record, endgame_ok, fresh_pulse, stopped
 from .policy import allowed, pause
 from .resources import actions, conflicts
@@ -73,6 +76,19 @@ def write_key(x_swarm_write_key: str = Header("")):
 
 
 def routes(app, db, engine=None):
+    @app.post("/swarm/budget", dependencies=[Depends(write_key)])
+    async def update_budget(external_usd: Decimal = Body(embed=True, ge=0, le=TEAM_USD)):
+        # External spend is cumulative. Do not let a stale update restore credit.
+        cfg = (db.get_cache("swarm_runtime") or {}).get("data", {})
+        prior = (db.get_cache("swarm_external_usd") or {}).get("data", "0")
+        if external_usd < max(Decimal(prior), Decimal(cfg.get("external_floor", "0"))):
+            raise HTTPException(409, "External spend cannot decrease")
+        db.set_cache("swarm_external_usd", str(external_usd))
+        spent = (db.get_cache("swarm_spend") or {}).get("data", 0)
+        if external_usd + Decimal(spent) / MICRO >= TEAM_USD * Decimal("0.8"):
+            pause(db, "budget")
+        return {"external_usd": str(external_usd)}
+
     @app.post("/swarm/stop", dependencies=[Depends(write_key)])
     async def stop():
         pause(db, "operator")

@@ -272,6 +272,8 @@ def test_provider(world, mode, capsys):
         assert budget.spent() > 1010
     else:
         assert budget.spent() == 1010
+        if mode == "max_tokens":
+            assert world.get_cache("swarm_truncated")["data"] == 1
         assert '"cache_read_input_tokens": 950' in capsys.readouterr().out
 
 
@@ -688,3 +690,67 @@ def test_reserve_changed_after_selection(world, monkeypatch, human):
         assert step(w)["result"] == "held"
     assert not world.get_cache("approval:" + mid)
     assert not w.engine.list_missions()
+
+
+@pytest.mark.parametrize("status,keep", [(400, False), (401, False), (408, True),
+                                         (409, True), (429, True), (500, True), (None, False)])
+def test_budget_on_request_failure(world, status, keep):
+    budget = Budget(world, (Decimal(1),) * 4, Decimal(0))
+    prior = budget.reserve(10, 5)
+    model = Claude("fixture", "fixture", budget)
+
+    def handle(request):
+        if request.url.path.endswith("count_tokens"):
+            return httpx.Response(200, json={"input_tokens": 100})
+        payload = json.loads(request.content)
+        assert payload["output_config"]["format"]["type"] == "json_schema"
+        assert payload["output_config"]["effort"] == "low"
+        if status is None:
+            raise httpx.ConnectError("before sending")
+        return httpx.Response(status)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await model.choose({}, client)
+
+    with pytest.raises(httpx.HTTPError):
+        asyncio.run(run())
+    assert budget.spent() > prior if keep else budget.spent() == prior
+
+
+def test_external_budget_requires_write_key_and_stops(world, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ground_segment.approvals import routes
+    from ground_segment.swarm_status import snapshot
+
+    app = FastAPI()
+    routes(app, world)
+    monkeypatch.setenv("SWARM_WRITE_KEY", "fixture")
+    c = TestClient(app)
+    url = "/swarm/budget"
+    assert c.post(url, json={"external_usd": 400}).status_code == 403
+    c.headers["X-Swarm-Write-Key"] = "fixture"
+    assert c.post(url, json={"external_usd": -1}).status_code == 422
+    assert c.post(url, json={"external_usd": 400}).status_code == 200
+    assert c.post(url, json={"external_usd": 399}).status_code == 409
+    assert snapshot(world)["external_usd"] == 400 and snapshot(world)["paused"]
+    budget = Budget(world, (Decimal(1),) * 4, Decimal(0))
+    with pytest.raises(ValueError, match="exhausted"):
+        budget.reserve(101_000_000, 1)
+
+
+def test_chat_releases_rejected_reservation(world):
+    budget = Budget(world, (Decimal(1),) * 4, Decimal(0))
+    reserved = budget.reserve(100, 100)
+    world.set_cache("chat_spend", 25 + reserved)
+
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(400))
+        async with httpx.AsyncClient(transport=transport) as client:
+            await budget.post_reserved(client, "https://fixture.invalid", reserved, chat=True)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(run())
+    assert budget.spent() == 0
+    assert world.get_cache("chat_spend")["data"] == 25

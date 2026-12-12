@@ -50,6 +50,7 @@ from astrokit import wire
 from .db import GroundStore
 from .log import log_event
 
+LOCK_ORPHAN_S = 60
 EVIDENCE_KINDS = ("flight_playback", "assay_discovery", "event")
 DEFAULT_RECEIPT_TIMEOUT_TICKS = 16  # the server retains only 16 ticks of stream
 DEFAULT_EVIDENCE_TIMEOUT_TICKS = 64
@@ -227,7 +228,7 @@ class MissionEngine:
             return obj
 
         out = dict(step)
-        for field in ("actions", "receipt", "evidence"):
+        for field in ("actions", "receipt", "evidence", "refusal_contains"):
             if field in step:
                 out[field] = fill(step[field], field)
         return out, sorted(missing)
@@ -259,6 +260,9 @@ class MissionEngine:
                   "step": step["name"], "at": _now()}
         pre: list[tuple[int, dict[str, Any]]] = []
         if chain:
+            if (m["spec"].get("name") != "orbit-payload" or step["name"] != "launch"
+                    or step.get("preapprove") != ["kit_deploy", "bind_payload_fdir"]):
+                raise ValueError("chain pre-approval is only for an orbit-payload launch (kit_deploy + bind_payload_fdir)")
             names = [s["name"] for s in m["spec"]["steps"]]
             for name in step.get("preapprove") or []:
                 if name not in names or names.index(name) <= step_index:
@@ -293,6 +297,87 @@ class MissionEngine:
             return rec["actions_sha"] == self.actions_sha(resolved["actions"])
         # pre-approved with an earlier step: bound to the action template; only engine-captured ids vary
         return rec.get("template_sha") == self.actions_sha(m["spec"]["steps"][step_index]["actions"])
+
+    def _capture_problem(self, m: dict[str, Any], cap: dict[str, Any], created: str) -> str:
+        """A `new_assembly` capture must be an assembly this receipt created: never the launcher, never one
+        named earlier in the mission or already captured, never one seen in telemetry before this step began."""
+        if not cap.get("new_assembly"):
+            return ""
+        spec = m["spec"]
+        if created == spec.get("assembly_id"):
+            return "it is the launcher itself"
+        earlier = json.dumps([st.get("actions") for st in spec["steps"][: m["step_index"]]])
+        if f'"{created}"' in earlier or created in self.variables(m["mission_id"]).values():
+            return "it is an assembly named earlier in this mission"
+        rows = self.store._fetchall(
+            "SELECT payload_json FROM stream_packets WHERE kind = 'telemetry_pulse' AND stream_epoch = ? AND seq <= ? "
+            "ORDER BY seq DESC LIMIT 200",
+            (m["baseline_epoch"], m["baseline_seq"]),
+        )
+        for r in rows:
+            try:
+                assemblies = json.loads(r["payload_json"]).get("assemblies") or []
+            except (TypeError, ValueError):
+                continue
+            if any(a.get("assembly_id") == created for a in assemblies):
+                return "it already existed before this deploy step"
+        return ""
+
+    def _void_preapprovals(self, m: dict[str, Any], tick: int, why: str) -> int:
+        """Drop template pre-approvals of later steps (they must then be approved explicitly)."""
+        n = 0
+        for j in range(m["step_index"] + 1, len(m["spec"]["steps"])):
+            key = f"step_approval:{m['mission_id']}:{j}:0"
+            rec = (self.store.get_cache(key) or {}).get("data") or {}
+            if rec.get("template_sha"):
+                self.store.set_cache(key, {"voided": why, "at": _now()})
+                n += 1
+        if n:
+            self._log(m, "PREAPPROVALS_VOIDED", tick, f"{n} pre-approval(s) voided: {why}")
+        return n
+
+    def confirm_capture(self, mission_id: str, var: str, value: str, actor: str) -> dict[str, Any]:
+        """Named human accepts a rejected capture's exact id (never the launcher). Audited; later steps still
+        need explicit approvals (their pre-approvals were voided)."""
+        m = self.get_mission(mission_id)
+        sus = (self.store.get_cache(f"capture_suspect:{mission_id}") or {}).get("data") or {}
+        if m is None or m["status"] != "BLOCKED" or not sus or sus.get("var") != var:
+            raise ValueError("no rejected capture awaiting confirmation for this mission/var")
+        if not actor.strip():
+            raise ValueError("approver name required")
+        if value != sus["value"]:
+            raise ValueError(f"confirm the receipt's id {sus['value']!r} exactly")
+        if value == m["spec"].get("assembly_id"):
+            raise ValueError("the launcher can never be the deployed payload assembly")
+        rec = {"var": var, "value": value, "actor": actor.strip(), "why_rejected": sus.get("why"), "at": _now()}
+        from .audit import AuditLog
+
+        try:
+            AuditLog(self.store).append("operator", "capture_confirmed", {"mission_id": mission_id, **rec})
+        except Exception as exc:
+            raise ValueError(f"confirmation not recorded: audit write failed ({type(exc).__name__}: {exc})") from exc
+        self.store.set_cache(f"capture_confirmed:{mission_id}:{sus['step_index']}", rec)
+        self.store.set_cache(f"capture_suspect:{mission_id}", {})
+        self.unblock(mission_id)
+        return rec
+
+    def claim_lock(self, key: str, mission_id: str) -> str:
+        """Atomic first-writer-wins lock row; returns the holder. A holder mission that is DONE or gone is replaced."""
+        self._insert_ignore("kv_cache", {"cache_key": key, "value_json": json.dumps({"mission_id": mission_id}),
+                                         "updated_at": _now()})
+        row = self.store._fetchone("SELECT value_json, updated_at FROM kv_cache WHERE cache_key = ?", (key,))
+        holder = json.loads(row["value_json"]).get("mission_id") if row else ""
+        if holder and holder != mission_id:
+            hm = self.get_mission(holder)
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(row["updated_at"]))).total_seconds()
+            # A holder whose mission was never created (e.g. refused by manual review) frees the lock after
+            # LOCK_ORPHAN_S; within that window it still holds, closing the claim -> create race.
+            if (hm is not None and hm["status"] == "DONE") or (hm is None and age > LOCK_ORPHAN_S):
+                self.store._execute("UPDATE kv_cache SET value_json = ?, updated_at = ? WHERE cache_key = ? AND value_json = ?",
+                                    (json.dumps({"mission_id": mission_id}), _now(), key, row["value_json"]))
+                row = self.store._fetchone("SELECT value_json FROM kv_cache WHERE cache_key = ?", (key,))
+                holder = json.loads(row["value_json"]).get("mission_id")
+        return holder
 
     # ------------------------------------------------------------ public API
     def create_mission(self, mission_id: str, spec: dict[str, Any]) -> dict[str, Any]:
@@ -338,6 +423,8 @@ class MissionEngine:
     def resume(self) -> list[dict[str, Any]]:
         """Call once at process start: log where each unfinished mission continues from."""
         resumed = []
+        for m in self.list_missions("RUNNING") + self.list_missions("BLOCKED"):
+            self._void_preapprovals(m, self._cursor()[2], "process restart")
         for m in self.list_missions("RUNNING"):
             ver = self.verifications(m["mission_id"])
             last = ver[-1] if ver else None
@@ -509,6 +596,16 @@ class MissionEngine:
             created = str(data.get("created_id") or "")
             if not created.startswith(cap.get("prefix", "")):
                 return self._block(m, tick, f"capture_failed: receipt created_id {created!r} is not {cap.get('prefix')}-* for {cap['var']}")
+            problem = self._capture_problem(m, cap, created)
+            if problem:
+                confirmed = (self.store.get_cache(f"capture_confirmed:{m['mission_id']}:{m['step_index']}") or {}).get("data") or {}
+                if not (confirmed.get("value") == created and created != m["spec"].get("assembly_id")):
+                    self._void_preapprovals(m, tick, f"capture of {cap['var']} rejected")
+                    self.store.set_cache(f"capture_suspect:{m['mission_id']}", {"var": cap["var"], "value": created,
+                                                                                "step_index": m["step_index"], "why": problem})
+                    return self._block(m, tick, f"capture_rejected: {cap['var']}={created} ({problem}); nothing was bound. "
+                                                f"A named human must confirm this id (POST /missions/{m['mission_id']}/captures/"
+                                                f"{cap['var']}/confirm) and then approve the next step explicitly")
             vals = self.variables(m["mission_id"])
             vals[cap["var"]] = created
             self.store.set_cache("mission_vars:" + m["mission_id"], vals)
@@ -521,6 +618,14 @@ class MissionEngine:
 
     @staticmethod
     def _receipt_matches(step: dict[str, Any], key: str, data: dict[str, Any]) -> bool:
+        # A definitive server refusal that names this step (any of `refusal_contains`: blueprint, kit label,
+        # program, assembly) is this step's receipt: it then BLOCKS with its summary instead of timing out as
+        # "outcome unknown" (#121, live seq 4362). Refusals that don't name the step still never count.
+        refusal = step.get("refusal_contains") or []
+        if refusal and data.get("ok") is False and data.get("idempotency_key") is None:
+            text = f"{data.get('summary') or ''} {data.get('created_id') or ''}"
+            if any(s and s in text for s in refusal):
+                return True
         spec = step.get("receipt")
         if spec and spec.get("contains") and data.get("idempotency_key") is None:
             text = f"{data.get('summary') or ''} {data.get('created_id') or ''}"

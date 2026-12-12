@@ -141,8 +141,10 @@ class Claude:
         # Allow headroom for provider-side accounting differences. Never retry ambiguous charges.
         limit = MAX_OUTPUT // 2 if unattended() else MAX_OUTPUT
         reserved = self.budget.reserve(size + max(128, size // 4), limit)
-        result = await client.post(
+        result = await self.budget.post_reserved(
+            client,
             MESSAGES,
+            reserved,
             headers=self.headers,
             json=dict(
                 payload,
@@ -156,13 +158,13 @@ class Claude:
                 },
             ),
         )
-        data = result.raise_for_status().json()
+        data = result.json()
         usage = data["usage"]
         cost = self.budget.settle(reserved, usage)
         log_event(
             "swarm",
             "usage",
-            model=MODEL,
+            model=data.get("model", MODEL),
             cost_microusd=cost,
             **{name: usage.get(name, 0) for name in FIELDS},
         )
@@ -175,7 +177,7 @@ class Claude:
             "",
         )
         self.last_call = {
-            "model": MODEL,
+            "model": data.get("model", MODEL),
             "stop_reason": data.get("stop_reason"),
             "text": text,
             "usage": {name: usage.get(name, 0) for name in FIELDS},
@@ -183,7 +185,12 @@ class Claude:
             "cost_microusd": cost,
         }
         if data.get("stop_reason") != "end_turn":
-            log_event("swarm", "incomplete", reason=data.get("stop_reason"))
+            if data.get("stop_reason") == "max_tokens":
+                db = self.budget.store
+                count = (db.get_cache("swarm_truncated") or {}).get("data", 0)
+                db.set_cache("swarm_truncated", count + 1)
+            log_event("swarm", "incomplete", reason=data.get("stop_reason"),
+                      category=(data.get("stop_details") or {}).get("category"))
             return Decision(choice="WAIT", reason="uncertain")
         return Decision.model_validate_json(text)
 
@@ -540,6 +547,6 @@ def configured(engine, settings):
         proposals = [Proposal.model_validate(p) for p in cfg["proposals"]]
     audit = AuditLog(engine.store)
     engine.store.set_cache(
-        "swarm_runtime", {"mode": mode, "cap": float(budget.cap_usd)}
+        "swarm_runtime", {"mode": mode, "cap": float(budget.cap_usd), "external_floor": str(budget.external_usd)}
     )
     return Orchestrator(engine, model, proposals, mode == "live", audit=audit)

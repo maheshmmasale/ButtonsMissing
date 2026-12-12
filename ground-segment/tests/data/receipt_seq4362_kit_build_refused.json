@@ -1,0 +1,1 @@
+{"created_id": null, "ok": false, "summary": "blueprint 'bm-power-leo-1' requires Vacuum Orbital Shipyard assembly (use_local_fabrication=true at an orbital node with a deployed shipyard_core and required off-Earth BOM: 0.00t thorium, 0.80t refined_rare, 0.00t pgms, 0.90t zero_g_semiconductors)", "tick": 3767}

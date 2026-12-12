@@ -1,0 +1,4 @@
+epoch,tick,candidates,choice,baseline,agreement
+1,1,repay-6,WAIT,WAIT,True
+1,25,repay-6,WAIT,WAIT,True
+1,49,,WAIT,WAIT,True
