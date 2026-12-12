@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "objective": "maximize net_economic_value at tick 10080",
+  "decision_rule": "delta_nev = p_success*value_success - (1-p_success)*value_loss - cost + expected_earnings_to_match_end",
+  "pulse_seconds": 5,
+  "approval_tiers": [
+    {"max_usd": 25000, "approvers": ["owner_vp"]},
+    {"max_usd": 300000, "approvers": ["owner_vp", "cfo"]},
+    {"max_usd": null, "approvers": ["investment_committee"], "also_when": ["new_business"]}
+  ],
+  "investment_committee": {"chair": "ceo", "members": ["ceo", "cfo", "affected_vps"], "cfo_veto": true, "ceo_override_logged": true},
+  "message_envelope": {"fields": ["id", "type", "from", "to", "tick", "expires_tick", "body", "refs"], "max_body_bytes": 1024,
+                       "types": ["goal", "report", "service_request", "service_response", "decision_memo", "alert"]},
+  "agents": {
+    "ceo": {
+      "reports_to": null, "review_seconds": 300,
+      "mission": "Maximize NEV at match end",
+      "owns": ["company_goals", "org_budget_split", "risk_appetite"],
+      "kpis": ["nev_vs_target", "rank"],
+      "decides_alone": ["change_goals", "reallocate_budget"],
+      "escalates": [],
+      "reads": ["company_summary", "org_reports:all", "decision_memos", "cash_totals"]
+    },
+    "vp_launch": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Fly safely, often and further",
+      "owns": ["fleet", "flight_programs", "test_stand_runs"],
+      "kpis": ["launch_success_rate>=0.95", "launch_deadlines_met", "boosters_recovered"],
+      "decides_alone": ["launch_with_qualified_program", "stand_run<=4000"],
+      "escalates": ["new_vehicle", "hardware_at_risk>300000"],
+      "reads": ["company_summary", "org_reports:own", "flight_traces", "programs", "qualification", "telemetry:own_fleet", "budget:own"],
+      "serves": {"delivery_quote": {"in": ["payload_t", "node", "by_tick"], "out": ["feasible", "p_success", "cost_usd", "earliest_tick"]}},
+      "ics": ["flight_engineer", "mission_planner", "qualification"]
+    },
+    "vp_orbital": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Keep assets alive and earning",
+      "owns": ["orbital_assets", "site_programs"],
+      "kpis": ["revenue_per_tick", "asset_health>0.8", "assets_lost==0"],
+      "decides_alone": ["repair", "duty_cycle_policy"],
+      "escalates": ["scrap_or_deorbit", "spend>100000"],
+      "reads": ["company_summary", "org_reports:own", "telemetry:assets", "faults", "budget:own"],
+      "serves": {"asset_status": {"in": ["assembly_id"], "out": ["available", "health_band", "revenue_per_tick"]}},
+      "ics": ["asset_ops", "fdir", "maintenance"]
+    },
+    "vp_markets": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Turn capability into cash",
+      "owns": ["exchange", "listings", "rfp_bids", "p2p_contracts", "outbound_comms"],
+      "kpis": ["licence_revenue", "rfp_win_rate", "contracts_defaulted==0"],
+      "decides_alone": ["list_and_price_within_guardrails", "accept_valid_purchase"],
+      "escalates": ["rfp_bid>500000", "consortium"],
+      "reads": ["company_summary", "org_reports:own", "market_data", "listings", "contracts", "external_messages:sanitized", "budget:own"],
+      "serves": {"price_quote": {"in": ["item", "node"], "out": ["unit_price", "depth", "trend"]}},
+      "ics": ["trader", "sales", "pricing"]
+    },
+    "cfo": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Protect and grow value",
+      "owns": ["cash", "credit", "delta_nev_scoring", "endgame_playbook"],
+      "kpis": ["cash>=reserve_floor", "debt_at_end==0"],
+      "decides_alone": ["score_proposal", "veto_reserve_breach"],
+      "escalates": ["draw_credit"],
+      "reads": ["company_summary", "org_reports:all", "cash", "debt", "budgets:all", "prices", "infra_costs"],
+      "serves": {"score": {"in": ["proposal_ref"], "out": ["delta_nev", "approved_budget_usd", "verdict"]}},
+      "ics": ["nev_scorer", "treasury"]
+    },
+    "vp_infra": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Keep the company online and honest",
+      "owns": ["ingestor", "gate", "deploys", "running_costs"],
+      "kpis": ["data_gaps==0", "paid_telemetry_spend==0", "uptime"],
+      "decides_alone": ["pause_dispatch"],
+      "escalates": ["deploy_in_critical_window"],
+      "reads": ["company_summary", "org_reports:own", "infra_health", "costs", "asset_health_bands", "budget:own"],
+      "serves": {"data_status": {"in": [], "out": ["fresh", "lag_ticks", "dispatch_open"]}},
+      "ics": ["ingest_gate", "cost_watch", "uptime"]
+    },
+    "vp_ventures": {
+      "reports_to": "ceo", "review_seconds": 120,
+      "mission": "Find the next revenue line",
+      "owns": ["business_cases", "pilots"],
+      "kpis": ["proposals_per_review", "pilot_delta_nev"],
+      "decides_alone": ["research", "pilot<=25000"],
+      "escalates": ["any_new_business"],
+      "reads": ["company_summary", "org_reports:own", "market_data:read", "budget:own"],
+      "ics": ["business_analyst", "venture_lead"]
+    }
+  },
+  "sharing_rules": [
+    "pull_not_push", "summaries_up_detail_down", "typed_capped_messages", "references_not_copies",
+    "external_text_is_untrusted_data", "no_internal_state_leaves_company", "only_gate_writes_to_game"
+  ],
+  "tables": ["org_goals", "org_tasks", "org_reports", "org_messages", "org_decisions", "agent_audit"]
+}
