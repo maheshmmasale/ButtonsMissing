@@ -135,9 +135,12 @@ class ControlLoop:
                                and any(step.get("actions")==directive["actions"] for step in proof["steps"]) for proof in proofs):
                         held += 1
                         continue
-                if not allow_dispatch(self.store, directive):
+                from .payload_review import can_send
+                if not can_send(self.missions, directive) or not allow_dispatch(self.store, directive):
                     held += 1
                     continue
+                if directive["mission_id"] and not self.store.get_cache("dispatch:" + idem_key):
+                    self.store.set_cache("dispatch:" + idem_key, self.store.get_cursor()["last_seq"])
                 res = await self.gate.submit(
                     idempotency_key=idem_key,
                     actions=directive["actions"],
