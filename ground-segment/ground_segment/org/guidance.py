@@ -64,6 +64,7 @@ def active(org, tick: int, agent: str | None = None, limit: int = 20) -> list[di
 
 def retire(org, guidance_id: str) -> None:
     org.db._execute("UPDATE org_guidance SET status='retired' WHERE guidance_id=?", (guidance_id,))
+    org.db._execute("UPDATE org_tasks SET status='done' WHERE status='open' AND task_id LIKE ?", (f"guidance:{guidance_id}:%",))
 
 
 def for_context(org, tick: int, agent: str, max_chars: int = 2000) -> list[str]:
@@ -110,10 +111,13 @@ FORM_HTML = """<section id=guidance-form><h2>Send guidance to the company</h2>
 <br><textarea id=g-text rows=5 style="width:100%;max-width:900px" maxlength=4000 placeholder="Your guidance..."></textarea><br>
 <button onclick="sendGuidance()">Send</button> <span id=g-out class=d></span>
 <script>
-var paused=false;['g-text','g-key','g-to'].forEach(function(i){document.getElementById(i).addEventListener('focus',function(){paused=true;
- var m=document.querySelector('meta[http-equiv=refresh]');if(m){m.remove();window.stop&&0;}});});
-async function sendGuidance(){var o=document.getElementById('g-out');
- var r=await fetch('/guidance',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Key':document.getElementById('g-key').value},
- body:JSON.stringify({to:document.getElementById('g-to').value,text:document.getElementById('g-text').value})});
- o.textContent=r.ok?'Sent. Reloading...':'Failed ('+r.status+')';if(r.ok){setTimeout(function(){location.reload()},800);}}
+async function sendGuidance(){var o=document.getElementById('g-out'),t=document.getElementById('g-text'),k=document.getElementById('g-key');
+ if(!k.value){o.textContent='Type the board key first.';k.focus();return;}
+ if(!t.value.trim()){o.textContent='Write the guidance first.';t.focus();return;}
+ o.textContent='Sending...';
+ try{var r=await fetch('/guidance',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Key':k.value},
+  body:JSON.stringify({to:document.getElementById('g-to').value,text:t.value.trim()})});
+  if(r.ok){t.value='';o.textContent='Sent. It is read in the next review.';setTimeout(function(){location.reload()},1200);}
+  else{o.textContent=r.status==403?'Board key is wrong.':r.status==422?'Text is empty or longer than 4000 characters.':'Failed ('+r.status+')';}
+ }catch(err){o.textContent='Could not reach the portal. Try again.';}}
 </script></section>"""

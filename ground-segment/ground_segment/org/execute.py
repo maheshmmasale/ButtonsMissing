@@ -177,8 +177,13 @@ class Executor:
             row = get(self.org, mid)
             if row and not (row["status"] == "shadowed" and self.mode != "shadow"):
                 continue   # sent / failed / refused / blocked / awaiting_board / already shadowed: nothing to do
-            ok, _reason = self.eligible(d)
-            if not ok:
+            if d.get("kind") == "launch_payload":
+                continue   # payload launches are run (and queued) by the launch driver, with its own safety checks
+            ok, reason = self.eligible(d)
+            if not ok:   # approved, but there is no safe automatic path yet: say so in the queue instead of staying silent
+                if not row and reason not in ("memo verdict is not approve", "already sent") and not reason.startswith("status"):
+                    record(self.org, mid, d["decision_id"], self.mode, "not_executable", f"approved; needs a person: {reason}", None, tick)
+                    out.append({"execution_id": mid, "status": "not_executable"})
                 continue
             n = len(d["actions"])
             if self.mode == "shadow":

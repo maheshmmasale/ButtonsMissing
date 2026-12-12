@@ -1,4 +1,4 @@
-"""Short-lived worker subagents that a VP spins up (max 2 per review) and closes when the one task is done."""
+"""Short-lived worker subagents that a VP spins up (up to llm.MAX_WORKERS_PER_VP per review, run side by side) and closes when the one task is done."""
 
 from __future__ import annotations
 
@@ -56,6 +56,10 @@ async def run(brain, org, vp: str, role: str, task: str, facts: dict) -> dict:
     tick = int(facts.get("tick") or 0)
     wid = spawn(org, vp, role, task, tick, llm.WORKER_MODEL)
     ctx = {"task": task[:400], "view": view(vp, facts), "company_rules": llm._rules(org, tick, vp)}
+    if role in ("researcher", "auditor"):   # evidence for investigations: this VP's own recent decisions and why they went that way
+        ctx["decisions"] = [{"title": d.get("title"), "status": d.get("status"), "delta_nev": d.get("delta_nev"),
+                             "verdict": (d.get("memo") or {}).get("verdict"), "tick": d.get("tick")}
+                            for d in org.decisions(limit=40) if d.get("proposer") == vp][:6]
     before = brain.totals["worker_usd"]
     out = await brain.call_worker(vp, role, ctx)
     cost = max(0.0, brain.totals["worker_usd"] - before)

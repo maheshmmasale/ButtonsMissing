@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 
+from ..log import log_event
 from . import charters, constants, messages, workers
 from .world import view
 
@@ -47,7 +48,7 @@ CAPABILITIES = Path(__file__).with_name("capabilities.json")
 RATES_PER_MTOK = {"input_tokens": 8.0, "output_tokens": 40.0, "cache_creation_input_tokens": 10.0, "cache_read_input_tokens": 0.20}
 
 VPS = [a for a in charters.agents() if a != "ceo"]
-ROLES = ["analyst", "engineer", "planner", "auditor"]
+ROLES = ["researcher", "analyst", "engineer", "planner", "auditor"]
 UNIFIED_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["directive", "focus_org", "budget_scale", "assessment", "ask", "spawn"],
@@ -57,7 +58,7 @@ UNIFIED_SCHEMA = {
         "budget_scale": {"type": "string", "enum": ["0.5", "1.0", "1.5"]},
         "assessment": {"type": "string"},
         "ask": {"type": "string"},
-        "spawn": {"type": "array", "maxItems": MAX_WORKERS_PER_VP,
+        "spawn": {"type": "array",   # no maxItems: structured outputs reject it; the cap is enforced in review()
                   "items": {"type": "object", "additionalProperties": False, "required": ["role", "task"],
                             "properties": {"role": {"type": "string", "enum": ROLES}, "task": {"type": "string"}}}}}}
 CEO_SCHEMA = VP_SCHEMA = UNIFIED_SCHEMA   # aliases: one byte-identical schema keeps the cached prefix shared
@@ -96,9 +97,11 @@ def role_block(agent: str) -> str:
     contract = ("Reply with the JSON object. You fill directive (max 280 chars), focus_org (one VP id) and budget_scale ('0.5','1.0' or '1.5'); "
                 "leave assessment and ask as empty strings and spawn as []."
                 if agent == "ceo" else
-                "Reply with the JSON object. You fill assessment (max 160 chars) and ask (max 160 chars), and optionally spawn: up to 2 short-lived "
-                "worker subagents {role (analyst, engineer, planner or auditor), task} for jobs that need extra analysis; their findings return "
-                "next round in worker_results. Set directive to \"\", focus_org to \"none\" and budget_scale to \"1.0\".")
+                "Reply with the JSON object. You fill assessment (max 160 chars) and ask (max 160 chars), and optionally spawn: up to " + str(MAX_WORKERS_PER_VP) + " short-lived "
+                "worker subagents {role, task}, one narrow task each, run side by side and closed when done. Roles: researcher (investigate a "
+                "question from the data: causes of losses, competitors, markets), analyst (numbers and delta NEV inputs), engineer (designs, "
+                "flight software, fixes), planner (sequences, schedules, transfer windows), auditor (check a claim or a past decision). Their "
+                "findings return next round in worker_results; spawn only work whose answer would change a decision. Set directive to \"\", focus_org to \"none\" and budget_scale to \"1.0\".")
     return (f"You are {agent}. Your mission: {c['mission']}. You decide alone: {', '.join(c.get('decides_alone', [])) or 'nothing'}. "
             f"You escalate: {', '.join(c.get('escalates', [])) or 'nothing'}. {contract}")
 
@@ -122,7 +125,9 @@ def cost_usd(usage: dict, model: str = MODEL) -> float:
 
 @lru_cache(maxsize=None)
 def worker_block(role: str) -> str:
-    return (f"You are a short-lived {role} subagent working for one VP. Do the one task in the context using only the data given. "
+    focus = {"researcher": "Investigate the question: state what the data shows, what it does not show, and the most likely explanation. ",
+             "auditor": "Check the claim against the data and say plainly whether it holds. "}.get(role, "")
+    return (f"You are a short-lived {role} subagent working for one VP. Do the one task in the context using only the data given. {focus}"
             "Never invent numbers. Reply in the requested JSON: result (at most 600 characters), confidence, next_step.")
 
 
@@ -148,7 +153,7 @@ def _guidance(org, tick, agent) -> list:
 class Brain:
     def __init__(self, api_key, kv, cap_usd=3.0, review_seconds=240, http=None, clock=time.monotonic):
         self.api_key, self.kv, self.cap_usd, self.review_seconds = api_key, kv, cap_usd, review_seconds
-        self.http, self.clock, self._last = http, clock, None
+        self.http, self.clock, self._last, self.last_error = http, clock, None, ""
         saved = (kv.get_cache(KV_KEY) or {}).get("data") or {}
         self.totals = {k: saved.get(k, 0) for k in ("calls", "usd", "input_tokens", "output_tokens", "cache_read_tokens",
                                                      "cache_write_tokens", "errors", "refusals", "worker_calls", "worker_usd")}
@@ -159,7 +164,8 @@ class Brain:
     def stats(self) -> dict:
         t = self.totals
         denom = t["cache_read_tokens"] + t["cache_write_tokens"] + t["input_tokens"]
-        return dict(t, cache_hit_ratio=(t["cache_read_tokens"] / denom if t["calls"] and denom else 0), cap_usd=self.cap_usd)
+        return dict(t, cache_hit_ratio=(t["cache_read_tokens"] / denom if t["calls"] and denom else 0), cap_usd=self.cap_usd,
+                    last_error=self.last_error)
 
     def enabled(self) -> bool:
         return bool(self.api_key) and self.api_key != "placeholder" and self.totals["usd"] < self.cap_usd
@@ -167,9 +173,11 @@ class Brain:
     def due(self) -> bool:
         return self._last is None or self.clock() - self._last >= self.review_seconds
 
-    def _fail(self, refusal: bool = False) -> None:
+    def _fail(self, refusal: bool = False, reason: str = "") -> None:
         self.totals["errors"] += 1
         self.totals["refusals"] += refusal
+        self.last_error = reason[:200]
+        log_event("org", "llm_call_failed", level="warning", reason=reason[:200])
         self._save()
 
     async def _post(self, payload: dict):
@@ -184,7 +192,12 @@ class Brain:
         try:
             resp = await self._post(payload)
             if resp.status_code != 200:
-                return self._fail()
+                try:   # the API's own error text (type + message); it never contains our key
+                    err = resp.json().get("error") or {}
+                    why = f"{err.get('type')}: {err.get('message')}"
+                except Exception:  # noqa: BLE001
+                    why = ""
+                return self._fail(reason=f"http {resp.status_code} {why}")
             data = resp.json()
             usage = data.get("usage") or {}
             t = self.totals
@@ -199,15 +212,16 @@ class Brain:
             t["cache_read_tokens"] += usage.get("cache_read_input_tokens") or 0
             t["cache_write_tokens"] += usage.get("cache_creation_input_tokens") or 0
             if data.get("stop_reason") != "end_turn":
-                return self._fail(data.get("stop_reason") == "refusal")
+                return self._fail(data.get("stop_reason") == "refusal", reason=f"stop_reason {data.get('stop_reason')}")
             text = next((b["text"] for b in data.get("content", []) if b.get("type") == "text" and "text" in b), "")
             out = json.loads(text)
             if not isinstance(out, dict) or set(out) != set(schema["required"]):
-                return self._fail()
+                return self._fail(reason="reply did not match the schema")
+            self.last_error = ""
             self._save()
             return out
-        except Exception:  # noqa: BLE001 - a failed review must never hurt the loop
-            return self._fail()
+        except Exception as exc:  # noqa: BLE001 - a failed review must never hurt the loop
+            return self._fail(reason=f"exception {type(exc).__name__}")
 
     async def call(self, agent: str, context: dict, schema: dict) -> dict | None:
         return await self._run(build_payload(agent, context, schema), schema, MODEL)
@@ -257,8 +271,8 @@ class Brain:
                 try:
                     messages.send(org, "report", vp, "ceo", tick,
                                   {"status": status, "top_risk": res["assessment"][:160], "ask": res["ask"][:160]})
-                except messages.MessageError:
-                    self._fail()
+                except messages.MessageError as exc:
+                    self._fail(reason=f"report message rejected: {exc}")
                 wanted = [sp for sp in (res.get("spawn") or [])[:MAX_WORKERS_PER_VP]
                           if isinstance(sp, dict) and sp.get("role") in ROLES and sp.get("task")]
                 wanted = wanted[:max(0, MAX_WORKERS_PER_ROUND - ran)]

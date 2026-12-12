@@ -146,8 +146,10 @@ class OrgStore:
         self.db._execute(
             "INSERT INTO org_decisions (decision_id, proposer, title, kind, cost_usd, delta_nev, memo_json, approvers_json, "
             "votes_json, status, actions_json, tick, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT (decision_id) DO UPDATE SET delta_nev=excluded.delta_nev, memo_json=excluded.memo_json, "
-            "votes_json=excluded.votes_json, status=excluded.status, tick=excluded.tick",
+            "ON CONFLICT (decision_id) DO UPDATE SET proposer=excluded.proposer, title=excluded.title, kind=excluded.kind, "
+            "cost_usd=excluded.cost_usd, delta_nev=excluded.delta_nev, memo_json=excluded.memo_json, approvers_json=excluded.approvers_json, "
+            "votes_json=excluded.votes_json, status=excluded.status, actions_json=excluded.actions_json, tick=excluded.tick, "
+            "created_at=excluded.created_at",
             (did, proposer, title[:160], kind, cost_usd, delta_nev, json.dumps(memo), json.dumps(approvers),
              json.dumps(votes), status, json.dumps(actions), tick, _now()))
         return did

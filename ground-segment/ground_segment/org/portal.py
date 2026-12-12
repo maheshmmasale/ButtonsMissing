@@ -591,7 +591,7 @@ def render_html(snap: dict) -> str:
     tabs = [("overview", "Overview"), ("structure", "Company structure"), ("decisions", "Decisions"), ("rules", "Rules"),
             ("feed", "Live feed"), ("subagents", "Subagents"), ("capabilities", "Capabilities")]
     nav = "".join(f"<a class=tab href='#{k}' data-tab='{k}'>{e(label)}</a>" for k, label in tabs)
-    return f"""<!doctype html><html><head><meta charset=utf-8><meta http-equiv="refresh" content="5">
+    return f"""<!doctype html><html><head><meta charset=utf-8>
 <title>ButtonsMissing Org: autonomous company portal</title><style>{_CSS}
 .tabs{{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0 10px;border-bottom:1px solid #1f273a;padding-bottom:8px}}
 .tab{{padding:6px 14px;border-radius:8px;border:1px solid #1f273a;color:#8c96ab;text-decoration:none;font-weight:600}}
@@ -599,7 +599,7 @@ def render_html(snap: dict) -> str:
 <h1>ButtonsMissing Org: autonomous company portal</h1>
 <div class=strip>{''.join(stats)}</div>
 {autonomy_html}{badge}
-<p class=d>{counts} · refreshes every 5 s · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
+<p class=d>{counts} · refreshes every 5 s, pauses while you type · <a href="/org.json" style="color:#60a5fa">JSON</a></p>
 <nav class=tabs>{nav}</nav>
 <section class=panel id=p-overview>{extra}<div class=rule>{e(DELTA_NEV_RULE)}</div>
 {driver_html}
@@ -619,6 +619,12 @@ function showTab(){{var t=(location.hash||'#overview').slice(1);if(!document.get
  document.querySelectorAll('.panel').forEach(function(p){{p.classList.toggle('on',p.id==='p-'+t)}});
  document.querySelectorAll('.tab').forEach(function(a){{a.classList.toggle('on',a.dataset.tab===t)}});}}
 window.addEventListener('hashchange',showTab);showTab();
+(function(){{var k=document.getElementById('g-key');
+ if(k){{try{{k.value=sessionStorage.getItem('bm-board-key')||'';}}catch(x){{}}
+  k.addEventListener('input',function(){{try{{sessionStorage.setItem('bm-board-key',k.value);}}catch(x){{}}}});}}
+ function busy(){{var a=document.activeElement,t=document.getElementById('g-text');
+  return !!((a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))||(t&&t.value));}}
+ setInterval(function(){{if(!busy())location.reload();}},5000);}})();
 </script>
 </body></html>"""
 

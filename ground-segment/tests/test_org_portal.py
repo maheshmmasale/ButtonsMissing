@@ -120,7 +120,7 @@ def test_redaction_and_money():
 def test_render_html(tmp_path):
     page = portal.render_html(portal.snapshot(make(tmp_path), FACTS, mode="shadow", loop=LOOP))
     assert "<title>ButtonsMissing Org: autonomous company portal</title>" in page
-    assert '<meta http-equiv="refresh" content="5">' in page
+    assert "setInterval(" in page and "location.reload()" in page   # script refresh that pauses while a form is in use
     assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page   # the page's own tab script is fine
     assert "SHADOW MODE: decisions are recorded, nothing is sent to the game" in page
     for title in ("CEO", "VP Launch &amp; Flight", "VP Orbital Assets", "VP Markets &amp; Sales", "CFO",

@@ -20,7 +20,7 @@ import time
 from typing import Any
 
 from ..log import log_event
-from . import autonomy, launch_ops
+from . import autonomy, execute, launch_ops
 from .world import view
 
 KEY = "org_launch_driver"
@@ -50,6 +50,19 @@ class LaunchDriver:
         st["history"] = (st.get("history") or [])[-15:]
         self.kv.set_cache(KEY, st)
         return st
+
+    def _queue(self, decision_id: str | None, status: str, detail: str, tick: int) -> None:
+        """Mirror the driver's state into the execution queue (one row per decision) so the portal shows it."""
+        if not decision_id:
+            return
+        try:
+            mode = "auto" if autonomy.state(self.kv).get("enabled") else "shadow"
+            eid = execute.mission_id(decision_id)
+            row = execute.get(self.org, eid)
+            if not row or row["status"] != status or row["detail"] != str(detail)[:execute.MAX_DETAIL]:
+                execute.record(self.org, eid, decision_id, mode, status, detail, None, tick)
+        except Exception:  # noqa: BLE001 - the queue is a display; it must never stop the driver
+            pass
 
     def _note(self, st: dict, tick: int, what: str) -> None:
         st.setdefault("history", []).append({"tick": tick, "what": what[:200]})
@@ -105,6 +118,7 @@ class LaunchDriver:
         name = steps[idx]["name"] if idx < len(steps) else "done"
         if status == "DONE":
             self._note(st, tick, f"{st['stage']} mission {st['mission_id']} done")
+            self._queue(st.get("decision_id"), "done", f"{st['stage']} mission {st['mission_id']} complete", tick)
             return self._save(st, status="done", detail=f"{st['stage']} complete", mission_id=None, approved=[])
         if status != "RUNNING":
             reason = f"mission {st['mission_id']} is {status or 'unknown'} at step {name}: {str(m.get('last_error') or '')[:120]}"
@@ -112,8 +126,10 @@ class LaunchDriver:
             self.org.raise_attention(f"launch_mission_blocked:{st['mission_id']}", "vp_launch", "high",
                                      "launch_mission_blocked", reason, tick)
             self._note(st, tick, reason)
+            self._queue(st.get("decision_id"), "halted", reason, tick)
             return self._save(st, status="halted", detail=reason)
         st = self._save(st, status="running", detail=f"step {idx + 1}/{len(steps)}: {name} ({m.get('phase')})")
+        self._queue(st.get("decision_id"), "running", f"{st['stage']} mission {st['mission_id']}: {st['detail']}", tick)
         step = steps[idx] if idx < len(steps) else {}
         mark = f"{idx}:{m.get('attempt', 0)}"
         if step.get("approval") and mark not in (st.get("approved") or []):
@@ -137,7 +153,9 @@ class LaunchDriver:
             return self._save(st, status="idle", detail="no approved payload-launch decision")
         cash = facts.get("cash")
         plan = launch_ops.plan((view("vp_launch", facts).get("assemblies") or []), cash)
+        did = decision["decision_id"]
         if not plan["ok"]:
+            self._queue(did, "waiting", f"approved, not ready to fly: {plan['reason']}", tick)
             return self._save(st, status="idle", detail=f"not ready: {plan['reason']}")
         want = f"{plan['stage']} on {plan['assembly_id']} (${plan['cost_usd']:,.0f})"
         from . import strategist
@@ -146,9 +164,13 @@ class LaunchDriver:
                     "leo_equatorial")
         broken = strategist.violations(self.org, tick, "launch_payload", dest)
         if broken:
+            self._queue(did, "blocked", f"company rule blocks {want}: {'; '.join(broken)[:200]}", tick)
             return self._save(st, status="blocked", detail=f"company rule blocks {want}: {'; '.join(broken)[:200]}")
         ok, why = autonomy.can_spend(self.kv, plan["cost_usd"], cash)
         if not ok:
+            off = not autonomy.state(self.kv).get("enabled")
+            self._queue(did, "shadowed" if off else "waiting",
+                        f"would run {want} as mission {plan['mission_id']} ({len(plan['spec']['steps'])} steps); {why}", tick)
             return self._save(st, status="waiting", detail=f"would run {want}; {why}")
         now = self.clock()
         if self._last_try is not None and now - self._last_try < RETRY_SECONDS:
@@ -172,6 +194,7 @@ class LaunchDriver:
         if resp.status_code == 200:
             autonomy.record_spend(self.kv, plan["cost_usd"], f"{plan['stage']} mission {plan['mission_id']}")
             self._note(st, tick, f"created {plan['stage']} mission {plan['mission_id']} for decision {decision['decision_id']}")
+            self._queue(did, "sent", f"created {want} as mission {plan['mission_id']}", tick)
             return self._save(st, status="sent", detail=f"created {want}", mission_id=plan["mission_id"], stage=plan["stage"],
                               assembly_id=plan["assembly_id"], decision_id=decision["decision_id"], approved=[], refusals=0)
         refusals = int(st.get("refusals") or 0) + 1

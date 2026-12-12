@@ -21,6 +21,10 @@ from .world import view
 
 CEO_REVIEW_S = 300
 VP_REVIEW_S = 120
+STANDING_TICKS = 48        # every VP re-scores its open opportunities on fresh numbers this often (about 2 minutes)
+PROPOSING = ("vehicle_idle_on_pad", "vehicle_needs_fuel", "no_revenue_asset", "rfp_open", "no_revenue_line")
+STALE_TASK_TICKS = 300     # reminder tasks this far past due are expired so they stop counting as workload
+STALE_TASK_PREFIXES = ("att:", "gonogo:", "err:", "fdir:")
 VPS = ["vp_launch", "vp_orbital", "vp_markets", "cfo", "vp_infra", "vp_ventures"]
 LEO_NODES = {"leo_equatorial", "leo_freeflyer", "leo_return"}
 POWER_KIT = {"cost_usd": k.POWER_KIT_COST_USD, "mass_t": k.POWER_KIT_MASS_T, "mwh_per_tick": k.POWER_KIT_MWH_PER_TICK,
@@ -45,7 +49,7 @@ class Company:
 
     def __init__(self, org, clock=time.monotonic) -> None:
         self.org, self.clock = org, clock
-        self.last_ceo = self.last_vp = None
+        self.last_ceo = self.last_vp = self.last_standing = None
         self.facts: dict[str, Any] = {}
         self.stats = {"cycles": 0, "proposals": 0, "service_requests": 0}
 
@@ -108,8 +112,9 @@ class Company:
         if agent == "ceo":   # the CEO funds positive-ΔNEV bets inside the proposer's goal budget
             budgets = [_n(g.get("budget_usd")) for g in self.org.goals(proposal["proposer"])]
             return "yes" if not budgets or proposal["cost_usd"] <= max(budgets) else "no"
-        if agent != proposal["proposer"]:   # an affected VP agrees only if it has capacity
-            return "yes" if len(self.org.tasks(org=agent, status="open")) < 6 else "no"
+        if agent != proposal["proposer"]:   # an affected VP agrees only if it has capacity (work not yet past due)
+            live = [t for t in self.org.tasks(org=agent, status="open") if t.get("due_tick") is None or t["due_tick"] >= self.tick]
+            return "yes" if len(live) < 6 else "no"
         return "yes"
 
     def propose(self, p: dict) -> dict:
@@ -118,13 +123,15 @@ class Company:
 
         dest = next((a.get("destination_node") for a in p.get("actions", []) if a.get("destination_node")), None)
         broken = strategist.violations(self.org, self.tick, p["kind"], dest)
+        prior = next((d for d in self.org.decisions(limit=500) if d["decision_id"] == p["id"]), None)
+        revision = int(_n(((prior or {}).get("memo") or {}).get("revision"))) + 1   # how many times this was re-scored
         if broken:   # company rules learned from past failures come before any scoring
-            memo = {"verdict": "rule_violation", "rules": broken, "cost_usd": p["cost_usd"]}
+            memo = {"verdict": "rule_violation", "rules": broken, "cost_usd": p["cost_usd"], "revision": revision}
             self.org.record_decision(p["proposer"], p["title"], p["kind"], p["cost_usd"], None, memo, ["strategist"],
                                      {"strategist": "no"}, "rejected", p.get("actions", []), self.tick, decision_id=p["id"])
             return {"decision_id": p["id"], "status": "rejected", "approvers": ["strategist"], "votes": {"strategist": "no"}, "memo": memo}
         cfo = view("cfo", self.facts)
-        memo = scoring.score_proposal(p, cfo.get("cash"), int(_n(self.facts.get("ticks_left"))))
+        memo = {**scoring.score_proposal(p, cfo.get("cash"), int(_n(self.facts.get("ticks_left")))), "revision": revision}
         approvers = charters.approvers(p["proposer"], p["cost_usd"], p.get("new_business", False), tuple(p.get("affected", ())))
         votes = {a: self.vote(a, p, memo) for a in approvers if a != "cfo"}
         return scoring.decide(self.org, p, memo, votes, self.tick)
@@ -186,7 +193,7 @@ class Company:
         prior = next((d for d in self.org.decisions(limit=500) if d["decision_id"] == f"launch:{aid}"), None)
         if prior:
             age = t - int(_n(prior.get("tick")))
-            if (prior["status"] == "approved" and age < 400) or (prior["status"] != "approved" and age < 200):
+            if prior["status"] == "approved" and age < 400:   # an approved launch stays put while the driver works on it
                 return
         fl = v.get("flights") or {}
         total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
@@ -290,6 +297,29 @@ class Company:
                         "value_loss": "no capital at risk", "cost_usd": "reuses the existing planner"}})
         self.org.set_goal("vp_ventures", "vp_ventures", "Pilot the transfer-planning service", "ventures_proposed", 1, t, deadline_tick=t + 600, budget_usd=0)
 
+    # ------------------------------------------------------------ standing review
+    def standing_review(self, skip=()) -> list[str]:
+        """Re-score every open opportunity on current numbers (prices, cash, rules and ticks left all move)."""
+        t, done, seen = self.tick, [], set()
+        for task in self.org.tasks(status="open", limit=500):   # expire stale reminders first: they are not real workload
+            due = task.get("due_tick")
+            if due is not None and t - due > STALE_TASK_TICKS and str(task["task_id"]).startswith(STALE_TASK_PREFIXES):
+                self.org.update_task(task["task_id"], "expired")
+        for item in self.org.attention():
+            kind = str(item["kind"])
+            base = kind.split(":")[0]
+            fn = getattr(self, f"_{item['org']}_{base}", None) if base in PROPOSING else None
+            mark = (getattr(fn, "__name__", ""), kind if ":" in kind else "")
+            if fn is None or mark in seen or item["item_id"] in skip:
+                continue
+            seen.add(mark)
+            try:
+                fn({"org": item["org"], "kind": kind, "key": item["item_id"], "severity": item["severity"], "summary": item["summary"]})
+                done.append(kind)
+            except (messages.MessageError, ValueError, KeyError, TypeError):   # one bad proposal must not stop the others
+                done.append(f"error:{kind}")
+        return done
+
     # ------------------------------------------------------------ reports up
     def vp_reports(self) -> None:
         latest = self.org.latest_reports()
@@ -322,6 +352,10 @@ class Company:
                 self.org.add_task(item.get("org", "ceo"), "ic", f"Handler error {type(exc).__name__}: {str(exc)[:120]}", self.tick,
                                   task_id=f"err:{item.get('key')}")
                 did.append(f"error:{item.get('key')}")
+        fresh = {i["key"] for i in new_items}
+        if self.tick and (self.last_standing is None or not 0 <= self.tick - self.last_standing < STANDING_TICKS):
+            self.last_standing = self.tick
+            did += [f"rescored:{k}" for k in self.standing_review(skip=fresh)]
         if self.last_vp is None or now - self.last_vp >= VP_REVIEW_S:
             self.vp_reports()
             self.last_vp = now
