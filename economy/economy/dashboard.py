@@ -92,7 +92,7 @@ class State:
                 s[1] = seq if s[1] is None else max(s[1], seq)
                 s[2] += 1
             if kind == "telemetry_pulse":
-                self.pulses.append({"tick": p.get("tick"), "cash": d.get("cash"), "debt": d.get("credit_debt") or 0,
+                self.pulses.append({"tick": p.get("tick"), "epoch": row.get("stream_epoch"), "cash": d.get("cash"), "debt": d.get("credit_debt") or 0,
                                     "rev": (d.get("beamed_power_revenue_usd") or 0) + (d.get("orbital_compute_revenue_usd") or 0)})
                 self.weather = d.get("home_weather") or self.weather
                 self.home_id = d.get("home_spaceport_id") or self.home_id
@@ -165,7 +165,9 @@ class State:
     def ledger(self) -> list[dict]:
         """One row per tick where cash moved. Receipts carry no dollar amount, so the
         amount is the cash change between pulses and receipts are matched by tick."""
-        pulses = sorted((p for p in self.pulses if p["cash"] is not None and p["tick"] is not None), key=lambda p: p["tick"])
+        # Arrival order, not tick order: when the server rewinds, the same ticks arrive twice with different cash, and
+        # sorting by tick would read the rewind as money appearing from nowhere.
+        pulses = [p for p in self.pulses if p["cash"] is not None and p["tick"] is not None]
         rows, total, used = [], 0.0, set()
         if pulses and abs(pulses[0]["cash"] - BASELINE) > 0.005:
             total = pulses[0]["cash"] - BASELINE
@@ -174,6 +176,12 @@ class State:
         for prev, cur in zip(pulses, pulses[1:]):
             amount = cur["cash"] - prev["cash"]
             if abs(amount) < 0.005:
+                continue
+            if cur["epoch"] != prev["epoch"] and cur["tick"] <= prev["tick"]:
+                total += amount
+                rows.append({"tick": cur["tick"], "prev_tick": prev["tick"], "receipts": 0, "amount": amount, "total": total, "flag": True,
+                             "action": f"SERVER REWIND: the match went back from tick {prev['tick']} to tick {cur['tick']}; "
+                                       f"cash moves in between were undone ({'+' if amount >= 0 else '-'}${abs(amount):,.0f} net). Not income or spending."})
                 continue
             acts = [r for r in self.receipts if r["ok"] and r["seq"] not in used and prev["tick"] <= (r["tick"] or -1) <= cur["tick"]]
             used.update(r["seq"] for r in acts)
