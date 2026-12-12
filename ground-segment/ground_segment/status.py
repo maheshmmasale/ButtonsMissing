@@ -20,10 +20,15 @@ from typing import Any
 
 from .db import GroundStore
 
-# Orbit thresholds (metres of altitude). ASSUMPTION: achieved_apoapsis_m / achieved_periapsis_m in
-# flight_playback are altitudes above the surface; revisit once the live wire format is confirmed.
+# KARMAN_LINE_M is a display convention for "reached space", not a value from the game docs.
+# STABLE_EARTH_PERIAPSIS_M is Earth's min_safe_peri = atm_top 110 km + 35 km (/docs/physics 4.3).
+# ASSUMPTION: achieved_apoapsis_m / achieved_periapsis_m in flight_playback are altitudes above the
+# surface; revisit once the live wire format is confirmed.
 KARMAN_LINE_M = 100_000.0
-STABLE_LEO_PERIAPSIS_M = 160_000.0
+STABLE_EARTH_PERIAPSIS_M = 145_000.0
+# The server's verdict wins when flight_playback carries an outcome. ASSUMPTION: these are the
+# success values (astrokit's twin uses "orbit"); the live enum is not yet confirmed.
+ORBIT_SUCCESS_OUTCOMES = frozenset({"orbit", "success", "orbit_insertion", "orbit_achieved"})
 
 _SECRET_RE = re.compile(r"(sr-[A-Za-z0-9_\-]{6,}|Bearer\s+\S+|sk-[A-Za-z0-9_\-]{8,}|ticket=[^&\s]+)")
 
@@ -60,7 +65,7 @@ LADDER: list[tuple[str, str]] = [
     ("telemetry_live", "Telemetry stream recorded"),
     ("first_launch", "First launch attempt"),
     ("space_reached", "Reached space (apoapsis > 100 km)"),
-    ("earth_orbit", "Stable Earth orbit (periapsis > 160 km)"),
+    ("earth_orbit", "Stable Earth orbit (periapsis ≥ 145 km)"),
     ("booster_recovered", "Booster recovered"),
     ("off_earth_asset", "Asset operating off Earth"),
     ("first_revenue", "First revenue earned"),
@@ -130,7 +135,7 @@ def _flight_evidence(store: GroundStore) -> dict[str, _Evidence]:
     out: dict[str, _Evidence] = {}
     rows = store._fetchall(
         """
-        SELECT flight_id, tick, achieved_apoapsis_m, achieved_periapsis_m, booster_recovered, payload_json
+        SELECT flight_id, tick, outcome, achieved_apoapsis_m, achieved_periapsis_m, booster_recovered, payload_json
           FROM flight_logs ORDER BY tick ASC
         """
     )
@@ -140,7 +145,11 @@ def _flight_evidence(store: GroundStore) -> dict[str, _Evidence]:
         out.setdefault("first_launch", ev)
         if apo is not None and apo > KARMAN_LINE_M:
             out.setdefault("space_reached", ev)
-        if peri is not None and peri > STABLE_LEO_PERIAPSIS_M:
+        verdict = str(row["outcome"] or "").strip().lower()
+        if verdict:
+            if verdict in ORBIT_SUCCESS_OUTCOMES:
+                out.setdefault("earth_orbit", ev)
+        elif peri is not None and peri >= STABLE_EARTH_PERIAPSIS_M:
             out.setdefault("earth_orbit", ev)
         if row["booster_recovered"]:
             out.setdefault("booster_recovered", ev)

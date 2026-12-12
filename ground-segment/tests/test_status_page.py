@@ -95,3 +95,24 @@ def test_nev_and_credits_come_from_ledger(tmp_path: Path) -> None:
 def test_redact() -> None:
     assert "sr-abcdef123456" not in redact("x Bearer sr-abcdef123456 y")
     assert len(redact("a" * 500, limit=10)) == 10
+
+
+def test_orbit_uses_server_verdict_then_145km_fallback(tmp_path: Path) -> None:
+    store = GroundStore(db_path=str(tmp_path / "o.db"))
+    try:
+        def flight(seq: int, fid: str, outcome: str, peri: float) -> None:
+            store.persist_packet(1, {"seq": seq, "tick": seq, "kind": "flight_playback", "data": {
+                "id": fid, "assembly_id": "a", "outcome": outcome, "achieved_apoapsis_m": 300_000.0, "achieved_periapsis_m": peri}})
+
+        from ground_segment.status import _flight_evidence
+
+        flight(1, "f_crash", "crash", 200_000.0)      # server says no, despite a high periapsis
+        assert "earth_orbit" not in _flight_evidence(store)
+        flight(2, "f_lowperi", "", 144_999.0)         # no verdict: fallback threshold is >= 145 km
+        assert "earth_orbit" not in _flight_evidence(store)
+        flight(3, "f_edge", "", 145_000.0)
+        assert _flight_evidence(store)["earth_orbit"].source == "flight f_edge"
+        flight(4, "f_ok", "orbit", 10.0)              # server verdict wins over periapsis
+        assert _flight_evidence(store)["earth_orbit"].source == "flight f_edge"  # earliest proof kept
+    finally:
+        store.close()
