@@ -1,0 +1,318 @@
+"""End-to-end unit tests for storage, WebSocket reconnect/backfill state machine, 1s control loop, and HTTP API."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi.testclient import TestClient
+
+from ground_segment.api import create_app
+from ground_segment.client import SpaceRaceClient
+from ground_segment.config import Settings
+from ground_segment.control_loop import ControlLoop, ControlLoopRuntimeState
+from ground_segment.db import GroundStore
+from ground_segment.ingestor import IngestorRuntimeState, StreamIngestor
+
+
+def _make_settings(api_url: str = "https://sim.example.com", token: str = "sr-test-token", internal_key: str = "") -> Settings:
+    return Settings(
+        spacerace_api_url=api_url,
+        spacerace_api_token=token,
+        spacerace_site_gate="",
+        database_url="",
+        db_path="",
+        host="127.0.0.1",
+        port=8080,
+        control_tick_seconds=0.1,
+        internal_api_key=internal_key,
+        anthropic_api_key="",
+        durable_api_key="",
+    )
+
+
+def test_sqlite_wal_packet_persistence_and_idempotency(tmp_path: Path) -> None:
+    db_file = tmp_path / "test.db"
+    store = GroundStore(db_path=str(db_file))
+    try:
+        # 1. telemetry_pulse
+        store.persist_packet(
+            1,
+            {
+                "seq": 10,
+                "tick": 100,
+                "kind": "telemetry_pulse",
+                "data": {
+                    "tick": 100,
+                    "cash": 3950000.0,
+                    "home_spaceport_id": "earth_cape_canaveral",
+                    "home_weather": {"clearance": "scrub", "wind_shear_ms": 24.0},
+                    "assemblies": [{"assembly_id": "asm_starter_lifter_1", "link_tier": "high_gain_pass"}],
+                },
+            },
+        )
+        # Duplicate (epoch=1, seq=10) must be idempotent
+        store.persist_packet(
+            1,
+            {
+                "seq": 10,
+                "tick": 100,
+                "kind": "telemetry_pulse",
+                "data": {"tick": 100, "cash": 3950000.0},
+            },
+        )
+
+        # 2. recon_geoscan + flight_playback + action_receipt + assay_discovery
+        store.persist_packet(
+            1,
+            {
+                "seq": 11,
+                "tick": 101,
+                "kind": "recon_geoscan",
+                "data": {
+                    "body_id": "moon",
+                    "cells": [
+                        {
+                            "body_id": "moon",
+                            "lat_deg": -89.4,
+                            "lon_deg": 122.0,
+                            "scanned_tick": 100,
+                            "noise_sigma": 0.05,
+                            "grades": {"water_ice": 0.07},
+                            "terrain_slope_deg": 4.2,
+                            "boulder_hazard": 0.1,
+                            "horizon_sun_mask": 0.9,
+                            "co2_atm_available": False,
+                        }
+                    ],
+                },
+            },
+        )
+        store.persist_packet(
+            1,
+            {
+                "seq": 12,
+                "tick": 101,
+                "kind": "flight_playback",
+                "data": {
+                    "id": "flt-01",
+                    "tick": 101,
+                    "assembly_id": "asm_starter_lifter_1",
+                    "phase": "ascent",
+                    "outcome": "success",
+                    "diagnostic": "Orbit achieved",
+                    "achieved_apoapsis_m": 210000.0,
+                    "achieved_periapsis_m": 185000.0,
+                    "booster_recovered": True,
+                    "telemetry": [{"t": 0.0, "alt": 0.0}],
+                },
+            },
+        )
+        store.persist_packet(
+            1,
+            {
+                "seq": 13,
+                "tick": 101,
+                "kind": "action_receipt",
+                "data": {
+                    "ok": True,
+                    "summary": "Launched asm_starter_lifter_1",
+                    "created_id": "tr-01",
+                    "tick": 101,
+                },
+            },
+        )
+        store.persist_packet(
+            1,
+            {
+                "seq": 14,
+                "tick": 102,
+                "kind": "assay_discovery",
+                "data": {
+                    "node_id": "shackleton_rim",
+                    "survey_level": 2,
+                    "direct_survey": True,
+                    "revealed_deposits": {"water_ice": 0.06},
+                    "discovered_quirk": "polar_ridge",
+                },
+            },
+        )
+
+        cursor = store.get_cursor()
+        assert cursor["stream_epoch"] == 1
+        assert cursor["last_seq"] == 14
+        assert cursor["last_tick"] == 102
+
+        counts = store.get_packet_counts()
+        assert counts["telemetry_pulse"] == 1
+        assert counts["recon_geoscan"] == 1
+        assert counts["flight_playback"] == 1
+        assert counts["action_receipt"] == 1
+        assert counts["assay_discovery"] == 1
+
+        assert len(store.query_geoscans("moon")) == 1
+        assert len(store.query_flights(outcome="success")) == 1
+        assert store.get_flight_detail("flt-01")["telemetry"] == [{"t": 0.0, "alt": 0.0}]
+        assert len(store.query_assays()) == 1
+        assert len(store.query_receipts()) == 1
+    finally:
+        store.close()
+
+
+def test_ingestor_epoch_reset_and_lag_backfill(tmp_path: Path) -> None:
+    store = GroundStore(db_path=str(tmp_path / "ingestor.db"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/company/state":
+            return httpx.Response(200, json={"company_id": "co_01", "tick": 5})
+        if request.url.path == "/v1/company/stream":
+            after_seq = int(request.url.params.get("after_seq", "0"))
+            if after_seq == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "packets": [
+                            {"seq": 1, "tick": 5, "kind": "event", "data": {"message": "boot"}},
+                            {"seq": 2, "tick": 6, "kind": "event", "data": {"message": "ready"}},
+                        ],
+                        "has_more": False,
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "packets": [
+                        {"seq": 3, "tick": 7, "kind": "event", "data": {"message": "caught_up"}},
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404, json={"error": "not_found"})
+
+    async def _run() -> None:
+        settings = _make_settings()
+        mock_http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
+        client = SpaceRaceClient(settings, http_client=mock_http)
+        ingestor = StreamIngestor(settings, store, client)
+
+        # Pretend we were previously at epoch=1, seq=99, then server restarts at epoch=2, latest_seq=2
+        store.persist_packet(1, {"seq": 99, "tick": 50, "kind": "event", "data": {}})
+        epoch, last_seq = await ingestor.handle_frame(
+            {
+                "kind": "hello",
+                "company_id": "co_01",
+                "home_spaceport_id": "earth_kourou",
+                "current_tick": 6,
+                "stream_epoch": 2,
+                "latest_seq": 2,
+                "min_available_seq": 1,
+            },
+            epoch=1,
+            last_seq=99,
+        )
+        assert epoch == 2
+        assert last_seq == 2
+        assert store.get_cache("cold_recovery_state") is not None
+
+        # Now simulate stream_lagged -> HTTP backfill brings us to seq=3
+        epoch, last_seq = await ingestor.handle_frame({"kind": "stream_lagged"}, epoch=epoch, last_seq=last_seq)
+        assert last_seq == 3
+        await mock_http.aclose()
+
+    try:
+        asyncio.run(_run())
+        cursor = store.get_cursor()
+        assert cursor["stream_epoch"] == 2
+        assert cursor["last_seq"] == 3
+        assert cursor["company_id"] == "co_01"
+    finally:
+        store.close()
+
+
+def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
+    store = GroundStore(db_path=str(tmp_path / "control.db"))
+    submitted_keys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/company/actions":
+            import json
+
+            body = json.loads(request.content.decode())
+            submitted_keys.append(body["idempotency_key"])
+            return httpx.Response(200, json={"ok": True, "company_id": "co_01", "queued": len(body["actions"]), "deduplicated": False})
+        return httpx.Response(404)
+
+    settings = _make_settings(internal_key="team-secret-123")
+    ingestor_state = IngestorRuntimeState(mode="streaming", ws_connected=True)
+    control_state = ControlLoopRuntimeState(active=True)
+    app = create_app(settings, store, ingestor_state, control_state)
+    api_client = TestClient(app)
+
+    try:
+        # Public /status works without X-Internal-Key
+        r_status = api_client.get("/status")
+        assert r_status.status_code == 200
+        assert r_status.json()["healthy"] is True
+
+        # Protected /directives requires X-Internal-Key
+        assert api_client.get("/directives").status_code == 401
+
+        # Enqueue a weather-gated launch directive via HTTP API
+        r_post = api_client.post(
+            "/directives",
+            headers={"X-Internal-Key": "team-secret-123"},
+            json={
+                "idempotency_key": "m1-launch-leo",
+                "mission_id": "m1",
+                "step_name": "launch",
+                "require_weather": "clear",
+                "actions": [
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": "asm_starter_lifter_1",
+                        "destination_node": "leo_return",
+                        "launch_azimuth_deg": 45.0,
+                    }
+                ],
+            },
+        )
+        assert r_post.status_code == 200
+
+        async def _step_control(weather_clearance: str) -> int:
+            store.persist_packet(
+                1,
+                {
+                    "seq": 1 if weather_clearance == "scrub" else 2,
+                    "tick": 10 if weather_clearance == "scrub" else 11,
+                    "kind": "telemetry_pulse",
+                    "data": {
+                        "tick": 10 if weather_clearance == "scrub" else 11,
+                        "cash": 3800000.0,
+                        "home_weather": {"clearance": weather_clearance},
+                        "assemblies": [],
+                    },
+                },
+            )
+            mock_http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
+            sr_client = SpaceRaceClient(settings, http_client=mock_http)
+            loop = ControlLoop(settings, store, sr_client, control_state)
+            count = await loop.step_once()
+            await mock_http.aclose()
+            return count
+
+        # Tick 10: weather is 'scrub' -> directive must be HELD (0 dispatched)
+        assert asyncio.run(_step_control("scrub")) == 0
+        assert submitted_keys == []
+        assert control_state.held_batches_last_tick == 1
+
+        # Tick 11: weather clears -> directive automatically dispatches!
+        assert asyncio.run(_step_control("clear")) == 1
+        assert submitted_keys == ["m1-launch-leo"]
+
+        directives = api_client.get("/directives", headers={"X-Internal-Key": "team-secret-123"}).json()["directives"]
+        assert directives[0]["status"] == "SUBMITTED"
+        assert directives[0]["queued_count"] == 1
+    finally:
+        store.close()

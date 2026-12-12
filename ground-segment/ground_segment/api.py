@@ -1,0 +1,172 @@
+"""HTTP /status endpoint for floor judging and $0-DSN team query + directive API."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from .config import Settings
+from .control_loop import ControlLoopRuntimeState
+from .db import GroundStore
+from .ingestor import IngestorRuntimeState
+
+
+class DirectiveCreateRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=1, description="Deterministic key e.g. mission01-fuel-t0")
+    actions: list[dict[str, Any]] = Field(..., min_length=1)
+    mission_id: str = ""
+    step_name: str = ""
+    min_tick: int = 0
+    require_weather: str = Field(default="", description="e.g. 'clear' or 'clear,caution'")
+    require_assembly_id: str = ""
+    require_link_tier: str = Field(default="", description="e.g. 'high_gain_pass'")
+
+
+def create_app(
+    settings: Settings,
+    store: GroundStore,
+    ingestor_state: IngestorRuntimeState,
+    control_state: ControlLoopRuntimeState,
+) -> FastAPI:
+    app = FastAPI(
+        title="Space Race Ground Segment",
+        version="1.0.0",
+        description="16-tick WebSocket ingestor, SQLite WAL / PostgreSQL store, and 1 s deterministic control plane.",
+    )
+
+    def verify_internal_key(x_internal_key: str | None = Header(default=None)) -> None:
+        if settings.internal_api_key and x_internal_key != settings.internal_api_key:
+            raise HTTPException(status_code=401, detail="Missing or invalid X-Internal-Key header")
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {"ok": True, "storage_backend": store.backend_name}
+
+    @app.get("/status")
+    def status() -> dict[str, Any]:
+        cursor = store.get_cursor()
+        telem_entry = store.get_cache("latest_telemetry")
+        telem = telem_entry["data"] if telem_entry else {}
+        packet_counts = store.get_packet_counts()
+        directive_counts = store.get_directive_counts()
+
+        seconds_since_packet: float | None = None
+        if ingestor_state.last_packet_monotonic is not None:
+            seconds_since_packet = round(time.monotonic() - ingestor_state.last_packet_monotonic, 2)
+
+        healthy = True
+        if settings.has_spacerace_credentials and not ingestor_state.ws_connected and ingestor_state.reconnect_count > 3:
+            healthy = False
+
+        return {
+            "healthy": healthy,
+            "mode": ingestor_state.mode,
+            "storage_backend": store.backend_name,
+            "ws_connected": ingestor_state.ws_connected,
+            "reconnect_count": ingestor_state.reconnect_count,
+            "seconds_since_last_packet": seconds_since_packet,
+            "stream_epoch": cursor["stream_epoch"],
+            "last_seq": cursor["last_seq"],
+            "last_tick": cursor["last_tick"],
+            "eviction_gaps": cursor["eviction_gaps"],
+            "company_id": cursor["company_id"],
+            "home_spaceport_id": cursor["home_spaceport_id"] or telem.get("home_spaceport_id", ""),
+            "cash_usd": telem.get("cash"),
+            "home_weather": telem.get("home_weather"),
+            "assembly_count": len(telem.get("assemblies") or []),
+            "in_transit_count": telem.get("in_transit_count"),
+            "packet_counts": packet_counts,
+            "directives": directive_counts,
+            "control_loop": {
+                "active": control_state.active,
+                "iterations": control_state.iterations,
+                "dispatched_batches": control_state.dispatched_batches,
+                "held_batches_last_tick": control_state.held_batches_last_tick,
+                "last_error": control_state.last_error,
+            },
+            "last_ingestor_error": ingestor_state.last_error,
+        }
+
+    @app.get("/query/telemetry", dependencies=[Depends(verify_internal_key)])
+    def query_telemetry() -> dict[str, Any]:
+        return {
+            "whoami": (store.get_cache("whoami") or {}).get("data"),
+            "latest_telemetry": (store.get_cache("latest_telemetry") or {}).get("data"),
+        }
+
+    @app.get("/query/catalog", dependencies=[Depends(verify_internal_key)])
+    def query_catalog() -> dict[str, Any]:
+        cached = store.get_cache("catalog")
+        if not cached:
+            raise HTTPException(status_code=404, detail="Catalog not cached yet")
+        return cached
+
+    @app.get("/query/packets", dependencies=[Depends(verify_internal_key)])
+    def query_packets(
+        kind: str = Query(default=""),
+        since_tick: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        rows = store.query_packets(kind=kind, since_tick=since_tick, limit=limit)
+        return {"count": len(rows), "packets": rows}
+
+    @app.get("/query/flights", dependencies=[Depends(verify_internal_key)])
+    def query_flights(
+        assembly_id: str = Query(default=""),
+        outcome: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        rows = store.query_flights(assembly_id=assembly_id, outcome=outcome, limit=limit)
+        return {"count": len(rows), "flights": rows}
+
+    @app.get("/query/flights/{flight_id}", dependencies=[Depends(verify_internal_key)])
+    def query_flight_detail(flight_id: str) -> dict[str, Any]:
+        detail = store.get_flight_detail(flight_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail=f"Flight {flight_id} not found")
+        return detail
+
+    @app.get("/query/geoscans", dependencies=[Depends(verify_internal_key)])
+    def query_geoscans(
+        body_id: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        rows = store.query_geoscans(body_id=body_id, limit=limit)
+        return {"count": len(rows), "cells": rows}
+
+    @app.get("/query/assays", dependencies=[Depends(verify_internal_key)])
+    def query_assays() -> dict[str, Any]:
+        rows = store.query_assays()
+        return {"count": len(rows), "assays": rows}
+
+    @app.get("/query/receipts", dependencies=[Depends(verify_internal_key)])
+    def query_receipts(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        rows = store.query_receipts(limit=limit)
+        return {"count": len(rows), "receipts": rows}
+
+    @app.get("/directives", dependencies=[Depends(verify_internal_key)])
+    def list_directives(
+        status_filter: str = Query(default="", alias="status"),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        rows = store.list_directives(status=status_filter, limit=limit)
+        return {"count": len(rows), "directives": rows}
+
+    @app.post("/directives", dependencies=[Depends(verify_internal_key)])
+    def enqueue_directive(req: DirectiveCreateRequest) -> dict[str, Any]:
+        record = store.enqueue_directive(
+            idempotency_key=req.idempotency_key,
+            actions=req.actions,
+            mission_id=req.mission_id,
+            step_name=req.step_name,
+            min_tick=req.min_tick,
+            require_weather=req.require_weather,
+            require_assembly_id=req.require_assembly_id,
+            require_link_tier=req.require_link_tier,
+        )
+        return {"ok": True, "directive": record}
+
+    return app
