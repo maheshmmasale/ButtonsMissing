@@ -227,7 +227,7 @@ class MissionEngine:
             return obj
 
         out = dict(step)
-        for field in ("actions", "receipt", "evidence"):
+        for field in ("actions", "receipt", "evidence", "refusal_contains"):
             if field in step:
                 out[field] = fill(step[field], field)
         return out, sorted(missing)
@@ -521,6 +521,14 @@ class MissionEngine:
 
     @staticmethod
     def _receipt_matches(step: dict[str, Any], key: str, data: dict[str, Any]) -> bool:
+        # A definitive server refusal that names this step (any of `refusal_contains`: blueprint, kit label,
+        # program, assembly) is this step's receipt: it then BLOCKS with its summary instead of timing out as
+        # "outcome unknown" (#121, live seq 4362). Refusals that don't name the step still never count.
+        refusal = step.get("refusal_contains") or []
+        if refusal and data.get("ok") is False and data.get("idempotency_key") is None:
+            text = f"{data.get('summary') or ''} {data.get('created_id') or ''}"
+            if any(s and s in text for s in refusal):
+                return True
         spec = step.get("receipt")
         if spec and spec.get("contains") and data.get("idempotency_key") is None:
             text = f"{data.get('summary') or ''} {data.get('created_id') or ''}"
