@@ -6,9 +6,10 @@
 
 Reads local files only (see economy.launch_inputs). No game API calls.
 
-  dNEV = P x value_if_success - (1 - P) x value_lost_if_failure - cost + P x earnings_before_3pm
+  dNEV = P x value_if_success - (1 - P) x value_lost_if_failure - cost + P x earnings_to_match_end
 
-Earnings are weighted by P because a failed launch earns nothing.
+The money model is economy.nev_model.launch_econ, shared with economy.decision. Earnings run to match end (economy.horizon)
+and are weighted by P because a failed launch earns nothing.
 Tags: MEASURED (recorded data), CATALOG (server catalog on disk), ESTIMATE (team number), GUESS (ours), MANUAL (flag).
 """
 import argparse
@@ -16,43 +17,42 @@ import time
 from dataclasses import dataclass
 
 from . import launch_inputs as li
+from .horizon import ticks_left as horizon_ticks_left
+from .nev_model import INSURANCE_BREAK_EVEN_P_FAIL, LAUNCH_COST_USD, launch_econ
 
-WRECK_MULT = 0.05          # /docs/physics: wrecks are booked at 0.05x
 P_GRID = (0.3, 0.5, 0.7, 0.9)
 
 
 @dataclass
 class Config:
     p: float = 0.9                    # MEASURED-ish: 2/2 HITL orbits (264x297, 268x305 km w/ 10 t) + live flt-38077 266.8x282.5 km (#47)
-    cost: float = 250_000             # ESTIMATE: team number; matches the compute-sat build cost in economy.payback
+    cost: float = LAUNCH_COST_USD     # MEASURED: one launch ALL-IN, rocket + fuel, from receipts ($248,861 lifter + $132,878 fuel). Payload is separate.
+    payload_build: float | None = None   # CATALOG when None: compute sat build cost (economy.payback)
+    insured: bool = False             # payload built with insured:true (8% premium, 45% back on loss)
     floor: float = 1_000_000          # GUESS: cash to keep after launch for a rebuild plus a second attempt
     azimuth: float = 87.5             # MEASURED: inc 2.5 deg = leo_equatorial shell; flown by both HITL orbits and flt-38077 (#47)
     max_lightning: float = 0.10       # GUESS
     max_wind_ms: float = 20.0         # GUESS: the sim's "scrub" override case is >= 52 m/s; jet-stream amplitude is 26
     max_cloud: float = 0.60           # GUESS
-    value_success: float | None = None   # GUESS when None: cost x 0.8 appraisal x 1.10 active off-Earth
     rev_per_tick: float | None = None    # ESTIMATE when None: compute sat at current sector price (economy.payback)
     ticks_to_revenue: int = 5         # GUESS
-    deadline_hour: int = 15           # 3:00 PM local: judging
     software_bound: bool = False      # MANUAL override once the flight team confirms
     site_bound: bool = False          # MANUAL override: orbit survival (step_site) program bound to this rocket
     site_qualified: bool = False      # MANUAL only: survival program passed the autonomy stand (issue 45)
+    # shortcut: payload is a manual flag, nothing in the recorded stream shows cargo on the pad; read it from telemetry once a field is known
+    payload_aboard: bool = False      # MANUAL only: a revenue payload is on the rocket (the first flight carried 0 t)
     fuel_cost: float | None = None    # CATALOG when None: shortfall priced at home-hub prices
 
 
 def _defaults(cfg: Config) -> tuple[float, float, list]:
-    """(rev_per_tick, fuel_cost_full_load, notes) from economy.payback when the catalog is on disk."""
+    """(rev_per_tick, fuel_cost_full_load, payload_build, price_tick, notes) from economy.payback when the catalog is on disk."""
     try:
         from .payback import evaluate, load
         cat, sectors, tick = load()
         r = evaluate("Compute sat, LEO", cat, sectors, tick)
-        return r["rev_per_tick"], r["fuel_usd"], []
+        return r["rev_per_tick"], r["fuel_usd"], r["build_usd"], tick, []
     except Exception as exc:
-        return 0.0, 0.0, [f"payback defaults unavailable ({exc}); revenue and fuel cost set to 0, pass --rev and --fuel-cost"]
-
-
-def ev(p, value_success, value_lost, cost, earnings):
-    return p * value_success - (1 - p) * value_lost - cost + p * earnings
+        return 0.0, 0.0, 0.0, None, [f"payback defaults unavailable ({exc}); revenue, fuel and payload cost set to 0, pass --rev, --fuel-cost and --payload-build"]
 
 
 def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
@@ -80,14 +80,21 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
             bucket.append(text)
 
     # ---- money
-    rev_default, fuel_full, notes = _defaults(cfg)
+    rev_default, fuel_full, build_default, price_tick, notes = _defaults(cfg)
     warn += notes
     rev = cfg.rev_per_tick if cfg.rev_per_tick is not None else rev_default
+    if cfg.rev_per_tick is None and price_tick is not None and tick_now is not None and tick_now - price_tick > 100:
+        warn.append(f"STALE sector prices: revenue uses prices from tick {price_tick}, {tick_now - price_tick} ticks old; "
+                    "run python3 -m economy.market_watch or pass --rev")
     fuel_t = need("fuel_total_t")
     fuel_needed = sum(li.FUEL_NEEDED_T.values())
     shortfall = None if fuel_t is None else max(0.0, 1 - fuel_t / fuel_needed)
     fuel_cost = cfg.fuel_cost if cfg.fuel_cost is not None else fuel_full * (shortfall if shortfall is not None else 1.0)
-    total_cost = cfg.cost + fuel_cost
+    payload = cfg.payload_build if cfg.payload_build is not None else build_default
+    ticks_left = horizon_ticks_left(tick_now, cfg.ticks_to_revenue) if tick_now is not None else 0.0
+    econ = lambda p: launch_econ(p, payload, rev, ticks_left, launch_cost=cfg.cost, insured=cfg.insured)
+    e = econ(cfg.p)
+    total_cost = e["cost"]            # rocket + fuel (all-in, fuel_cost is shown for the buyer but is already inside it) + payload build
     cash = need("cash_usd")
     gate(hard, cash is not None and cash - total_cost >= cfg.floor,
          f"cash after launch >= ${cfg.floor:,.0f} floor (cash {'unknown' if cash is None else f'${cash:,.0f}'}, cost ${total_cost:,.0f})")
@@ -102,9 +109,10 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
     gate(hard, cfg.site_bound or bool(need("site_autonomy_bound")),
          "orbit survival program (step_site) bound to the rocket BEFORE launch" + (" (MANUAL flag)" if cfg.site_bound else ""))
     gate(hard, cfg.site_qualified, "survival program passed the autonomy stand, confirmed by flight team with --site-qualified (issue 45)")
+    gate(hard, cfg.payload_aboard, "revenue payload aboard, confirmed by flight team with --payload-aboard (first flight carried none)")
     lo, hi = need("min_azimuth_deg"), need("max_azimuth_deg")
     gate(hard, lo is not None and hi is not None and lo <= cfg.azimuth <= hi,
-         f"planned azimuth {cfg.azimuth:.0f} deg inside corridor {lo}..{hi} deg")
+         f"planned azimuth {cfg.azimuth:.1f} deg inside corridor {lo}..{hi} deg")
 
     # ---- weather: clearance is clear | caution | scrub (/docs/physics; all three seen in our recording)
     clearance = need("clearance")
@@ -116,19 +124,9 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
         warn.append("MISSING qualification_runs_passed: " + g["qualification_runs_passed"].note)
 
     # ---- expected value
-    fleet = need("fleet_value_usd", use_stale=True)
-    if fleet is None:
-        hard.append("rocket value at risk is unknown, so expected dNEV cannot be trusted")
-    value_lost = (fleet or 0.0) * (1 - WRECK_MULT)
-    value_success = cfg.value_success if cfg.value_success is not None else cfg.cost * 0.8 * 1.10
-    deadline = time.mktime(time.localtime(now)[:3] + (cfg.deadline_hour, 0, 0, 0, 0, -1))
-    ticks_left = max(0.0, (deadline - now) / spt - cfg.ticks_to_revenue) if spt else 0.0
-    earnings = rev * ticks_left
-    args = (value_success, value_lost, total_cost, earnings)
-    d_nev = ev(cfg.p, *args)
-    denom = value_success + value_lost + earnings
-    breakeven = (value_lost + total_cost) / denom if denom > 0 else float("inf")
-    grid = {p: ev(p, *args) for p in P_GRID}
+    # The all-in cost already pays for the rocket, so fleet value is NOT subtracted as well: that would count the rocket twice.
+    value_success, value_lost, earnings, d_nev, breakeven = e["value_success"], e["value_lost"], e["earnings"], e["d_nev"], e["breakeven"]
+    grid = {p: econ(p)["d_nev"] for p in P_GRID}
     flips = min(grid.values()) < 0 < max(grid.values())
     if d_nev <= 0:
         hard.append(f"expected dNEV is negative at P={cfg.p:.2f} (break-even P is {breakeven:.2f})")
@@ -145,7 +143,7 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
     return {"verdict": verdict, "hard": hard, "soft": soft, "warn": warn, "conditions": conditions, "window": window,
             "d_nev": d_nev, "breakeven": breakeven, "grid": grid, "flips": flips, "tick": tick_now, "spt": spt,
             "terms": {"P(success)": cfg.p, "value_if_success": value_success, "value_lost_if_failure": value_lost,
-                      "launch_cost": cfg.cost, "fuel_still_to_buy": fuel_cost, "earnings_before_3pm": earnings,
+                      "launch_cost": cfg.cost, "payload_build": payload, "fuel_still_to_buy": fuel_cost, "earnings_to_match_end": earnings,
                       "rev_per_tick": rev, "earning_ticks": ticks_left}}
 
 
@@ -177,11 +175,13 @@ def render(r: dict, g: dict, cfg: Config) -> str:
             "  " + "   ".join(f"P={p}: ${v:+,.0f}" for p, v in r["grid"].items())]
     if r["flips"]:
         out.append("  Verdict depends on P(success): confirm with flight team.")
-    out += [f"  value if success   ${t['value_if_success']:>12,.0f}  GUESS (payload booked at cost x 0.8 x 1.10; rocket keeps its value)",
-            f"  lost if failure    ${t['value_lost_if_failure']:>12,.0f}  MEASURED fleet value x 0.95 (wreck is booked at 0.05x)",
-            f"  launch cost        ${t['launch_cost']:>12,.0f}  ESTIMATE (team)",
-            f"  fuel still to buy  ${t['fuel_still_to_buy']:>12,.0f}  CATALOG home-hub prices x shortfall",
-            f"  earnings by 3 PM   ${t['earnings_before_3pm']:>12,.0f}  ESTIMATE ${t['rev_per_tick']:,.0f}/tick x {t['earning_ticks']:,.0f} ticks (compute sat, today's price)",
+    out += [f"  value if success   ${t['value_if_success']:>12,.0f}  payload booked at build x 0.8 (MEASURED appraisal) x 1.10; rocket expended",
+            f"  lost if failure    ${t['value_lost_if_failure']:>12,.0f}  negative = kept: wreck at build x 0.8 x 0.05" + (", plus 45% insurance payout" if cfg.insured else ""),
+            f"  launch cost        ${t['launch_cost']:>12,.0f}  MEASURED all-in: rocket + fuel (receipts)",
+            f"  payload build      ${t['payload_build']:>12,.0f}  CATALOG compute sat" + (", plus 8% insurance premium" if cfg.insured else ""),
+            f"  fuel still to buy  ${t['fuel_still_to_buy']:>12,.0f}  CATALOG home-hub prices x shortfall; already inside the launch cost, not added",
+            f"  earnings to end    ${t['earnings_to_match_end']:>12,.0f}  ESTIMATE ${t['rev_per_tick']:,.0f}/tick x {t['earning_ticks']:,.0f} ticks to match end (compute sat, today's price)",
+            f"  Insuring the payload pays when P(failure) > {INSURANCE_BREAK_EVEN_P_FAIL:.1%}; at P(success)={t['P(success)']:.2f} it " + ("pays" if 1 - t['P(success)'] > INSURANCE_BREAK_EVEN_P_FAIL else "does not pay") + " (--insured).",
             "", launch_receipts(g, cfg)]
     if r["warn"]:
         out += ["", "DATA WARNINGS:"] + [f"  ! {w}" for w in r["warn"]]
@@ -195,15 +195,18 @@ def main(argv=None):
     ap.add_argument("--floor", type=float, default=Config.floor)
     ap.add_argument("--azimuth", type=float, default=Config.azimuth)
     ap.add_argument("--rev", type=float, default=None, help="revenue per tick once in orbit")
-    ap.add_argument("--value-success", type=float, default=None)
+    ap.add_argument("--payload-build", type=float, default=None, help="payload build cost; default: compute sat from the catalog")
+    ap.add_argument("--insured", action="store_true", help="payload is built insured (8%% premium, 45%% back on loss)")
     ap.add_argument("--fuel-cost", type=float, default=None)
     ap.add_argument("--software-bound", action="store_true", help="flight team confirmed the ascent program is bound")
     ap.add_argument("--site-bound", action="store_true", help="flight team confirmed the orbit survival program is bound")
     ap.add_argument("--site-qualified", action="store_true", help="flight team confirmed it passed the autonomy stand")
+    ap.add_argument("--payload-aboard", action="store_true", help="flight team confirmed a revenue payload is on the rocket")
     ap.add_argument("--watch", action="store_true")
     a = ap.parse_args(argv)
-    cfg = Config(p=a.p, cost=a.cost, floor=a.floor, azimuth=a.azimuth, rev_per_tick=a.rev, value_success=a.value_success,
-                 fuel_cost=a.fuel_cost, software_bound=a.software_bound, site_bound=a.site_bound, site_qualified=a.site_qualified)
+    cfg = Config(p=a.p, cost=a.cost, floor=a.floor, azimuth=a.azimuth, rev_per_tick=a.rev, payload_build=a.payload_build, insured=a.insured,
+                 fuel_cost=a.fuel_cost, software_bound=a.software_bound, site_bound=a.site_bound, site_qualified=a.site_qualified,
+                 payload_aboard=a.payload_aboard)
     if not a.watch:
         g = li.gather()
         print(render(decide(g, cfg), g, cfg))

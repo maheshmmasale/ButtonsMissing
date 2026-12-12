@@ -1,4 +1,4 @@
-"""Decision machine: "should we do X?" as expected change in NEV by the 3:00 PM PT deadline.
+"""Decision machine: "should we do X?" as expected change in NEV by match end (tick 10,080; economy.horizon).
 
     python3 -m economy.decision launch_now --p 0.6        (from economy/)
     python3 -m economy.decision recover_stage1 --p 0.5
@@ -10,7 +10,7 @@ Reads only data/ (recorder output). No game API calls.
     Expected dNEV = P(success) x value_if_success
                   - (1 - P(success)) x value_lost_if_failure
                   - cost
-                  + expected_earnings_before_deadline      (= P x revenue/tick x earning ticks)
+                  + expected_earnings_to_match_end         (= P x revenue/tick x earning ticks)
 
 Every input is a Num with a source tag:
     MEASURED  read from data/ (stream, leaderboard row, catalog as served by the live server)
@@ -20,9 +20,9 @@ Every input is a Num with a source tag:
 UNRESOLVED SPEC QUESTIONS (each one is a GUESS below)
  1. How is hardware appraised? We assume appraised = build cost x salvage_value_factor (0.8), because the
     lifter's fleet_value fits that pattern. The spec only gives the 1.10x (active) and 0.05x (wreck) multipliers.
- 2. The launch cost is taken to include the rocket (Ryan), so a failed launch loses cost minus the 0.05x wreck
-    residual and the lifter's fleet_value is not subtracted again. The $250k is all-in (rocket + fuel).
- 3. Build cost stacking: import_cost x manufacturing_cost_mult x earth_import_markup (from economy.payback). Unverified.
+ 2. The launch cost is all-in (rocket + fuel, Ryan) and now MEASURED from receipts: $248,861 lifter + $132,878 fuel
+    (economy.nev_model). The payload build is charged on top; the lifter's fleet_value is not subtracted again.
+ 3. RESOLVED: build cost = import_cost x 1.25, one multiplier (lifter #2 receipt, tick 1904). See economy.payback.
  4. Stage 1's share of the lifter build cost, and what a recovered booster is booked at in NEV.
  5. Ticks from launch to first revenue.
  6. Whether a scrub-weather launch is refused or just riskier without weather_override (spec: aborts safely on pad).
@@ -33,20 +33,18 @@ import math
 import statistics
 import time
 from dataclasses import dataclass
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from . import payback
+from .horizon import ticks_left
+from .nev_model import LAUNCH_COST_USD, launch_econ
 from .costs import AMM_K, EARTH_ASK_MULT, amm_avg_multiplier
 
 DATA = payback.DATA
-ACTIVE_MULT, WRECK_MULT = 1.10, 0.05          # SPEC /docs/physics section 6
 BOOSTER_DISCOUNT = 0.62                       # SPEC /docs/actions: recovered core cuts next Stage 1 build by 62%
 TRANSFER_USD_PER_T_KM = 0.08                  # SPEC /docs/actions earth_surface_transfer
 FLIGHT_STAND_USD = 2_000                      # SPEC /docs/protocol
 PAYLOAD = "Compute sat, LEO"                  # design from economy.payback; fits the starter lifter
 SWEEP = (0.3, 0.5, 0.7, 0.9)
-LAUNCH_COST_USD = 250_000                     # Ryan, 12 Dec: one launch all-in, rocket + fuel. Not from data or docs.
 
 
 @dataclass
@@ -101,16 +99,13 @@ def default_p(weather: dict):
     return Num(round(base * factor, 2), "GUESS", "; ".join(why))
 
 
-def live_inputs(now=None):
+def live_inputs():
     cat, sectors, _ = payback.load()
     rows = _jsonl("stream.jsonl", last=400)
     pulse = next(r["packet"] for r in reversed(rows) if r["packet"]["kind"] == "telemetry_pulse")
     score = (_jsonl("leaderboard.jsonl", last=1) or [{}])[-1].get("row", {}).get("score", {})
     tick, weather = pulse["tick"], pulse["data"].get("home_weather") or {}
     spt = seconds_per_tick(rows)
-    now = now or datetime.now(ZoneInfo("America/Los_Angeles"))
-    deadline = now.replace(hour=15, minute=0, second=0, microsecond=0)
-    secs_left = max(0.0, (deadline - now).total_seconds())
     company, home = cat["economy"]["company"], pulse["data"]["home_spaceport_id"]
     port = next(s for s in cat["earth_spaceports"] if s["id"] == home)
     design = payback.evaluate(PAYLOAD, cat, sectors, tick)
@@ -127,10 +122,10 @@ def live_inputs(now=None):
         "age_s": time.time() - rows[-1]["recv_ts"],
         "cash": Num(pulse["data"]["cash"], "MEASURED", "latest telemetry_pulse.cash"),
         "sec_per_tick": spt_num,
-        "ticks_left": Num(secs_left / spt_num.value, "MEASURED", f"{secs_left / 60:.0f} min to 3:00 PM PT at {spt_num.value:.2f} s/tick; earnings after that count 0"),
+        "ticks_left": Num(ticks_left(tick), "MEASURED", f"ticks to match end, about {ticks_left(tick) * spt_num.value / 3600:.1f} h at {spt_num.value:.2f} s/tick"),
         "propellant_mult": Num(port["propellant_cost_mult"], "MEASURED", f"catalog earth_spaceports[{home}].propellant_cost_mult"),
         "manufacturing_mult": Num(port["manufacturing_cost_mult"], "MEASURED", f"catalog earth_spaceports[{home}].manufacturing_cost_mult"),
-        "payload_build": Num(design["build_usd"], "GUESS", f"{PAYLOAD}: catalog import_cost x manufacturing mult x earth_import_markup (stacking unverified)"),
+        "payload_build": Num(design["build_usd"], "MEASURED", f"{PAYLOAD}: catalog import_cost x 1.25 (multiplier checked against the lifter rebuild receipt)"),
         "fuel_home": Num(fuel_cost(home), "MEASURED", "full load at home hub price x 1.07 ask (SPEC) x size impact (formula inferred)"),
         "rev_per_tick": Num(design["rev_per_tick"], "MEASURED", "4.5 PFLOPs x current sector price incl. our own supply (curve is SPEC)"),
         "lifter_value": Num(lifter_value, "MEASURED", "leaderboard score.fleet_value (the starter lifter)"),
@@ -139,8 +134,8 @@ def live_inputs(now=None):
         "stage1_build": Num(0.5 * lifter_build, "GUESS", f"half of lifter build ${lifter_build:,.0f} (fleet_value / 0.8); open question 4"),
         "booster_booked": Num(0.5 * lifter_build * company["salvage_value_factor"], "GUESS", "recovered booster in NEV = Stage 1 build x 0.8 (open question 4)"),
         "landing_dev_cost": Num(5 * FLIGHT_STAND_USD, "GUESS", "5 extra flight-stand runs at $2,000 (SPEC price) to qualify the landing script"),
-        "rebuilds_before_deadline": Num(1, "GUESS", "Stage 1 rebuilds we would actually do before 3:00 PM"),
-        "launch_cost": Num(LAUNCH_COST_USD, "GUESS", "Ryan: one launch all-in, rocket + fuel; nothing else is added on top"),
+        "rebuilds_before_deadline": Num(1, "GUESS", "Stage 1 rebuilds we would actually do before match end"),
+        "launch_cost": Num(LAUNCH_COST_USD, "MEASURED", "one launch all-in from receipts: lifter rebuild $248,861 + fuel load $132,878; payload is separate"),
         "p_default": default_p(weather),
     }
 
@@ -166,20 +161,22 @@ def launch_now(inp, p=None, wait_ticks=None, p_wait=None, cash_floor=None):
         wait_ticks = (weather.get("next_clear_eta_ticks") or 0) or 120          # GUESS: 120 ticks if already clear
     no_forecast = not (weather.get("next_clear_eta_ticks") or 0)                # already "clear": no data on a better window
     wf = inp["p_default"].value / 0.5                                           # weather part of the default guess
-    success = inp["payload_appraised"].value * ACTIVE_MULT
-    # The launch cost already includes rocket and fuel (Ryan, 12 Dec), so a failure loses only what was spent, minus the
-    # 0.05x wreck residual. Do NOT add fleet value here: that would count the rocket twice.
-    lost = -inp["payload_appraised"].value * WRECK_MULT
-    cost = inp["launch_cost"].value                      # all-in: no separate fuel or build line
-    earn = lambda delay: inp["rev_per_tick"].value * max(0.0, inp["ticks_left"].value - inp["ticks_to_revenue"].value - delay)
+    # One model for both CLIs (economy.nev_model.launch_econ): rocket + fuel are inside launch_cost, the payload build is
+    # charged on top, and fleet value is NOT subtracted as well (that would count the rocket twice).
+    def econ(q, delay=0.0):
+        ticks = max(0.0, inp["ticks_left"].value - inp["ticks_to_revenue"].value - delay)
+        return launch_econ(q, inp["payload_build"].value, inp["rev_per_tick"].value, ticks, launch_cost=inp["launch_cost"].value)
+
+    e = econ(p)
+    success, lost, cost, earn0 = e["value_success"], e["value_lost"], e["cost"], e["earnings"]
 
     now_name = "Launch now: scrubbed on the pad, nothing happens" if scrub else "Launch now"
 
     def options(q):
         # waiting until the forecast clear tick removes the weather penalty; with no forecast, assume weather as now
         qw = p_wait if p_wait is not None else q * (wf if no_forecast else 1)
-        return {now_name: 0.0 if scrub else expected_delta_nev(q * wf, success, lost, cost, earn(0)),   # SPEC: scrub aborts safely
-                f"Wait {wait_ticks:.0f} ticks, then launch": expected_delta_nev(qw, success, lost, cost, earn(wait_ticks)),
+        return {now_name: 0.0 if scrub else econ(q * wf)["d_nev"],   # SPEC: scrub aborts safely
+                f"Wait {wait_ticks:.0f} ticks, then launch": econ(qw, wait_ticks)["d_nev"],
                 "Do not launch": 0.0}
 
     opts = options(p)
@@ -195,12 +192,12 @@ def launch_now(inp, p=None, wait_ticks=None, p_wait=None, cash_floor=None):
         notes.append(f"Weather now multiplies P by {wf:.2f} (GUESS): {inp['p_default'].why.split('; ', 1)[1]}. Next clear in {weather.get('next_clear_eta_ticks')} ticks.")
     elif p_wait is None:
         notes.append("Weather is already clear, so waiting changes nothing but the clock. Pass --p-wait if waiting buys a better-tested rocket.")
-    be_now = break_even(success, lost, cost, earn(0))
-    be_wait = break_even(success, lost, cost, earn(0), versus=wait_value)
+    be_now = break_even(success, lost, cost, earn0)
+    be_wait = break_even(success, lost, cost, earn0, versus=wait_value)
     return _result("Launch compute sat now vs. wait", opts, p, "launch succeeds", options, {
         "Launch beats not launching above": None if scrub else be_now / wf,
         "Launch now beats waiting above": be_wait / wf if p_wait is not None and not scrub else None,
-    }, {k: inp[k] for k in ("launch_cost", "payload_appraised", "rev_per_tick", "ticks_left",
+    }, {k: inp[k] for k in ("launch_cost", "payload_build", "rev_per_tick", "ticks_left",
                              "ticks_to_revenue", "manufacturing_mult", "propellant_mult", "cash", "p_default")}, notes)
 
 
@@ -249,7 +246,7 @@ DECISIONS = {"launch_now": launch_now, "recover_stage1": recover_stage1, "buy_fu
 # ----------------------------------------------------------------------------- output
 def render(r, inp) -> str:
     money = lambda v: f"{'+' if v >= 0 else '-'}${abs(v):,.0f}"
-    out = [f"== {r['title']} ==   tick {inp['tick']}, {inp['ticks_left'].value:,.0f} ticks to 3:00 PM PT, data {inp['age_s']:.0f}s old",
+    out = [f"== {r['title']} ==   tick {inp['tick']}, {inp['ticks_left'].value:,.0f} ticks to match end, data {inp['age_s']:.0f}s old",
            f"VERDICT: {r['verdict']}" + ("" if r["flips"] else f"   (expected dNEV {money(r['dnev'])})")]
     out += [f"  {money(v):>14}  {name}" for name, v in r["options"].items()]
     if r["p"] is not None:
@@ -280,7 +277,7 @@ def verdicts() -> list[dict]:
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Expected change in NEV by 3:00 PM PT for a decision.")
+    ap = argparse.ArgumentParser(description="Expected change in NEV by match end for a decision.")
     ap.add_argument("decision", choices=[*DECISIONS, "all"])
     ap.add_argument("--p", type=float, help="P(success): launch for launch_now, landing for recover_stage1")
     ap.add_argument("--p-wait", type=float, help="launch_now: P(success) if we wait")

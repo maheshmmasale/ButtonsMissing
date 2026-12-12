@@ -7,8 +7,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from economy import launch_decision as ld  # noqa: E402
 from economy.launch_inputs import Inp, MISSING  # noqa: E402
 
-NOW = time.mktime((2026, 12, 12, 12, 0, 0, 0, 0, -1))     # noon: 3 hours before the 3 PM deadline
-CFG = dict(rev_per_tick=2000.0, fuel_cost=0.0, site_qualified=True)            # fixed, so tests do not depend on data/catalog.json
+NOW = time.mktime((2026, 12, 12, 12, 0, 0, 0, 0, -1))     # wall clock only dates the weather window; earnings run to match end by tick
+CFG = dict(rev_per_tick=2000.0, fuel_cost=0.0, payload_build=250_000.0, site_qualified=True, payload_aboard=True)            # fixed, so tests do not depend on data/catalog.json
 
 
 def inputs(**over):
@@ -102,13 +102,19 @@ def test_stale_data_warns_and_blocks():
     assert any(w.startswith("STALE clearance") for w in r["warn"]) and r["verdict"] == "NO-GO"
 
 
-def test_value_at_risk_never_silently_zero():
-    old = run(inputs(fleet_value_usd=Inp(159_271.0, "t", 900, max_age_ticks=60)))      # 100 ticks old: stale, still used
-    assert old["terms"]["value_lost_if_failure"] > 150_000 and any("STALE fleet_value_usd" in w for w in old["warn"])
-    fresh_enough = run(inputs(fleet_value_usd=Inp(159_271.0, "t", 975, max_age_ticks=60)))   # 25 ticks: normal for a 60 s poll
-    assert not fresh_enough["warn"] and fresh_enough["verdict"] == "GO"
-    gone = run(inputs(fleet_value_usd=MISSING("no leaderboard row")))
-    assert gone["verdict"] == "NO-GO" and any("value at risk is unknown" in h for h in gone["hard"])
+def test_rocket_and_fuel_not_double_counted():
+    # the launch cost is all-in: neither the rocket's fleet value nor the fuel bill may be added on top
+    base = run(p=0.0)
+    assert base["d_nev"] == -ld.Config().cost - 250_000 + 250_000 * 0.8 * 0.05    # lose launch + payload, keep the wreck residual
+    assert run(inputs(fleet_value_usd=Inp(10_000_000.0, "t", 1000)), p=0.0)["d_nev"] == base["d_nev"]
+    assert run(inputs(fleet_value_usd=MISSING("rocket lost")), p=0.0)["d_nev"] == base["d_nev"]
+    assert run(fuel_cost=500_000.0, p=0.0)["d_nev"] == base["d_nev"]
+
+
+def test_no_launch_without_payload_and_default_azimuth():
+    r = run(payload_aboard=False)
+    assert r["verdict"] == "NO-GO" and any("payload" in h for h in r["hard"])
+    assert ld.Config().azimuth == 87.5 and ld.Config().payload_aboard is False
 
 
 def test_cash_floor_and_azimuth():
@@ -116,8 +122,14 @@ def test_cash_floor_and_azimuth():
     assert run(azimuth=200.0)["verdict"] == "NO-GO"
 
 
-def test_ev_formula():
-    assert ld.ev(0.5, 200.0, 100.0, 50.0, 1000.0) == 0.5 * 200 - 0.5 * 100 - 50 + 0.5 * 1000
+def test_earnings_run_to_match_end_not_3pm():
+    # tick 1000 with 5 ticks to first revenue: 9,075 earning ticks whatever the wall clock says (issue 92)
+    late = ld.decide(inputs(), ld.Config(**CFG), now=NOW + 6 * 3600)
+    assert run()["terms"]["earning_ticks"] == late["terms"]["earning_ticks"] == 10_080 - 1000 - 5
+
+
+def test_default_launch_cost_is_the_measured_receipts():
+    assert ld.Config().cost == 248_861 + 132_878          # tick 1904 lifter rebuild + ticks 1616-1618 fuel load
 
 
 if __name__ == "__main__":

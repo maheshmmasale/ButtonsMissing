@@ -44,7 +44,7 @@ def test_wreck_makes_the_verdict_negative():
     assert r["options"]["Launch now"] < 0 and r["best"] == "Do not launch"
     # 0.05x wreck rule: failure loses the money spent, less the 5% wreck residual
     lost = -200_000 * 0.05
-    assert abs(r["options"]["Launch now"] - (0.3 * 220_000 - 0.7 * lost - 250_000)) < 1e-6
+    assert abs(r["options"]["Launch now"] - (0.3 * 220_000 - 0.7 * lost - 250_000 - 250_000)) < 1e-6      # rocket+fuel AND the payload build
 
 
 def test_answer_that_flips_says_depends():
@@ -88,8 +88,8 @@ def test_rocket_is_not_double_counted_on_failure():
     # the launch cost already includes the rocket: fleet value must not change the answer at all
     cheap, dear = d.launch_now(inputs(lifter_value=N(0)), p=0.0), d.launch_now(inputs(lifter_value=N(10_000_000)), p=0.0)
     assert cheap["options"] == dear["options"]
-    # certain failure: lose the all-in $250k (fuel is inside it, not added), keep 0.05x of the appraised hardware
-    assert abs(cheap["options"]["Launch now"] - (-250_000 + 0.05 * 200_000)) < 1e-6
+    # certain failure: lose the all-in $250k launch (fuel is inside it, not added) and the $250k payload, keep 0.05x of the appraised hardware
+    assert abs(cheap["options"]["Launch now"] - (-250_000 - 250_000 + 0.05 * 200_000)) < 1e-6
     assert d.launch_now(inputs(fuel_home=N(9_000_000)), p=0.0)["options"] == cheap["options"]
 
 

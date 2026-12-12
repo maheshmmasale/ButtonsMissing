@@ -7,7 +7,8 @@ Run `python3 -m economy.costs` to print the table.
 """
 import math
 
-HORIZON_TICKS = 10_080          # confirmed, /docs/physics §1 ("standard match horizon")
+from .horizon import END_TICK as HORIZON_TICKS   # one horizon for every module (issue 92)
+
 CREDIT_FEE = 0.02               # confirmed, /docs/actions draw_credit
 CREDIT_INTEREST_PER_TICK = 0.00015  # confirmed rate; simple vs compound is NOT stated
 EARTH_ASK_MULT = 1.07           # confirmed, /docs/physics §6 (ask = 1 + spread/2)

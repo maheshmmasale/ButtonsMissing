@@ -346,7 +346,6 @@ def test_changed_cash_requires_new_decision(world):
 
 def test_reviewed_economy_bid_through_swarm(world):
     """Manual proposal boundary between #8 and #6. No real model or game calls."""
-    from datetime import datetime, timezone
 
     from ground_segment.economy_report import evaluate
 
@@ -357,8 +356,7 @@ def test_reviewed_economy_bid_through_swarm(world):
         "auction_mode": "reverse_auction",
         "payout": 100,
     }
-    now = datetime(2026, 12, 12, 18, tzinfo=timezone.utc)
-    bid = evaluate(rfp, 2, 50, 100, now)
+    bid = evaluate(rfp, 2, 50, 100)
     assert bid["bid"] and bid["ask_payout"] == 60
     action = {
         "kind": "submit_rfp_bid",
