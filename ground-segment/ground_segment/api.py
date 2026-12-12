@@ -375,6 +375,20 @@ def create_app(
             problems = check_payload_spec(req.spec) or check_payload_preconditions(store, req.spec)
             if problems:
                 raise HTTPException(status_code=422, detail="; ".join(problems))
+            for other in missions.list_missions():
+                o = other["spec"]
+                if (other["status"] in ("RUNNING", "BLOCKED") and o.get("name") == "orbit-payload"
+                        and other["mission_id"] != req.mission_id
+                        and (o.get("assembly_id") == req.spec.get("assembly_id") or o.get("kit_label") == req.spec.get("kit_label"))):
+                    raise HTTPException(status_code=409, detail=f"payload mission {other['mission_id']} is already active for this assembly/kit")
+            override = req.spec.get("weather_override")
+            if override:
+                if request.headers.get("X-Approver", "").strip() != str(override.get("approved_by", "")).strip():
+                    raise HTTPException(status_code=403, detail="weather override must be approved by the named X-Approver")
+                from .audit import AuditLog
+
+                AuditLog(store).append("operator", "weather_override", {"mission_id": req.mission_id, **override,
+                                       "directive": next(s.get("require_weather") for s in req.spec["steps"] if s["name"] == "launch")})
         manual_review(request,req.spec.get("steps",[]),req.mission_id)
         try:
             return {"ok": True, "mission": missions.create_mission(req.mission_id, req.spec)}
@@ -394,7 +408,7 @@ def create_app(
         return {"mission": m, "verifications": missions.verifications(mission_id)}
 
     @app.post("/missions/{mission_id}/steps/{step_index}/approve", dependencies=[Depends(verify_internal_key)])
-    def approve_mission_step(mission_id: str, step_index: int, request: Request) -> dict[str, Any]:
+    def approve_mission_step(mission_id: str, step_index: int, request: Request, chain: bool = False) -> dict[str, Any]:
         """Named human approval of one step's exact resolved actions (steps with `approval: true`)."""
         from .approvals import write_key
 
@@ -403,7 +417,7 @@ def create_app(
         if not actor:
             raise HTTPException(status_code=403, detail="Named step approval required (X-Approver)")
         try:
-            return {"ok": True, "approval": missions.approve_step(mission_id, step_index, actor)}
+            return {"ok": True, "approval": missions.approve_step(mission_id, step_index, actor, chain=chain)}
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

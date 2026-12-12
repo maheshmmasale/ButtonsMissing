@@ -9,9 +9,11 @@ from typing import Any
 from .client import SpaceRaceAPIError, SpaceRaceClient
 from .config import Settings
 from .db import GroundStore
-from .gate import ActionGate, DirectGate, allow_dispatch
+from .gate import ActionGate, DirectGate, allow_dispatch, fresh_pulse
 from .log import log_event
 from .missions import MissionEngine
+
+WEATHER_MAX_AGE_S = 30
 
 
 @dataclass
@@ -44,6 +46,20 @@ class ControlLoop:
         # The ONLY path that sends actions to the sim; #6's single-writer gate wraps this.
         self.gate: ActionGate = gate or DirectGate(client)
         self.missions = missions or MissionEngine(store)
+
+    def mission_dispatch_hold(self, directive: dict[str, Any]) -> str:
+        """Re-check a payload mission's launch preconditions at dispatch time (fresh telemetry + ledger)."""
+        if not any(a.get("kind") == "launch_transit" for a in directive.get("actions") or []):
+            return ""
+        m = self.missions.get_mission(str(directive.get("mission_id") or ""))
+        if not m or m["spec"].get("name") != "orbit-payload":
+            return ""
+        from .orbit_mission import check_payload_preconditions
+
+        pulse = fresh_pulse(self.store, self.store.get_cursor()["stream_epoch"], WEATHER_MAX_AGE_S)
+        if pulse is None:
+            return "no fresh telemetry"
+        return "; ".join(check_payload_preconditions(self.store, m["spec"], telemetry=pulse))
 
     @staticmethod
     def is_directive_ready(directive: dict[str, Any], telemetry: dict[str, Any] | None) -> tuple[bool, str]:
@@ -118,9 +134,23 @@ class ControlLoop:
             if directive["mission_id"].startswith("swarm-") and not self.swarm_live:
                 held += 1
                 continue
-            ready, reason = self.is_directive_ready(directive, telemetry)
+            if str(directive.get("require_weather") or "").strip():
+                # Weather must come from a pulse received in the last WEATHER_MAX_AGE_S with the stream
+                # still advancing; a stale cache (ingestor down) must never certify "clear".
+                pulse = fresh_pulse(self.store, self.store.get_cursor()["stream_epoch"], WEATHER_MAX_AGE_S)
+                if pulse is None:
+                    held += 1
+                    continue
+                ready, reason = self.is_directive_ready(directive, pulse)
+            else:
+                ready, reason = self.is_directive_ready(directive, telemetry)
             if not ready:
                 held += 1
+                continue
+            hold = self.mission_dispatch_hold(directive)
+            if hold:
+                held += 1
+                log_event("control_loop", "mission_precondition_hold", mission_id=directive.get("mission_id"), reason=hold)
                 continue
 
             try:

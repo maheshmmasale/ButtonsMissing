@@ -270,6 +270,7 @@ def payload_mission(
     weather: WeatherRule = WEATHER_RYAN,
     destination: str = DESTINATION,
     azimuth_deg: float = AZIMUTH_DEG,
+    weather_override: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The 9-step payload sequence for the central writer, starting from the live state where fuel
     (519.9 t) and the vehicle FDIR (ad14d67d30fd) are already on the launcher (receipts 2833-2843).
@@ -302,20 +303,27 @@ def payload_mission(
                                  "source": ascent_source}], ["uploaded", f"'{asc_name}'"], **ok),
         _step("bind_ascent", [{"kind": "bind_flight_software", "assembly_id": assembly_id, "phase": "ascent",
                                "program_id": asc_name}], ["bound", f"'{asc_name}'", assembly_id], **ok),
-        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
-         "require_weather": weather.directive(), **ok},
-        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
-              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240, **ok),
+        # Uploaded BEFORE launch (no assembly needed) so only the bind remains after deploy: shortest
+        # no-FDIR window for the new orbital asset (flight-1 lesson, #24/#45).
         _step("upload_payload_fdir", [{"kind": "upload_site_autonomy", "name": pay_name, "source": payload_fdir_source}],
-              ["uploaded", f"'{pay_name}'"], receipt_timeout_ticks=240, **ok),
+              ["uploaded", f"'{pay_name}'"], **ok),
+        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
+         "require_weather": weather.directive(), "preapprove": ["kit_deploy", "bind_payload_fdir"], **ok},
+        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
+              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240,
+              fail_hint=("the kit may need unloading to node inventory first: deploy_kit unpacks a stowed kit at its "
+                         "current node, and whether a kit carried by the lifter counts is unverified; read the receipt "
+                         "text, unload/transfer the kit, then unblock"), **ok),
         _step("bind_payload_fdir", [{"kind": "bind_site_autonomy", "assembly_id": "{DEPLOYED}", "program_id": pay_name}],
               ["bound", f"'{pay_name}'", "{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
         _step("payload_policy", [policy], ["{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
     ]
-    spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "ascent_sha12": asc, "payload_fdir_sha12": pay,
+    spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "kit_label": kit.label, "ascent_sha12": asc, "payload_fdir_sha12": pay,
             "seeded": {"vehicle_fdir_sha12": VEHICLE_FDIR_FOR_PAYLOAD, "min_fuel_t": 519.0,
                        "note": "steps 1-6 (buy x3, refuel, vehicle FDIR upload+bind) done live, receipts 2833-2843"},
             "steps": steps}
+    if weather_override:
+        spec["weather_override"] = dict(weather_override)
     problems = check_payload_spec(spec)
     if problems:
         raise MissionRefused("; ".join(problems))
@@ -328,8 +336,8 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     problems: list[str] = list(validate_spec(spec))
     steps = spec.get("steps") or []
     names = [s.get("name") for s in steps]
-    want = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "launch", "kit_deploy",
-            "upload_payload_fdir", "bind_payload_fdir", "payload_policy"]
+    want = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "upload_payload_fdir", "launch",
+            "kit_deploy", "bind_payload_fdir", "payload_policy"]
     if names != want:
         return problems + [f"steps must be exactly {want}, got {names}"]
     by = {s["name"]: s for s in steps}
@@ -360,8 +368,11 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     la = by["launch"]["actions"][0]
     if la.get("weather_override") is not False or la.get("assembly_id") != asm or la.get("kits") != [kit_label]:
         problems.append("launch must be the launcher, carry exactly the built kit, and weather_override false")
-    if not str(by["launch"].get("require_weather", "")).startswith("clear;") or "max_lightning" not in by["launch"]["require_weather"]:
-        problems.append("launch must be weather-gated (clear + shear + lightning limits)")
+    problems += _weather_problems(str(by["launch"].get("require_weather", "")), spec.get("weather_override"))
+    if (ev_m := (by["launch"].get("evidence") or {}).get("match") or {}).get("assembly_id") != asm:
+        problems.append(f"launch evidence must be a flight_playback of {asm} itself (got {ev_m.get('assembly_id')})")
+    if by["launch"].get("preapprove") not in (None, ["kit_deploy", "bind_payload_fdir"]):
+        problems.append("launch may only pre-approve the post-orbit chain kit_deploy + bind_payload_fdir")
     ev = by["launch"].get("evidence") or {}
     if ev.get("kind") != "flight_playback" or ev.get("success") != {"outcome": "success"}:
         problems.append("launch must be verified by flight_playback outcome=success")
@@ -377,7 +388,34 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     return problems
 
 
-def check_payload_preconditions(store: Any, spec: dict[str, Any]) -> list[str]:
+def _weather_problems(directive: str, override: dict[str, Any] | None) -> list[str]:
+    """The launch weather gate may never be looser than WEATHER_RYAN (clear, shear < 30, lightning <= 0.10)
+    unless the spec carries an explicit override naming its approver (the API audits it)."""
+    head, *limits = directive.split(";")
+    allowed = {w.strip() for w in head.split(",") if w.strip()}
+    vals = {}
+    for lim in limits:
+        k, _, v = lim.partition("=")
+        try:
+            vals[k.strip()] = float(v)
+        except ValueError:
+            return [f"unparseable weather limit {lim!r}"]
+    if not allowed or "max_shear_ms" not in vals or "max_lightning" not in vals:
+        return ["launch must be weather-gated (clearance + max_shear_ms + max_lightning)"]
+    looser = []
+    if allowed - set(WEATHER_RYAN.allowed):
+        looser.append(f"clearance {sorted(allowed)}")
+    if vals["max_shear_ms"] > WEATHER_RYAN.max_shear_ms:
+        looser.append(f"shear {vals['max_shear_ms']:g}")
+    if vals["max_lightning"] > WEATHER_RYAN.max_lightning:
+        looser.append(f"lightning {vals['max_lightning']:g}")
+    if looser and not ((override or {}).get("approved_by", "").strip() and (override or {}).get("reason", "").strip()):
+        return [f"launch weather looser than the default ({', '.join(looser)}) needs weather_override "
+                "{approved_by, reason} (audited)"]
+    return []
+
+
+def check_payload_preconditions(store: Any, spec: dict[str, Any], telemetry: dict[str, Any] | None = None) -> list[str]:
     """Steps 1-6 really done: the vehicle FDIR bind receipt is in the ledger and the launcher is fueled."""
     asm = spec.get("assembly_id", "")
     seeded = spec.get("seeded") or {}
@@ -386,7 +424,7 @@ def check_payload_preconditions(store: Any, spec: dict[str, Any]) -> list[str]:
     problems = []
     if not any("bound" in r["summary"] and name in r["summary"] and asm in r["summary"] for r in rows):
         problems.append(f"no ok receipt binding {name} to {asm} in the ledger (steps 1-6 not done?)")
-    telem = (store.get_cache("latest_telemetry") or {}).get("data") or {}
+    telem = telemetry if telemetry is not None else ((store.get_cache("latest_telemetry") or {}).get("data") or {})
     a = next((x for x in telem.get("assemblies") or [] if x.get("assembly_id") == asm), None)
     if a is None or float(a.get("fuel_t") or 0) < float(seeded.get("min_fuel_t", 519.0)):
         problems.append(f"{asm} fuel {None if a is None else a.get('fuel_t')} t < {seeded.get('min_fuel_t', 519.0)} t in latest telemetry")
@@ -412,6 +450,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--payload-fdir", default="", help="payload step_site program (site_payload_leo.py)")
     ap.add_argument("--weather-lightning", type=float, default=None, help="payload mission lightning limit (default 0.10)")
     ap.add_argument("--beam-target", default="", help="optional set_policy power_beam_target_node (unverified)")
+    ap.add_argument("--weather-shear", type=float, default=None, help="payload mission shear limit (default 30)")
+    ap.add_argument("--weather-override-approver", default="", help="name approving limits looser than the default")
+    ap.add_argument("--weather-override-reason", default="")
     ap.add_argument("--fdir", default="")
     ap.add_argument("--fdir-sha", default="")
     ap.add_argument("--assembly", required=True, help="e.g. asm-38246 (Starter Lifter Mk-I #2)")
@@ -427,11 +468,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.ascent or not args.payload_fdir:
             print("REFUSED: --payload-kit needs --ascent and --payload-fdir", file=sys.stderr)
             return 2
-        weather = WEATHER_RYAN if args.weather_lightning is None else WeatherRule(("clear",), 30.0, args.weather_lightning)
+        weather = WeatherRule(("clear",), WEATHER_RYAN.max_shear_ms if args.weather_shear is None else args.weather_shear,
+                              WEATHER_RYAN.max_lightning if args.weather_lightning is None else args.weather_lightning)
+        override = ({"approved_by": args.weather_override_approver, "reason": args.weather_override_reason}
+                    if args.weather_override_approver else None)
         try:
             spec = payload_mission(assembly_id=args.assembly, ascent_source=open(args.ascent, encoding="utf-8").read(),
                                    payload_fdir_source=open(args.payload_fdir, encoding="utf-8").read(),
-                                   kit=PowerKit(beam_target=args.beam_target), weather=weather)
+                                   kit=PowerKit(beam_target=args.beam_target), weather=weather,
+                                   weather_override=override)
         except MissionRefused as exc:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return 2
