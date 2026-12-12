@@ -6,7 +6,7 @@ import csv
 import json
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,7 +26,7 @@ class Baseline:
 
 
 async def replay(source, cfg, output):
-    writer = csv.writer(output)
+    writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["epoch", "tick", "candidates", "choice", "baseline", "agreement"])
     with (
         closing(
@@ -89,7 +89,9 @@ if __name__ == "__main__":
         if args.config
         else {"enabled": ["trader", "fdir", "flight_engineer", "rfp_bidder"]}
     )
-    count = asyncio.run(replay(args.db, config, sys.stdout))
+    output = sys.stdout
+    with redirect_stdout(sys.stderr):
+        count = asyncio.run(replay(args.db, config, output))
     print(
         f"{count} verified decisions, USD 0.00, offline baseline only", file=sys.stderr
     )
