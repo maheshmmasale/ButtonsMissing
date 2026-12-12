@@ -18,9 +18,10 @@ from .log import log_event
 
 
 class SpaceRaceAPIError(RuntimeError):
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, retry_after: str | None = None) -> None:
         super().__init__(f"HTTP {status_code}: {message}")
         self.status_code = status_code
+        self.retry_after = retry_after
         self.message = message
 
 
@@ -97,7 +98,7 @@ class SpaceRaceClient:
                         await asyncio.sleep(delay)
                         continue
                 if resp.status_code >= 400:
-                    raise SpaceRaceAPIError(resp.status_code, resp.text)
+                    raise SpaceRaceAPIError(resp.status_code, resp.text, resp.headers.get("Retry-After"))
                 return resp.json()
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_exc = exc

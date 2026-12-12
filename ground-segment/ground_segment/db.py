@@ -124,6 +124,13 @@ SCHEMA_STATEMENTS = [
         ON action_directives (status, created_at)
     """,
     """
+    CREATE TABLE IF NOT EXISTS market_snapshots (
+        epoch INTEGER NOT NULL, source TEXT NOT NULL, tick INTEGER NOT NULL,
+        recorded_at TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (epoch, source, tick)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS kv_cache (
         cache_key   TEXT PRIMARY KEY,
         value_json  TEXT NOT NULL,
@@ -754,6 +761,21 @@ class GroundStore:
     def get_directive_counts(self) -> dict[str, int]:
         rows = self._fetchall("SELECT status, COUNT(*) AS cnt FROM action_directives GROUP BY status")
         return {str(r["status"]): int(r["cnt"]) for r in rows}
+
+    def record_market(self, epoch: int, source: str, data: dict) -> None:
+        self._execute(
+            "INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (epoch, source, data["tick"], _utc_now(), json.dumps(data)),
+        )
+
+    def market_history(self, source: str, since_tick: int = 0, limit: int = 1) -> list[dict]:
+        rows = self._fetchall(
+            "SELECT * FROM market_snapshots WHERE epoch=(SELECT stream_epoch FROM stream_cursor WHERE id=1) "
+            "AND source=? AND tick>=? ORDER BY tick DESC LIMIT ?", (source, since_tick, limit)
+        )
+        for row in rows:
+            row["payload"] = json.loads(row["payload"])
+        return rows
 
     def query_packets(self, kind: str = "", since_tick: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 1000))

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .budget import FIELDS, Budget
 from .gate import check_funds, fresh_pulse, stopped
 from .log import log_event
+from .market import market_brief
 from .missions import validate_spec
 
 MODEL = "claude-fable-5-2"
@@ -187,6 +188,15 @@ class Orchestrator:
             (epoch, state["seq"]),
         )
         events = signals(rows)
+        try:
+            market = market_brief(db, pulse["tick"])
+        except (TypeError, KeyError, ValueError, ArithmeticError):
+            market = {}
+        opportunities = [r["id"] for r in market.get("rfps", {}).get("facts", [])]
+        if set(opportunities) - set(state.get("open_rfps", [])):
+            events["market"] = []
+        if "rfps" in market:
+            state["open_rfps"] = opportunities
         done = db._fetchone("SELECT COUNT(*) AS n FROM missions WHERE status='DONE'")[
             "n"
         ]
@@ -214,6 +224,7 @@ class Orchestrator:
             "epoch": epoch,
             "tick": pulse["tick"],
             "events": sorted(events),
+            "market": market,
             "cash": pulse.get("cash", pulse.get("cash_usd")),
             "weather": (pulse.get("home_weather") or {}).get("clearance"),
             "through_seq": state["seq"],
