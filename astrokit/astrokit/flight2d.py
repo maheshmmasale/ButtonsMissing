@@ -200,8 +200,9 @@ def liftoff_mass_t(vehicle):
 class _Flight:
     def __init__(self, vehicle, body, lat_deg, az_deg, elevation_m,
                  target_alt_m, atm_disp, thrust_disp, wind_disp,
-                 live_shear_ms):
+                 live_shear_ms, zero_telem_stages=()):
         self.v = vehicle
+        self.zero_telem = tuple(zero_telem_stages)
         self.body = body
         b = BODIES[body]
         self.b = b
@@ -326,6 +327,7 @@ class _Flight:
     def telem(self, t, y, info, cmd):
         r, th, vr, vt, m = y
         s = self.v["stages"][self.stage]
+        zt = self.stage in self.zero_telem   # pessimistic: live thrust/Isp read 0
         R, mu = self.R, self.mu
         v_rel_t = vt - self.v_rot * (r / R)
         return {
@@ -349,11 +351,11 @@ class _Flight:
             "g_load": info["g_load"], "mass_t": m / 1000.0,
             "stage_idx": self.stage, "stage_fuel_t": self.fuel_t[self.stage],
             "engine_count": s["engine_count"],
-            "single_engine_thrust_kn": info["f_max"] / 1000.0
+            "single_engine_thrust_kn": 0.0 if zt else info["f_max"] / 1000.0
             / s["engine_count"],
             "min_throttle": THROTTLE_FLOOR,
-            "max_thrust_kn": info["f_max"] / 1000.0,
-            "isp_eff_s": info["isp"], "nozzle_eps": s["nozzle_expansion_ratio"],
+            "max_thrust_kn": 0.0 if zt else info["f_max"] / 1000.0,
+            "isp_eff_s": 0.0 if zt else info["isp"], "nozzle_eps": s["nozzle_expansion_ratio"],
             "fairing_attached": self.fairing_on,
         }
 
@@ -404,9 +406,12 @@ def _validate_cmd(cmd, n_engines):
 def fly_ascent(step, vehicle, lat_deg=28.57, az_deg=45.0, target_alt_m=400e3,
                body="earth", elevation_m=0.0, atm_disp=1.0, thrust_disp=1.0,
                wind_disp=0.0, live_wind_shear_ms=0.0, max_time_s=1500.0,
-               record_every=None, count_ops=False):
+               record_every=None, count_ops=False, zero_telem_stages=()):
     """Fly `step` (a function, or a path/source loaded with load_vm_script)
-    on `vehicle` (from build_vehicle). Returns a result dict:
+    on `vehicle` (from build_vehicle). zero_telem_stages=(1,) is the pessimistic
+    mode: those stage indices report max_thrust_kn / single_engine_thrust_kn /
+    isp_eff_s = 0 for their whole burn (the physics is unchanged). Returns a
+    result dict:
 
       outcome            "orbit" | "rud_max_q" | "rud_aoa_q" | "rud_heating" |
                          "rud_g_load" | "rud_engine_atmospheric_block" |
@@ -422,7 +427,8 @@ def fly_ascent(step, vehicle, lat_deg=28.57, az_deg=45.0, target_alt_m=400e3,
     if isinstance(step, str):
         step = load_vm_script(step)
     fl = _Flight(vehicle, body, lat_deg, az_deg, elevation_m, target_alt_m,
-                 atm_disp, thrust_disp, wind_disp, live_wind_shear_ms)
+                 atm_disp, thrust_disp, wind_disp, live_wind_shear_ms,
+                 zero_telem_stages)
     y = [fl.R, 0.0, 0.0, fl.v_rot, fl.mass_kg()]
     m_start = y[4]
     t = 0.0

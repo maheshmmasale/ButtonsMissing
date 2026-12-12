@@ -23,7 +23,9 @@ import math
 # ---- tunables ----------------------------------------------------------
 N_STAGES = 2            # stages on the vehicle (no telem key for this)
 KICK_SPEED = 60.0       # m/s surface speed at which the pitch kick starts
-KICK_DEG = 5.0          # pitch kick size, deg
+KICK_PER_TWR = 4.7      # deg of pitch kick per unit of (liftoff TWR - 1): a
+KICK_MIN = 1.0          # low-TWR vehicle (Starter Lifter, 1.45) turns over
+KICK_MAX = 5.0          # much sooner under gravity and needs a small kick
 GUIDE_ALT = 25000.0     # m, leave the zero-aoa gravity turn above this
 S1_BEND = 5.0           # deg below prograde for lower stages above GUIDE_ALT
 S1_PITCH_MIN = 0.0      # deg, lower-stage pitch floor
@@ -38,6 +40,7 @@ PERI_MARGIN = 15000.0   # m above the minimum safe periapsis
 SECO_PERI_FRAC = 0.92   # SECO when periapsis >= this fraction of target,
 SECO_APO_FRAC = 1.25    # or apoapsis >= this fraction (overshooting),
                         # or the speed is already circular at this radius
+ISP_PRIOR = 440.0       # s, used only if the live stage reports isp_eff_s = 0
 
 
 def apsides(telem):
@@ -74,6 +77,8 @@ def step(telem, mem):
 
     if mem.get("seps", -1) == -1:
         mem["seps"] = 0
+        mem["kick"] = clamp(KICK_PER_TWR * (f_max / (mass * telem["local_g_ms2"]) - 1.0),
+                            KICK_MIN, KICK_MAX)
 
     ap = apsides(telem)
     apo = ap[0]
@@ -99,8 +104,20 @@ def step(telem, mem):
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
-    # telemetry of a dry stage reports zero thrust / Isp: no guidance math
-    thrust_ok = f_max > 0.0 and telem["isp_eff_s"] > 0.0 and mass > 0.0
+    # telemetry of a dry stage reports zero thrust / Isp: no guidance math.
+    # A LIVE stage that reads zero (seen/feared on the hydrolox S2) is
+    # estimated instead: thrust from the measured g_load of the last command,
+    # Isp from ISP_PRIOR.
+    isp = telem["isp_eff_s"]
+    estimated = False
+    if telem["stage_fuel_t"] > 0.0 and mass > 0.0 and mem.get("f_frac", 0.0) > 0.0:
+        if f_max <= 0.0:
+            f_max = telem["g_load"] * 9.80665 * mass / mem["f_frac"]
+            estimated = True
+        if isp <= 0.0:
+            isp = ISP_PRIOR
+            estimated = True
+    thrust_ok = f_max > 0.0 and isp > 0.0 and mass > 0.0
     guide = thrust_ok and not stage_sep
     # (on the separation step stage_fuel_t still describes the empty stage)
     if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
@@ -123,8 +140,8 @@ def step(telem, mem):
     elif v_surf < KICK_SPEED:
         pitch = 90.0
     elif not mem.get("kicked", False):
-        pitch = 90.0 - KICK_DEG             # hold the kick until the turn
-        if fpa <= 90.0 - KICK_DEG:          # has actually developed
+        pitch = 90.0 - mem["kick"]          # hold the kick until the turn
+        if fpa <= 90.0 - mem["kick"]:       # has actually developed
             mem["kicked"] = True
     elif alt < GUIDE_ALT:
         pitch = fpa
@@ -146,7 +163,7 @@ def step(telem, mem):
         if a_thr < 0.1:
             a_thr = 0.1
         v_circ = sqrt(telem["body_mu_m3_s2"] / (telem["body_radius_m"] + target))
-        ve = telem["isp_eff_s"] * 9.80665
+        ve = isp * 9.80665
         dv = max(0.0, v_circ - vt)
         t_go = mass * 1000.0 * ve / (f_max * 1000.0) * (1.0 - exp(-dv / ve))
         t_go = max(T_GO_MIN, t_go)
@@ -181,9 +198,10 @@ def step(telem, mem):
             thr = clamp(G_MAX * n_eng / (a_full * engines), 0.32, 1.0)
     thr = clamp(thr, 0.32, 1.0)
 
+    mem["f_frac"] = thr * engines / max(1, n_eng)
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
-    if not stage_sep and thrust_ok:
+    if not stage_sep and thrust_ok and not estimated:
         # engine_count still describes the old stage on the separation step;
         # with no live thrust data leave the engines as they are
         cmd["active_engines"] = engines
