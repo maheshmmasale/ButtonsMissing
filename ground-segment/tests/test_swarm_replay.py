@@ -29,9 +29,12 @@ def test_snapshot_replay_is_offline_and_read_only(tmp_path):
     assert all("repay" in r["candidates"] and r["agreement"] == "True" for r in rows)
     assert path.read_bytes() == before
     import subprocess
+    import os
+    from pathlib import Path
     import sys
     result = subprocess.run(
         [sys.executable, "-m", "scripts.swarm_replay", "--db", str(path)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "astrokit")},
         check=True, text=True, capture_output=True,
     )
     assert result.stdout == output.getvalue()
