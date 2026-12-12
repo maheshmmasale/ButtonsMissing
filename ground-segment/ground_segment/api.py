@@ -15,7 +15,7 @@ from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
 from .missions import MissionEngine
-from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
+from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, our_board_row, render_ranks_html
 from .events import ALL_KINDS, query_events, render_events_html, to_csv
 from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
 from .status import StatusTracker, build_snapshot, render_html
@@ -67,7 +67,10 @@ def create_app(
         )
 
     def snapshot_fn() -> dict[str, Any]:
-        snap = build_snapshot(store, tracker, ingestor_state, control_state)
+        leaderboard.refresh()   # throttled public $0 fetch; keeps the last good board on failure
+        board_us = our_board_row(leaderboard, store.get_cursor()["company_id"])
+        snap = build_snapshot(store, tracker, ingestor_state, control_state, board_us=board_us,
+                              board_tick=(leaderboard.board or {}).get("tick"))
         snap["launches"] = launch_log.summary(store)
         snap["recent_events"] = query_events(store, launch_log.hitl_entries(), limit=8)["events"]
         return snap
@@ -100,7 +103,7 @@ def create_app(
     def ranks(format: str = Query(default="")) -> Any:
         """Leaderboard page from the public $0 GET /v1/leaderboard (throttled, no token)."""
         leaderboard.refresh()
-        snap = build_ranks(leaderboard, store.get_cursor()["company_id"])
+        snap = build_ranks(leaderboard, store.get_cursor()["company_id"], launch_log.summary(store))
         if format == "json":
             return HTMLResponse(board_json(snap), media_type="application/json")
         return HTMLResponse(render_ranks_html(snap), headers={"Cache-Control": "no-store"})

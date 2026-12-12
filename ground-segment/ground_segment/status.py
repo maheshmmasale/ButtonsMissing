@@ -190,13 +190,27 @@ def _milestones(store: GroundStore, tracker: StatusTracker, first_packet_at: str
 # ----------------------------------------------------------------------
 
 
-def _economy(store: GroundStore, telem: dict[str, Any]) -> dict[str, Any]:
+# Leaderboard score fields that make up booked assets (their names map to the NEV terms).
+BOARD_ASSET_KEYS = ("infrastructure_value", "fleet_value", "earth_pads_and_boosters_value", "inventory_value",
+                    "depot_inventory_value")
+
+
+def _economy(store: GroundStore, telem: dict[str, Any], board_us: dict[str, Any] | None = None,
+             board_tick: Any = None) -> dict[str, Any]:
     whoami = (store.get_cache("whoami") or {}).get("data") or {}
     cash = _num(telem.get("cash"))
     debt = _num(telem.get("credit_debt"))
     # NEV is only ever the server's own number; we never synthesize it from partial inputs.
     nev = _num(telem.get("net_economic_value"))
     nev_source = "telemetry_pulse" if nev is not None else None
+    assets = None
+    if board_us:
+        # The public leaderboard row is the server's live NEV for us; whoami below is only the match start.
+        if nev is None:
+            nev = _num(board_us.get("net_economic_value"))
+            nev_source = f"leaderboard, tick {board_tick}" if nev is not None else None
+        parts = [_num(board_us.get(k)) for k in BOARD_ASSET_KEYS]
+        assets = sum(v for v in parts if v is not None) if any(v is not None for v in parts) else None
     if nev is None:
         nev = _num(whoami.get("net_economic_value"))
         nev_source = "whoami (start of match)" if nev is not None else None
@@ -206,7 +220,7 @@ def _economy(store: GroundStore, telem: dict[str, Any]) -> dict[str, Any]:
         "cash_usd": cash,
         "credit_debt_usd": debt,
         "cash_minus_debt_usd": cash - debt if cash is not None and debt is not None else None,
-        "assets_usd": None,  # appraisal model lands with the economy module (#8)
+        "assets_usd": assets,  # None unless the leaderboard row supplies the booked asset values
         "revenue_usd": {
             "beamed_power": _num(telem.get("beamed_power_revenue_usd")),
             "orbital_compute": _num(telem.get("orbital_compute_revenue_usd")),
@@ -270,6 +284,8 @@ def build_snapshot(
     ingestor_state: Any,
     control_state: Any,
     now: datetime | None = None,
+    board_us: dict[str, Any] | None = None,
+    board_tick: Any = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     cursor = store.get_cursor()
@@ -322,7 +338,7 @@ def build_snapshot(
     return {
         "generated_at": now.isoformat(),
         "tick": cursor["last_tick"],
-        "economy": _economy(store, telem),
+        "economy": _economy(store, telem, board_us, board_tick),
         "milestones": _milestones(store, tracker, first_at, span.get("first_tick")),
         "ops": {
             "assemblies": assemblies,

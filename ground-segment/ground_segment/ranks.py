@@ -101,7 +101,16 @@ class Leaderboard:
         return [(int(t), int(r), float(n)) for t, r, n in reversed(rows)]
 
 
-def build_ranks(lb: Leaderboard, company_id: str) -> dict[str, Any]:
+def our_board_row(lb: Leaderboard, company_id: str) -> dict[str, Any] | None:
+    """Our raw leaderboard score row (the server's live NEV and booked asset values), if listed."""
+    for r in (lb.board or {}).get("leaderboard") or []:
+        s = r.get("score") or {}
+        if company_id and s.get("company_id") == company_id:
+            return s
+    return None
+
+
+def build_ranks(lb: Leaderboard, company_id: str, launches: dict[str, Any] | None = None) -> dict[str, Any]:
     board = lb.board or {}
     teams = []
     for r in board.get("leaderboard") or []:
@@ -133,6 +142,8 @@ def build_ranks(lb: Leaderboard, company_id: str) -> dict[str, Any]:
         "us": us,
         "above": above,
         "history": lb.history(company_id),
+        # from the ledger (LaunchLog.summary): live flights + test-stand runs; the board has no launch count
+        "launches": None if launches is None else {k: launches.get(k) for k in ("live", "tests", "test_orbits", "spent_usd")},
     }
 
 
@@ -299,7 +310,7 @@ header{display:flex;justify-content:space-between;align-items:flex-end;margin-bo
 h1{font-size:20px;font-weight:600;margin:0} .sub{color:var(--muted);font-size:13px;margin-top:6px}
 nav a{color:var(--muted);text-decoration:none;font-size:12px;border:1px solid var(--line);border-radius:999px;padding:5px 12px;margin-left:6px}
 nav a:hover{color:var(--fg)}
-.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;margin-bottom:20px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px;margin-bottom:20px}
 .tile,section{background:var(--card);border:1px solid var(--line);border-radius:12px}
 .tile{padding:22px 24px} .k{color:var(--muted);font-size:12px}
 .v{font-size:34px;font-weight:600;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.1}
@@ -349,6 +360,10 @@ def render_ranks_html(r: dict[str, Any]) -> str:
              f"#{above['rank']} {above['name'][:22]}" if above else "we lead the board"),
             ("Companies in orbit", f"{orbit_n} <small>of {n}</small>", "including us" if us["orbit"] else "we're not in orbit yet"),
         ]
+        lz = r.get("launches")
+        if lz:
+            tiles.append(("Our launches", f"{lz['live'] or 0} <small>live</small>",
+                          f"{lz['tests'] or 0} test-stand runs ({lz['test_orbits'] or 0} orbit) · {_usd(lz['spent_usd'] or 0)} spent"))
     else:
         tiles = [("Our rank", "n/a", "company not on the board yet"), ("Companies", str(n), ""),
                  ("In orbit", str(orbit_n), ""), ("Board tick", _e(r["tick"]), "")]
