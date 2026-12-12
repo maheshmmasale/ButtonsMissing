@@ -53,3 +53,20 @@ Only a live writer can accept POST /swarm/approve/{mid} with the write key and
 X-Approver (operator-supplied audit name). Inspect the full pending proposal first.
 All swarm launches and costs above SWARM_APPROVAL_USD (default 100000 simulated
 dollars) require approval. Do not promote generated missions to live.
+
+## Writer rollout and replay
+
+The observer never takes the simulator writer lock. Stop older dispatchers before
+promoting the supervisor. A single PostgreSQL session owns the action lock. Verify
+one holder across revisions in GET /status (JSON). SQLite only protects processes
+sharing one local file. The standalone launcher now needs the shared DATABASE_URL,
+an idle supervisor and interactive confirmation for remote writes. Manual launch
+requests via /directives or /missions require the internal key, X-Swarm-Write-Key
+and X-Approver. The legacy client is restricted to loopback tests.
+
+The launch replay fixtures are the exact qualified 0 t and 10 t scripts from
+f94bf93. They are for tests only. Updated script hashes need independent stand
+evidence. Shadow flight_review uses the epoch, assembly, recorder bindings,
+reviewed program IDs, payload checks and kit budget. REVIEW only requests an
+operator review. It cannot enqueue an action. Configure delivery_quotes by RFP ID
+only for reviewed delivery cost and completion tick in the current epoch.

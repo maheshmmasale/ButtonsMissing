@@ -119,6 +119,8 @@ class Clock:
 @pytest.fixture(autouse=True)
 def _state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(L, "STATE_DIR", tmp_path / "state")
+    # Replay f94bf93 exactly. Production scripts change independently of qualification.
+    monkeypatch.setattr(L,"ASCENT_FILES",{n: str(Path(__file__).parent/"data"/f"qualified_{n}t.txt") for n in (0,10)})
 
 
 def _args(tmp_path, **kw):
