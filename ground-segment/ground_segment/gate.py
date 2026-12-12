@@ -72,6 +72,60 @@ def check_funds(pulse, maximum):
         raise ValueError("Insufficient verified cash")
 
 
+# Which spend envelope (astrokit.economy.ENVELOPES_USD) an action draws on. A paid proposal with none of these is refused.
+# shortcut: build_assembly counts as a revenue asset even when it is a lifter rebuild; split by blueprint when both are proposed
+ENVELOPE_BY_KIND = {
+    "spot_trade": "launch", "refuel_assembly": "launch", "launch_transit": "launch", "haulage": "launch",
+    "build_assembly": "revenue_asset", "deploy_kit": "revenue_asset",
+    "submit_rfp_bid": "rfp_bond", "propose_p2p_contract": "p2p_buy", "build_earth_pad": "pad",
+}
+
+
+def econ_spent(store, epoch):
+    return dict((store.get_cache(f"econ_spent:{epoch}") or {}).get("data") or {})
+
+
+def econ_ok(store, pulse, proposal):
+    """Economic validator for one swarm proposal (issue 96): reserve floor and per-envelope caps, checked when the
+    proposal is offered. Free proposals (repairs, binds, repayments) pass. Logs the numbers either way.
+    Returns {envelope: dollars to count against it} when it passes ({} for a free proposal), None when refused."""
+    import os
+
+    from astrokit.economy import MATCH_END_TICK, RESERVE_FLOOR_USD, RFP_BOND_FRAC, econ_check
+
+    from .log import log_event
+
+    cost = proposal.max_cost_usd
+    actions = [a for step in proposal.spec["steps"] for a in step.get("actions", [])]
+    # Repaying debt moves cash and debt down together, so NEV is unchanged: it needs no envelope and no reserve check.
+    if not cost or all(a.get("kind") == "repay_credit" for a in actions):
+        return {}
+    envelope = next((ENVELOPE_BY_KIND[a.get("kind")] for a in actions if a.get("kind") in ENVELOPE_BY_KIND), None)
+    charge = cost
+    if envelope == "rfp_bond":
+        # A bid reserves delivery cost + bond; only the bond belongs to the "RFP bonds" envelope.
+        # shortcut: bond taken as 10% of our ask; the real base (ask or ceiling) is unconfirmed, switch once a bid receipt shows it
+        charge = sum(RFP_BOND_FRAC * float(a.get("ask_payout", 0)) for a in actions if a.get("kind") == "submit_rfp_bid")
+    ok, why = econ_check(
+        {"envelope": envelope, "cost_usd": cost, "envelope_usd": charge},
+        float(pulse.get("cash", pulse.get("cash_usd", -1))),
+        econ_spent(store, proposal.epoch),
+        MATCH_END_TICK - pulse["tick"],
+        reserve=float(os.environ.get("SWARM_RESERVE_USD", RESERVE_FLOOR_USD)),
+    )
+    log_event("gate", "econ_check", ok=ok, proposal=proposal.id, envelope=envelope, cost_usd=cost, why=why)
+    return {envelope: charge} if ok else None
+
+
+def econ_record(store, proposal, charges):
+    """Count an approved proposal against its envelope for the rest of the match."""
+    if charges:
+        spent = econ_spent(store, proposal.epoch)
+        for envelope, usd in charges.items():
+            spent[envelope] = spent.get(envelope, 0) + usd
+        store.set_cache(f"econ_spent:{proposal.epoch}", spent)
+
+
 def allow_dispatch(store, directive):
     """Hold on a pause or stale data. A changed or expired approval is terminal."""
     if stopped(store):

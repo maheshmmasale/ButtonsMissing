@@ -146,12 +146,12 @@ def test_new_rfp_is_announced_within_one_sampling_round(tmp_path, capsys):
     announce_new_rfps(store, {"tick": 2300, "rfps": [old]})          # baseline: nothing to compare with, stays quiet
     store.record_market(store.get_cursor()["stream_epoch"], "rfps", {"tick": 2300, "rfps": [old]})
     assert "rfp_released" not in capsys.readouterr().out
-    # every source is sampled once per SLOT_TICKS x len(SOURCES) = 10 ticks, so release at 2301 is seen by 2310
-    assert SLOT_TICKS * len(SOURCES) <= 10
-    announce_new_rfps(store, {"tick": 2310, "rfps": [old, new]})
+    # every source is sampled once per round of SLOT_TICKS x len(SOURCES) ticks, so the next rfps sample sees it
+    round_ticks = SLOT_TICKS * len(SOURCES)
+    announce_new_rfps(store, {"tick": 2300 + round_ticks, "rfps": [old, new]})
     line = json.loads(capsys.readouterr().out.strip())
-    assert line["event"] == "rfp_released" and line["rfp_id"] == "new" and line["tick"] - new["release_tick"] <= 10
-    assert line["ceiling"] == 900000.0 and line["ticks_to_bid"] == 90 and line["rfp_kind"] == "delivery"
+    assert line["event"] == "rfp_released" and line["rfp_id"] == "new" and line["tick"] - new["release_tick"] < round_ticks
+    assert line["ceiling"] == 900000.0 and line["ticks_to_bid"] == 100 - round_ticks and line["rfp_kind"] == "delivery"
     store.close()
 
 

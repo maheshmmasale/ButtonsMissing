@@ -70,6 +70,7 @@ def test_stockpile_factor_matches_catalog():
     company = json.loads((pathlib.Path(__file__).parent / "data" / "catalog_live.json").read_text())["economy"]["company"]
     assert E.NevParams().stockpile_mult == company["inventory_liquidation_factor"] == 0.85
     assert E.SURFACE_INVENTORY_LIQUIDATION == company["surface_inventory_liquidation_factor"]
+    assert E.MATCH_END_TICK == json.loads((pathlib.Path(__file__).parent / "data" / "catalog_live.json").read_text())["meta"]["default_match_ticks"]
 
 
 def test_spend_gate_from_a_cutoff():

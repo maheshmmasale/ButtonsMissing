@@ -246,6 +246,7 @@ def gate_actions(actions: Sequence[Mapping[str, Any]], now: datetime, cutoff: da
 
 # ---- economic validator for swarm proposals (issue 96) -------------------------
 # All [P]: thresholds proposed in issue 96, to be mirrored in the orchestrator's static spec.
+MATCH_END_TICK = 10_080           # catalog meta.default_match_ticks (same number as economy/economy/horizon.py)
 RESERVE_FLOOR_USD = 400_000       # one fuel load + one lifter rebuild + stand runs + margin
 ENVELOPES_USD = {"revenue_asset": 700_000, "launch": 400_000, "hitl": 40_000, "p2p_buy": 50_000, "rfp_bond": 100_000, "pad": 0}
 INFRA_APPRAISAL = 0.88            # cost x 0.8 x 1.10: a deployed asset books BELOW what it cost, until a real one says otherwise
@@ -257,15 +258,17 @@ def econ_check(proposal: Mapping[str, Any], cash: float, spent_by_envelope: Mapp
     """(ok, reason with the numbers) for one spend proposal. Fails closed: an unknown envelope is rejected.
 
     proposal keys: envelope, cost_usd; for anything meant to earn: p_success, rev_per_tick, ticks_to_revenue,
-    build_usd, fuel_usd, lifter_loss_usd; for draw_credit: kind, payback_ticks."""
+    build_usd, fuel_usd, lifter_loss_usd; for draw_credit: kind, payback_ticks. envelope_usd, when given, is the part of
+    cost_usd that counts against the envelope (an RFP bid reserves delivery cost + bond, but only the bond is "RFP bonds")."""
     env, cost = proposal.get("envelope"), float(proposal.get("cost_usd", 0))
+    charge = float(proposal.get("envelope_usd", cost))
     if env not in ENVELOPES_USD:
         return False, f"unknown spend envelope {env!r}"
     if cash - cost < reserve:
         return False, f"cash after spend ${cash - cost:,.0f} is below the ${reserve:,.0f} reserve"
     used = float(spent_by_envelope.get(env, 0))
-    if used + cost > ENVELOPES_USD[env]:
-        return False, f"{env} envelope: ${used:,.0f} spent + ${cost:,.0f} is over the ${ENVELOPES_USD[env]:,.0f} cap"
+    if used + charge > ENVELOPES_USD[env]:
+        return False, f"{env} envelope: ${used:,.0f} spent + ${charge:,.0f} is over the ${ENVELOPES_USD[env]:,.0f} cap"
     if proposal.get("kind") == "draw_credit" and float(proposal.get("payback_ticks", math.inf)) > MAX_CREDIT_PAYBACK_TICKS:
         return False, f"credit pays back in {proposal.get('payback_ticks', 'unknown')} ticks, over the {MAX_CREDIT_PAYBACK_TICKS} limit"
     if "rev_per_tick" in proposal:
@@ -275,7 +278,7 @@ def econ_check(proposal: Mapping[str, Any], cash: float, spent_by_envelope: Mapp
         if earn <= lose:
             return False, f"NEV-negative to match end: earns ${earn:,.0f} in {ticks_left:,.0f} ticks, loses ${lose:,.0f}"
         return True, f"ok: earns ${earn:,.0f}, loses ${lose:,.0f}, cash after ${cash - cost:,.0f}"
-    return True, f"ok: cash after ${cash - cost:,.0f}, {env} envelope ${used + cost:,.0f} of ${ENVELOPES_USD[env]:,.0f}"
+    return True, f"ok: cash after ${cash - cost:,.0f}, {env} envelope ${used + charge:,.0f} of ${ENVELOPES_USD[env]:,.0f}"
 
 
 # ---- end-of-match playbook (issue 97) ------------------------------------------
