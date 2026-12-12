@@ -28,3 +28,11 @@ def test_snapshot_replay_is_offline_and_read_only(tmp_path):
     assert [r["tick"] for r in rows] == ["1", "25"]
     assert all("repay" in r["candidates"] and r["agreement"] == "True" for r in rows)
     assert path.read_bytes() == before
+    import subprocess
+    import sys
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.swarm_replay", "--db", str(path)],
+        check=True, text=True, capture_output=True,
+    )
+    assert result.stdout == output.getvalue()
+    assert "USD 0.00" in result.stderr
