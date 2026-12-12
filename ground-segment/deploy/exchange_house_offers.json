@@ -4,9 +4,27 @@
     "node_id": "earth",
     "unit_price": 25000,
     "duration_ticks": 50,
-    "terms": {"kind": "software_license", "program_id": "edge-38545"},
+    "terms": {
+      "kind": "software_license",
+      "program_id": "edge-38545"
+    },
     "description": "Onboard step_site FDIR that keeps orbital bases and vehicles alive: radiation latch-up (SEL) recovery, debris/conjunction evasion always on, duty floor so attitude control never starves, coolant-loop leak isolation, cryo ullage control, thermal envelope. Mandatory on every off-Earth base.",
     "evidence": "Autonomy stand 4/4 survived, 72 ticks each, final health 1.0, 0 overheat, 0 brownout: orbital_conjunction, kessler_debris, cryo_boiloff, high_heat (program sha256 ad14d67d30fd = edge-38545, see issue #45).",
+    "active": true,
+    "capacity": 20
+  },
+  {
+    "kind": "Starter Mk-I ascent (flight software licence)",
+    "node_id": "earth",
+    "unit_price": 10000,
+    "capacity": 1,
+    "duration_ticks": 50,
+    "terms": {
+      "kind": "software_license",
+      "program_id": "gnc-38071"
+    },
+    "description": "Ascent GNC for the Starter Lifter Mk-I, flown to orbit (flt-38077, 266.8 x 282.5 km). Listed in-game as lst-38448.",
+    "evidence": "Live orbit at tick 1682 (flt-38077); 2 HITL successes.",
     "active": true
   },
   {
@@ -14,7 +32,10 @@
     "node_id": "earth",
     "unit_price": 45000,
     "duration_ticks": 50,
-    "terms": {"kind": "blueprint_license", "blueprint_id": "<bp-* from #91 once registered>"},
+    "terms": {
+      "kind": "blueprint_license",
+      "blueprint_id": "<bp-* from #91 once registered>"
+    },
     "description": "Single-launch orbital power station blueprint (<=13.5 t, power and T^4 thermal margins checked) bundled with the survival autopilot licence.",
     "evidence": "Pending: blueprint registration (#91) and first deployment.",
     "active": false

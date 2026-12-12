@@ -138,7 +138,7 @@ def test_seed_house_offers_file_active_flag_and_evidence(store):
     seed = _json.loads((Path(__file__).resolve().parents[1] / "deploy" / "exchange_house_offers.json").read_text())
     store.set_cache("exchange_house_offers", seed)
     house = [o for o in build_exchange(store, 2100)["offers"] if o["mode"] == "house"]
-    assert len(house) == 1  # base-in-a-box is staged (active: false) until its blueprint exists
-    lic = house[0]
+    assert len(house) == 2  # autopilot + ascent; base-in-a-box is staged (active: false) until its blueprint exists
+    lic = [o for o in house if o["how_to_buy"]["terms"].get("program_id") == "edge-38545"][0]
     assert lic["how_to_buy"]["terms"] == {"kind": "software_license", "program_id": "edge-38545"}
     assert lic["how_to_buy"]["payment"] == 25000.0 and "4/4 survived" in lic["evidence"]

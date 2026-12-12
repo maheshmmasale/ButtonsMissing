@@ -13,6 +13,7 @@ from .control_loop import ControlLoop, ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState, StreamIngestor
 from .log import log_event
+from .accept import poll_contracts
 from .market import poll_market
 from .orchestrator import configured
 
@@ -59,6 +60,7 @@ async def run_supervisor() -> None:
     tasks = [ingestor_task, control_task]
     if settings.has_spacerace_credentials and settings.internal_api_key:
         tasks.append(asyncio.create_task(poll_market(store, client)))
+        tasks.append(asyncio.create_task(poll_contracts(store, client, lambda: store.get_cursor().get("company_id") or "")))
     try:
         worker = configured(control_loop.missions, settings)
         if worker:

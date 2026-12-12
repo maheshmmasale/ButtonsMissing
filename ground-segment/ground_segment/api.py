@@ -151,6 +151,22 @@ def create_app(
         store.set_cache("exchange_house_offers", offers[:50])
         return {"ok": True, "house_offers": len(offers[:50])}
 
+    @app.get("/exchange/accepts", dependencies=[Depends(verify_internal_key)])
+    def exchange_accepts() -> dict[str, Any]:
+        """Accept-rule mode, price book and the last decisions (operators only)."""
+        from .accept import DEFAULT_MODE, price_book
+        return {"mode": ((store.get_cache("exchange_accept_mode") or {}).get("data")) or DEFAULT_MODE,
+                "price_book": {f"{k[0]}:{k[1]}": v for k, v in price_book(store).items()},
+                "sold": ((store.get_cache("exchange_accept_sold") or {}).get("data")) or {},
+                "decisions": (((store.get_cache("exchange_accept_log") or {}).get("data")) or [])[-20:]}
+
+    @app.post("/exchange/accept-mode", dependencies=[Depends(verify_internal_key)])
+    def exchange_accept_mode(mode: str = Query(...)) -> dict[str, Any]:
+        if mode not in ("off", "shadow", "live"):
+            raise HTTPException(status_code=400, detail="mode must be off|shadow|live")
+        store.set_cache("exchange_accept_mode", mode)
+        return {"ok": True, "mode": mode}
+
     @app.post("/exchange/verify", dependencies=[Depends(verify_internal_key)])
     def exchange_verify(company_ids: list[str]) -> dict[str, Any]:
         """Operator grants the 'verified' badge to sellers who agreed to the 5% introduction fee."""
