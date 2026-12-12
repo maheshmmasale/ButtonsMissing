@@ -302,17 +302,22 @@ def payload_mission(
                                  "source": ascent_source}], ["uploaded", f"'{asc_name}'"], **ok),
         _step("bind_ascent", [{"kind": "bind_flight_software", "assembly_id": assembly_id, "phase": "ascent",
                                "program_id": asc_name}], ["bound", f"'{asc_name}'", assembly_id], **ok),
-        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
-         "require_weather": weather.directive(), **ok},
-        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
-              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240, **ok),
+        # Uploaded BEFORE launch (no assembly needed) so only the bind remains after deploy: shortest
+        # no-FDIR window for the new orbital asset (flight-1 lesson, #24/#45).
         _step("upload_payload_fdir", [{"kind": "upload_site_autonomy", "name": pay_name, "source": payload_fdir_source}],
-              ["uploaded", f"'{pay_name}'"], receipt_timeout_ticks=240, **ok),
+              ["uploaded", f"'{pay_name}'"], **ok),
+        {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
+         "require_weather": weather.directive(), "preapprove": ["kit_deploy", "bind_payload_fdir"], **ok},
+        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
+              capture={"var": "DEPLOYED", "prefix": "asm"}, receipt_timeout_ticks=240,
+              fail_hint=("the kit may need unloading to node inventory first: deploy_kit unpacks a stowed kit at its "
+                         "current node, and whether a kit carried by the lifter counts is unverified; read the receipt "
+                         "text, unload/transfer the kit, then unblock"), **ok),
         _step("bind_payload_fdir", [{"kind": "bind_site_autonomy", "assembly_id": "{DEPLOYED}", "program_id": pay_name}],
               ["bound", f"'{pay_name}'", "{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
         _step("payload_policy", [policy], ["{DEPLOYED}"], receipt_timeout_ticks=240, **ok),
     ]
-    spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "ascent_sha12": asc, "payload_fdir_sha12": pay,
+    spec = {"name": PAYLOAD_MISSION_NAME, "assembly_id": assembly_id, "kit_label": kit.label, "ascent_sha12": asc, "payload_fdir_sha12": pay,
             "seeded": {"vehicle_fdir_sha12": VEHICLE_FDIR_FOR_PAYLOAD, "min_fuel_t": 519.0,
                        "note": "steps 1-6 (buy x3, refuel, vehicle FDIR upload+bind) done live, receipts 2833-2843"},
             "steps": steps}
@@ -328,8 +333,8 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     problems: list[str] = list(validate_spec(spec))
     steps = spec.get("steps") or []
     names = [s.get("name") for s in steps]
-    want = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "launch", "kit_deploy",
-            "upload_payload_fdir", "bind_payload_fdir", "payload_policy"]
+    want = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "upload_payload_fdir", "launch",
+            "kit_deploy", "bind_payload_fdir", "payload_policy"]
     if names != want:
         return problems + [f"steps must be exactly {want}, got {names}"]
     by = {s["name"]: s for s in steps}
@@ -362,6 +367,10 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
         problems.append("launch must be the launcher, carry exactly the built kit, and weather_override false")
     if not str(by["launch"].get("require_weather", "")).startswith("clear;") or "max_lightning" not in by["launch"]["require_weather"]:
         problems.append("launch must be weather-gated (clear + shear + lightning limits)")
+    if ((by["launch"].get("evidence") or {}).get("match") or {}).get("assembly_id") != asm:
+        problems.append(f"launch evidence must be a flight_playback of {asm} itself")
+    if by["launch"].get("preapprove") not in (None, ["kit_deploy", "bind_payload_fdir"]):
+        problems.append("launch may only pre-approve the post-orbit chain kit_deploy + bind_payload_fdir")
     ev = by["launch"].get("evidence") or {}
     if ev.get("kind") != "flight_playback" or ev.get("success") != {"outcome": "success"}:
         problems.append("launch must be verified by flight_playback outcome=success")

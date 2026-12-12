@@ -17,7 +17,6 @@ from ground_segment.db import GroundStore
 from ground_segment.ingestor import IngestorRuntimeState
 from ground_segment.missions import MissionEngine
 from ground_segment.orbit_mission import (
-    WEATHER_DAN,
     MissionRefused,
     check_payload_preconditions,
     check_payload_spec,
@@ -35,6 +34,18 @@ SETTINGS = Settings(spacerace_api_url="https://sim.example.com", spacerace_api_t
 CLEAR = {"spaceport_id": "earth_pacific_sea_alpha", "clearance": "clear", "wind_shear_ms": 7.0, "lightning_risk": 0.0}
 
 
+ORDER = ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "upload_payload_fdir", "launch",
+         "kit_deploy", "bind_payload_fdir", "payload_policy"]
+LAUNCH = ORDER.index("launch")
+
+
+def _approve_through(w, last: int) -> None:
+    for i in range(last + 1):
+        w.tick()
+        w.engine.approve_step("p1", i, "dan")
+        w.tick(3)
+
+
 def _spec(**kw):
     return payload_mission(assembly_id=ASM, ascent_source=ASCENT, payload_fdir_source=PAYLOAD_FDIR, **kw)
 
@@ -46,6 +57,8 @@ class Sim:
         self.calls: list[tuple[str, list[dict[str, Any]]]] = []
         self.pending: list[list[dict[str, Any]]] = []
         self.deploy_created = "asm-999"
+        self.deploy_ok = True
+        self.flight_assembly = None   # override to emit someone else's flight_playback
 
     async def submit(self, idempotency_key: str, actions: list[dict[str, Any]]) -> dict[str, Any]:
         self.calls.append((idempotency_key, actions))
@@ -92,6 +105,9 @@ class World:
             elif k == "launch_transit":
                 s, created = "ORBIT ACHIEVED (flt-2): Orbit achieved at T+520s: 264.9 x 304.3 km", "trn-2"
             elif k == "deploy_kit":
+                if not self.sim.deploy_ok:
+                    self.packet("action_receipt", {"ok": False, "summary": f"deploy_kit '{a['kit_id']}' refused: kit not at node"})
+                    continue
                 s, created = f"deployed kit '{a['kit_id']}' as '{a['label']}' ({self.sim.deploy_created})", self.sim.deploy_created
             elif k == "upload_site_autonomy":
                 s, created = f"compiled & uploaded Edge Site Autonomy '{a['name']}' (edge-2)", "edge-2"
@@ -101,16 +117,21 @@ class World:
                 s = f"policy updated on {a['assembly_id']}: enabled, duty 1.00"
             self.packet("action_receipt", {"ok": True, "summary": s, "created_id": created})
             if k == "launch_transit":
-                self.packet("flight_playback", {"id": "flt-2", "assembly_id": a["assembly_id"], "phase": "ascent",
+                self.packet("flight_playback", {"id": "flt-2", "assembly_id": self.sim.flight_assembly or a["assembly_id"], "phase": "ascent",
                                                 "outcome": "success", "achieved_periapsis_m": 264_900.0})
         self.sim.pending.clear()
 
-    def tick(self, n: int = 1) -> None:
+    def tick(self, n: int = 1, pulse: bool = True) -> None:
         for _ in range(n):
             self.tick_n += 1
             self.execute()
-            self.pulse()
+            if pulse:
+                self.pulse()
             asyncio.run(self.loop.step_once())
+
+    def go_stale(self) -> None:
+        """Ingestor died: no new pulses, last ones are minutes old, cache still says clear."""
+        self.store._execute("UPDATE stream_packets SET received_at = '2026-12-12T00:00:00+00:00' WHERE kind = 'telemetry_pulse'")
 
     def mission(self, mid: str = "p1") -> dict[str, Any]:
         return self.engine.get_mission(mid)  # type: ignore[return-value]
@@ -118,14 +139,14 @@ class World:
 
 def test_spec_starts_at_kit_blueprint_with_approvals_and_stricter_weather():
     spec = _spec()
-    assert [s["name"] for s in spec["steps"]] == ["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "launch",
-                                                   "kit_deploy", "upload_payload_fdir", "bind_payload_fdir", "payload_policy"]
+    assert [s["name"] for s in spec["steps"]] == ORDER
     assert all(s["approval"] is True for s in spec["steps"]) and check_payload_spec(spec) == []
-    launch = spec["steps"][4]
+    launch = spec["steps"][LAUNCH]
     assert launch["require_weather"] == "clear;max_shear_ms=30;max_lightning=0.1"  # Ryan's 0.10, not Dan's 0.15
     assert launch["actions"][0]["kits"] == ["bm-power-kit-1"] and launch["actions"][0]["weather_override"] is False
     assert spec["ascent_sha12"] == "422c9f3efeac" and spec["payload_fdir_sha12"] == "2fcedd98933f"
-    assert _spec(weather=WEATHER_DAN)["steps"][4]["require_weather"].endswith("max_lightning=0.15")
+    assert spec["steps"][LAUNCH]["preapprove"] == ["kit_deploy", "bind_payload_fdir"]
+    assert spec["steps"][LAUNCH]["evidence"]["match"]["assembly_id"] == ASM
 
 
 def test_hash_and_shape_refusals():
@@ -164,8 +185,7 @@ def test_preconditions_need_the_live_fdir_bind_and_fuel(tmp_path):
 def test_pauses_for_approval_at_every_step_and_advances_only_on_receipts(tmp_path):
     w = World(tmp_path)
     w.engine.create_mission("p1", _spec())
-    for i, name in enumerate(["kit_blueprint", "kit_build", "upload_ascent", "bind_ascent", "launch",
-                              "kit_deploy", "upload_payload_fdir", "bind_payload_fdir", "payload_policy"]):
+    for i, name in enumerate(ORDER):
         sent_before = len(w.sim.calls)
         w.tick(3)
         m = w.mission()
@@ -181,7 +201,8 @@ def test_pauses_for_approval_at_every_step_and_advances_only_on_receipts(tmp_pat
     sent = {a[0]["kind"]: a[0] for _, a in w.sim.calls}
     assert sent["build_assembly"]["blueprint_id"] == "bp-777"
     assert sent["bind_site_autonomy"]["assembly_id"] == "asm-999" and sent["set_policy"]["assembly_id"] == "asm-999"
-    assert [k["kind"] for _, (k, *_) in w.sim.calls][4] == "launch_transit"
+    assert [k["kind"] for _, (k, *_) in w.sim.calls][LAUNCH] == "launch_transit"
+    assert [k["kind"] for _, (k, *_) in w.sim.calls][LAUNCH - 1] == "upload_site_autonomy"  # payload FDIR uploaded pre-launch
 
 
 def test_approval_is_bound_to_the_exact_resolved_actions(tmp_path):
@@ -203,7 +224,7 @@ def test_capture_failure_blocks_instead_of_guessing(tmp_path):
     w = World(tmp_path)
     w.sim.deploy_created = ""   # deploy receipt without the new assembly id
     w.engine.create_mission("p1", _spec())
-    for i in range(6):
+    for i in range(LAUNCH + 2):
         w.tick()
         w.engine.approve_step("p1", i, "dan")
         w.tick(3)
@@ -220,13 +241,10 @@ def test_capture_failure_blocks_instead_of_guessing(tmp_path):
 def test_launch_is_weather_gated(tmp_path, wx, held):
     w = World(tmp_path)
     w.engine.create_mission("p1", _spec())
-    for i in range(4):
-        w.tick()
-        w.engine.approve_step("p1", i, "dan")
-        w.tick(3)
+    _approve_through(w, LAUNCH - 1)
     w.weather = wx
     w.tick()
-    w.engine.approve_step("p1", 4, "dan")
+    w.engine.approve_step("p1", LAUNCH, "dan")
     w.tick(3)
     launched = any(a[0]["kind"] == "launch_transit" for _, a in w.sim.calls)
     assert launched is (not held)
@@ -267,7 +285,7 @@ def test_with_a_writer_the_launch_needs_the_named_creation_approval(tmp_path, mo
     w = World(tmp_path)
     w.loop.writer = ValidWriter()
     w.engine.create_mission("p1", _spec())        # created WITHOUT the API's named approval
-    for i in range(5):
+    for i in range(LAUNCH + 1):
         w.tick()
         w.engine.approve_step("p1", i, "dan")
         w.tick(3)
@@ -276,3 +294,103 @@ def test_with_a_writer_the_launch_needs_the_named_creation_approval(tmp_path, mo
                                              "epoch": w.store.get_cursor()["stream_epoch"]})
     w.tick(2)
     assert any(a[0]["kind"] == "launch_transit" for _, a in w.sim.calls)
+
+
+
+def test_stale_telemetry_holds_the_launch_even_if_the_cache_says_clear(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH - 1)
+    w.tick()
+    w.engine.approve_step("p1", LAUNCH, "dan")
+    w.go_stale()
+    w.tick(3, pulse=False)
+    assert w.store.get_cache("latest_telemetry")["data"]["home_weather"]["clearance"] == "clear"
+    assert not any(a[0]["kind"] == "launch_transit" for _, a in w.sim.calls)
+    w.tick(2)   # telemetry back: launches
+    assert any(a[0]["kind"] == "launch_transit" for _, a in w.sim.calls)
+
+
+def test_launch_rechecks_preconditions_at_dispatch(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH - 1)
+    w.fuel = 300.0           # e.g. a leak / wrong vehicle after creation
+    w.tick()
+    w.engine.approve_step("p1", LAUNCH, "dan")
+    w.tick(3)
+    assert not any(a[0]["kind"] == "launch_transit" for _, a in w.sim.calls)
+
+
+def test_someone_elses_flight_does_not_complete_our_launch(tmp_path):
+    w = World(tmp_path)
+    w.sim.flight_assembly = "asm-other"
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH)
+    m = w.mission()
+    assert m["step_index"] == LAUNCH and m["phase"] == "AWAIT_EVIDENCE"
+    spec = json.loads(json.dumps(_spec()))
+    spec["steps"][LAUNCH]["evidence"]["match"]["assembly_id"] = "asm-other"
+    assert any("flight_playback of asm-38246" in p for p in check_payload_spec(spec))
+
+
+def test_chain_preapproval_lets_deploy_and_bind_follow_without_delay(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH - 1)
+    w.tick()
+    appr = w.engine.approve_step("p1", LAUNCH, "dan", chain=True)
+    assert appr["preapproved"] == ["kit_deploy", "bind_payload_fdir"]
+    w.tick(8)
+    kinds = [a[0]["kind"] for _, a in w.sim.calls]
+    assert kinds[-3:] == ["launch_transit", "deploy_kit", "bind_site_autonomy"]
+    m = w.mission()
+    assert m["step_index"] == ORDER.index("payload_policy") and m["phase"] == "ENQUEUE"   # policy still needs its own
+
+
+def test_deploy_failure_blocks_with_the_unloading_hint(tmp_path):
+    w = World(tmp_path)
+    w.sim.deploy_ok = False
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH)
+    w.tick()
+    w.engine.approve_step("p1", LAUNCH + 1, "dan")
+    w.tick(3)
+    m = w.mission()
+    assert m["status"] == "BLOCKED" and "unloading to node inventory" in m["last_error"]
+    assert not any(a[0]["kind"] == "bind_site_autonomy" for _, a in w.sim.calls)
+
+
+def test_audit_failure_refuses_the_approval(tmp_path, monkeypatch):
+    from ground_segment import audit
+
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    w.tick()
+    monkeypatch.setattr(audit.AuditLog, "append", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+    with pytest.raises(ValueError, match="audit write failed"):
+        w.engine.approve_step("p1", 0, "dan")
+    assert w.store.get_cache("step_approval:p1:0:0") is None
+    w.tick(3)
+    assert w.sim.calls == []
+
+
+def test_api_refuses_a_second_active_payload_mission(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARM_WRITE_KEY", "wk")
+    w = World(tmp_path)
+    c = TestClient(create_app(SETTINGS, w.store, IngestorRuntimeState(), ControlLoopRuntimeState()))
+    hdr = {"X-Internal-Key": "ik", "X-Swarm-Write-Key": "wk", "X-Approver": "dan"}
+    assert c.post("/missions", json={"mission_id": "p1", "spec": _spec()}, headers=hdr).status_code == 200
+    r = c.post("/missions", json={"mission_id": "p2", "spec": _spec()}, headers=hdr)
+    assert r.status_code == 409 and "already active" in r.text
+    assert c.post("/missions", json={"mission_id": "p1", "spec": _spec()}, headers=hdr).status_code == 200  # same id: idempotent
+
+
+def test_template_review_accepts_the_reordered_spec(tmp_path):
+    from ground_segment.payload_review import review
+
+    w = World(tmp_path)
+    assert review(w.store, _spec()) == []
+    moved = json.loads(json.dumps(_spec()))
+    moved["steps"].insert(LAUNCH + 1, moved["steps"].pop(ORDER.index("upload_payload_fdir")))   # upload after launch
+    assert review(w.store, moved) != []

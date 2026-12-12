@@ -236,8 +236,11 @@ class MissionEngine:
     def actions_sha(actions: list[dict[str, Any]]) -> str:
         return hashlib.sha256(json.dumps(actions, sort_keys=True).encode()).hexdigest()
 
-    def approve_step(self, mission_id: str, step_index: int, actor: str) -> dict[str, Any]:
-        """Named human approval of the CURRENT step's exact resolved actions (audited)."""
+    def approve_step(self, mission_id: str, step_index: int, actor: str, chain: bool = False) -> dict[str, Any]:
+        """Named human approval of the CURRENT step's exact resolved actions (audited; an audit failure
+        refuses the approval). chain=True also pre-approves the step's `preapprove` list (the post-orbit
+        deploy + FDIR bind at launch approval), bound to their action templates, whose only variables are
+        ids the engine itself captures from receipts."""
         m = self.get_mission(mission_id)
         if m is None:
             raise ValueError("unknown mission")
@@ -254,20 +257,42 @@ class MissionEngine:
             raise ValueError(f"step {step['name']} still needs captured id(s) {missing}")
         record = {"actor": actor.strip(), "epoch": self._cursor()[0], "attempt": m["attempt"], "actions_sha": self.actions_sha(resolved["actions"]),
                   "step": step["name"], "at": _now()}
-        self.store.set_cache(f"step_approval:{mission_id}:{step_index}:{m['attempt']}", record)
-        try:
-            from .audit import AuditLog
+        pre: list[tuple[int, dict[str, Any]]] = []
+        if chain:
+            names = [s["name"] for s in m["spec"]["steps"]]
+            for name in step.get("preapprove") or []:
+                if name not in names or names.index(name) <= step_index:
+                    raise ValueError(f"preapprove must name a later step, got {name}")
+                j = names.index(name)
+                pre.append((j, {"actor": actor.strip(), "epoch": record["epoch"], "attempt": 0, "step": name,
+                                "preapproved_with": step["name"], "at": _now(),
+                                "template_sha": self.actions_sha(m["spec"]["steps"][j]["actions"])}))
+        from .audit import AuditLog
 
-            AuditLog(self.store).append("operator", "step_approval", {"mission_id": mission_id, "step_index": step_index, **record})
-        except Exception as exc:  # audit is best effort; the approval record itself is in kv_cache
-            log_event("missions", "audit_failed", level="warning", error=str(exc))
-        self._log(m, "STEP_APPROVED", self._cursor()[2], f"step {step_index} ({step['name']}) approved by {record['actor']}")
+        try:
+            audit = AuditLog(self.store)
+            audit.append("operator", "step_approval", {"mission_id": mission_id, "step_index": step_index, **record})
+            for j, rec in pre:
+                audit.append("operator", "step_preapproval", {"mission_id": mission_id, "step_index": j, **rec})
+        except Exception as exc:
+            raise ValueError(f"approval not recorded: audit write failed ({type(exc).__name__}: {exc})") from exc
+        self.store.set_cache(f"step_approval:{mission_id}:{step_index}:{m['attempt']}", record)
+        for j, rec in pre:
+            self.store.set_cache(f"step_approval:{mission_id}:{j}:0", rec)
+        self._log(m, "STEP_APPROVED", self._cursor()[2], f"step {step_index} ({step['name']}) approved by {record['actor']}"
+                  + (f"; pre-approved {[r['step'] for _, r in pre]}" if pre else ""))
         return {"mission_id": mission_id, "step_index": step_index, "step": step["name"],
-                "actions": [{k: v for k, v in a.items() if k != "source"} for a in resolved["actions"]], **record}
+                "actions": [{k: v for k, v in a.items() if k != "source"} for a in resolved["actions"]],
+                "preapproved": [r["step"] for _, r in pre], **record}
 
     def _approved(self, m: dict[str, Any], step_index: int, resolved: dict[str, Any]) -> bool:
         rec = (self.store.get_cache(f"step_approval:{m['mission_id']}:{step_index}:{m['attempt']}") or {}).get("data")
-        return bool(rec and rec.get("epoch") == self._cursor()[0] and rec.get("actions_sha") == self.actions_sha(resolved["actions"]))
+        if not rec or rec.get("epoch") != self._cursor()[0]:
+            return False
+        if rec.get("actions_sha"):
+            return rec["actions_sha"] == self.actions_sha(resolved["actions"])
+        # pre-approved with an earlier step: bound to the action template; only engine-captured ids vary
+        return rec.get("template_sha") == self.actions_sha(m["spec"]["steps"][step_index]["actions"])
 
     # ------------------------------------------------------------ public API
     def create_mission(self, mission_id: str, spec: dict[str, Any]) -> dict[str, Any]:
@@ -405,6 +430,10 @@ class MissionEngine:
         )
 
     def _block(self, m: dict[str, Any], tick: int, reason: str) -> bool:
+        steps = (m.get("spec") or {}).get("steps") or []
+        step = steps[m["step_index"]] if 0 <= m.get("step_index", -1) < len(steps) else {}
+        if step.get("fail_hint") and reason.startswith(("receipt_failed", "receipt_timeout")):
+            reason = f"{reason} | hint: {step['fail_hint']}"
         self._update(m["mission_id"], status="BLOCKED", last_error=reason[:500])
         self._log(m, "BLOCKED", tick, reason, level="error")
         return True

@@ -14,11 +14,11 @@ def review(store, spec):
         problems = check_payload_spec(spec)
         if problems:
             return problems
-        steps = spec["steps"]
+        by = {s["name"]: s for s in spec["steps"]}
         expected = payload_mission(
             assembly_id=spec["assembly_id"],
-            ascent_source=steps[2]["actions"][0]["source"],
-            payload_fdir_source=steps[6]["actions"][0]["source"],
+            ascent_source=by["upload_ascent"]["actions"][0]["source"],
+            payload_fdir_source=by["upload_payload_fdir"]["actions"][0]["source"],
         )
         if spec != expected:
             return [
