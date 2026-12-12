@@ -417,6 +417,11 @@ class MissionEngine:
                 f"SELECT * FROM stream_packets WHERE kind = ? AND {clause} ORDER BY stream_epoch, seq",
                 (ev["kind"], *params),
             )
+            if m["mission_id"].startswith("swarm-") and step.get("actions"):
+                key = self.step_key(m["mission_id"], m["step_index"], step["name"], m["attempt"])
+                sent = self.store.get_cache("dispatch:" + key)
+                rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]
+                        and r["seq"] > sent["data"]]
             for r in rows:
                 data = json.loads(r["payload_json"])
                 if not _fields_match(data, ev["match"]):
@@ -434,6 +439,19 @@ class MissionEngine:
         if not _fields_match(data, ev.get("success") or {}):
             return self._block(m, tick, f"evidence_failed: {ev['kind']} seq={done['seq']} did not meet {ev.get('success')}")
         return self._finish_step(m, tick)
+
+
+def launch_step(actions: list[dict[str, Any]], assembly_id: str, launch_phase: str = "ascent") -> dict[str, Any]:
+    """Launch step verified by its receipt AND a successful flight_playback of `assembly_id`."""
+    return {
+        "name": "launch",
+        "actions": actions,
+        "evidence": {
+            "kind": "flight_playback",
+            "match": {"assembly_id": assembly_id, "phase": launch_phase},
+            "success": {"outcome": "success"},
+        },
+    }
 
 
 def standard_mission(
@@ -456,15 +474,7 @@ def standard_mission(
         "steps": [
             {"name": "pad_build", "actions": pad_build},
             {"name": "fueling", "actions": fueling},
-            {
-                "name": "launch",
-                "actions": launch,
-                "evidence": {
-                    "kind": "flight_playback",
-                    "match": {"assembly_id": assembly_id, "phase": launch_phase},
-                    "success": {"outcome": "success"},
-                },
-            },
+            launch_step(launch, assembly_id, launch_phase),
             {"name": "arrival", "evidence": {"kind": "event", "match": arrival_event, "timeout_ticks": 400}},
             {"name": "deploy", "actions": deploy},
         ],

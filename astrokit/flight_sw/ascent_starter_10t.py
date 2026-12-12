@@ -66,12 +66,18 @@ SECO_APO_FRAC = 1.25    # or apoapsis >= this fraction (overshooting),
                         # or the speed is already circular at this radius
 
 
-def apsides(telem):
-    r = telem["r_m"]
-    rb = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
-    vr = telem["v_radial_ms"]
-    vt = telem["v_tangential_ms"]
+def rd(telem, mem, key, default):
+    # telem[key], else the last good value of that key, else default. Never raises:
+    # HITL #5 flight 2 died at T+0 on KeyError body_mu_m3_s2 (the server omitted it).
+    # (No docstrings: the flight VM's parser rejects triple-quoted strings.)
+    v = telem.get(key)
+    if v == None:
+        return mem.get("L_" + key, default)
+    mem["L_" + key] = v
+    return v
+
+
+def apsides(r, rb, mu, vr, vt):
     energy = 0.5 * (vr * vr + vt * vt) - mu / r
     h = r * vt
     disc = 1.0 + 2.0 * energy * h * h / (mu * mu)
@@ -99,27 +105,46 @@ def s2_interp(tab, ts):
 
 
 def step(telem, mem):
-    alt = telem["alt_m"]
-    q = telem["dyn_pressure_pa"]
-    max_q = telem["max_q_limit_pa"]
-    vr = telem["v_radial_ms"]
-    vt = telem["v_tangential_ms"]
-    r = telem["r_m"]
-    mass = telem["mass_t"]
-    n_eng = telem["engine_count"]
-    f_max = telem["max_thrust_kn"]
-    v_air = telem["v_air_ms"]
+    rb = rd(telem, mem, "body_radius_m", 6371000.0)
+    mu = rd(telem, mem, "body_mu_m3_s2", 3.986004418e14)
+    r = rd(telem, mem, "r_m", rb)
+    if r < 1000.0:
+        r = rb
+    if mu <= 0.0:
+        mu = 3.986004418e14
+    alt = rd(telem, mem, "alt_m", r - rb)
+    q = rd(telem, mem, "dyn_pressure_pa", 0.0)
+    max_q = rd(telem, mem, "max_q_limit_pa", 52000.0)
+    vr = rd(telem, mem, "v_radial_ms", 0.0)
+    vt = rd(telem, mem, "v_tangential_ms", 465.0)
+    mass = rd(telem, mem, "mass_t", 0.0)
+    n_eng = rd(telem, mem, "engine_count", 0)
+    f_max = rd(telem, mem, "max_thrust_kn", 0.0)
+    v_air = rd(telem, mem, "v_air_ms", 0.0)
+    local_g = rd(telem, mem, "local_g_ms2", mu / (r * r))
+    fuel = rd(telem, mem, "stage_fuel_t", 1.0)
+    fairing = rd(telem, mem, "fairing_attached", True)
+    v_rel_t = rd(telem, mem, "v_rel_tangential_ms", vt - 465.0)
+    v_surf = rd(telem, mem, "v_surface_ms", sqrt(vr * vr + v_rel_t * v_rel_t))
+    wind = rd(telem, mem, "wind_shear_ms", 0.0)
+    t_now = telem.get("t")
+    if t_now == None:
+        t_now = mem.get("t_last", -0.5) + 0.5
+    mem["t_last"] = t_now
     target = TARGET_ALT
     min_peri = ATM_TOP + 35000.0
 
     if mem.get("seps", -1) == -1:
         mem["seps"] = 0
         mem["kick"] = KICK_MAX              # no thrust key at liftoff: biggest kick
-        if f_max > 0.0 and mass > 0.0:
-            mem["kick"] = clamp(KICK_MAX - KICK_PER_TWR * (TWR_FULL - f_max / (mass * telem["local_g_ms2"])),
-                                KICK_MIN, KICK_MAX)
+    if not mem.get("kick_ok", False) and f_max > 0.0 and mass > 0.0 and v_surf < KICK_SPEED:
+        # calibrate to the measured liftoff TWR as soon as thrust and mass are known (first
+        # step, or a later one if the first step's telemetry was missing keys)
+        mem["kick_ok"] = True
+        mem["kick"] = clamp(KICK_MAX - KICK_PER_TWR * (TWR_FULL - f_max / (mass * local_g)),
+                            KICK_MIN, KICK_MAX)
 
-    ap = apsides(telem)
+    ap = apsides(r, rb, mu, vr, vt)
     apo = ap[0]
     peri = ap[1]
     ecc = ap[2]
@@ -129,17 +154,17 @@ def step(telem, mem):
     # cut off once the orbit is good AND circular enough, or it is about to
     # overshoot, or the last stage is nearly dry
     if good and (peri >= SECO_PERI_FRAC * target or apo >= SECO_APO_FRAC * target
-                 or vt * vt * r >= telem["body_mu_m3_s2"] * 1.0
+                 or vt * vt * r >= mu * 1.0
                  or mem.get("last_dregs", False)):
         mem["seco"] = True
-    if mem.get("seps", 0) >= N_STAGES - 1 and telem["stage_fuel_t"] <= 0.0:
+    if mem.get("seps", 0) >= N_STAGES - 1 and fuel <= 0.0:
         mem["seco"] = True                  # burnout: nothing left to steer
     if mem.get("seco", False):
         return {"throttle": 0.0, "pitch_deg": 0.0}
 
     # ---- staging and fairing --------------------------------------------
     stage_sep = False
-    if telem["stage_fuel_t"] <= 0.0 and mem["seps"] < N_STAGES - 1:
+    if fuel <= 0.0 and mem["seps"] < N_STAGES - 1:
         stage_sep = True
         mem["seps"] = mem["seps"] + 1
     last_stage = mem["seps"] >= N_STAGES - 1
@@ -150,21 +175,19 @@ def step(telem, mem):
         a_cat = f_max / mass
     guide = not stage_sep and mass > 0.0
     # (on the separation step stage_fuel_t still describes the empty stage)
-    if last_stage and not stage_sep and telem["stage_fuel_t"] < 0.02 * mass:
+    if last_stage and not stage_sep and fuel < 0.02 * mass:
         mem["last_dregs"] = True
-    jettison = telem["fairing_attached"] and alt > ATM_TOP + 2000.0
+    jettison = fairing and alt > ATM_TOP + 2000.0
 
     # ---- pitch -----------------------------------------------------------
     # Gravity turn on the surface-relative flight-path angle (wind can't
     # stall it); the air-relative angle only bounds the angle of attack.
-    v_rel_t = telem["v_rel_tangential_ms"]
-    v_surf = telem["v_surface_ms"]
     fpa = 90.0
     if v_surf > 15.0:
         fpa = degrees(atan2(vr, v_rel_t))
     fpa_air = fpa
     if v_air > 15.0:
-        fpa_air = degrees(atan2(vr, v_rel_t - telem["wind_shear_ms"]))
+        fpa_air = degrees(atan2(vr, v_rel_t - wind))
     if stage_sep:
         pitch = fpa                         # prograde if nothing is held yet
         if mem.get("pitch_ok", False):
@@ -188,7 +211,7 @@ def step(telem, mem):
         if mem.get("t_sep", -1.0) < 0.0:
             pitch = clamp(fpa, PITCH_MIN, PITCH_MAX)    # never saw a separation
         else:
-            ts = telem["t"] - mem["t_sep"] - 0.5
+            ts = t_now - mem["t_sep"] - 0.5
             pitch = s2_interp(S2_P, ts)
             # trim: climbing too slowly -> pitch up, too fast -> down (vr only)
             pitch = pitch + clamp(KR_TRIM * (s2_interp(S2_V, ts) - vr), -TRIM_MAX, TRIM_MAX)
@@ -216,8 +239,11 @@ def step(telem, mem):
     cmd = {"throttle": thr, "pitch_deg": pitch, "stage_sep": stage_sep,
            "fairing_jettison": jettison}
     if stage_sep:
-        mem["t_sep"] = telem["t"]           # the upper-stage schedule starts here
+        mem["L_engine_count"] = 0           # the remembered count belongs to the old stage
+        mem["t_sep"] = t_now           # the upper-stage schedule starts here
     else:
         # engine_count still describes the old stage on the separation step
-        cmd["active_engines"] = engines
+        if telem.get("engine_count") != None and n_eng > 0:
+            # only with a count read THIS step (a remembered one may be the previous stage's)
+            cmd["active_engines"] = engines
     return cmd

@@ -51,7 +51,7 @@ class ControlLoop:
         req_asm = str(directive.get("require_assembly_id") or "").strip()
         req_tier = str(directive.get("require_link_tier") or "").strip()
 
-        if not min_tick and not req_weather and not (req_asm and req_tier):
+        if not min_tick and not req_weather and not req_asm and not req_tier:
             return True, "unconditional"
 
         if telemetry is None:
@@ -62,19 +62,32 @@ class ControlLoop:
             return False, f"awaiting_tick_{min_tick}_current_{current_tick}"
 
         if req_weather:
-            allowed = {w.strip().lower() for w in req_weather.split(",") if w.strip()}
-            clearance = str((telemetry.get("home_weather") or {}).get("clearance") or "").lower()
-            if clearance not in allowed:
+            # "clear[,caution][;max_shear_ms=30][;max_lightning=0.15]" (thresholds optional, #47)
+            head, *limits = req_weather.split(";")
+            allowed = {w.strip().lower() for w in head.split(",") if w.strip()}
+            wx = telemetry.get("home_weather") or {}
+            clearance = str(wx.get("clearance") or "").lower()
+            if allowed and clearance not in allowed:
                 return False, f"weather_hold_{clearance or 'unknown'}"
+            for lim in limits:
+                key, _, val = lim.partition("=")
+                field = {"max_shear_ms": "wind_shear_ms", "max_lightning": "lightning_risk"}.get(key.strip())
+                if field is None:
+                    return False, f"weather_hold_unknown_limit_{key.strip()}"
+                got = wx.get(field)
+                if got is None or float(got) >= float(val):
+                    return False, f"weather_hold_{field}_{got}_limit_{val.strip()}"
 
-        if req_asm and req_tier:
+        if req_tier and not req_asm:
+            return False, "missing_required_assembly"
+        if req_asm:
             allowed_tiers = {t.strip().lower() for t in req_tier.split(",") if t.strip()}
             assemblies = telemetry.get("assemblies") or []
             matched = next((a for a in assemblies if a.get("assembly_id") == req_asm), None)
             if not matched:
                 return False, f"assembly_not_in_telemetry_{req_asm}"
             link_tier = str(matched.get("link_tier") or "").lower()
-            if link_tier not in allowed_tiers:
+            if req_tier and link_tier not in allowed_tiers:
                 return False, f"awaiting_link_tier_{req_tier}_current_{link_tier}"
 
         return True, "conditions_met"

@@ -170,6 +170,18 @@ def lint(source, entry="step", filename="<vm>"):
         elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
             err(node, "bytes are not a VM type")
 
+    # The flight VM's lexer rejects string literals that span lines (live:
+    # "script compile error: line 70: unterminated string literal" on a
+    # multi-line docstring). Single-line triple-quoted strings are fine.
+    import io, tokenize
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.STRING and tok.end[0] != tok.start[0]:
+                errs.append("line %d: multi-line string literal (the VM lexer "
+                            "rejects it; use # comments)" % tok.start[0])
+    except (tokenize.TokenError, IndentationError):
+        pass
+
     errs.sort(key=lambda s: int(s.split()[1].rstrip(":")) if
               s.startswith("line") else 0)
     warns.sort(key=lambda s: int(s.split()[1].rstrip(":")))

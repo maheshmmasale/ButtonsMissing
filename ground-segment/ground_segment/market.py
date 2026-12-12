@@ -79,6 +79,11 @@ def market_brief(store, tick):
                     "id": r["id"],
                     "closes": r["bid_deadline_tick"],
                     "bids": r["bid_count"],
+                    **(
+                        {"deliver_by": r["deadline_tick"]}
+                        if "deadline_tick" in r
+                        else {}
+                    ),
                     "ceiling": r["payout"],
                     "bond_reserve": round(r["payout"] * RFP_BOND_FRAC, 2),
                 }
@@ -86,6 +91,7 @@ def market_brief(store, tick):
                 if r["release_tick"] <= tick < r["bid_deadline_tick"]
                 and r.get("my_bid") is None
                 and not r.get("winners")
+                and not r.get("awarded_bidders")
                 and r.get("auction_mode") == "reverse_auction"
             ]
             facts = sorted(facts, key=lambda r: r["closes"])[:8]
