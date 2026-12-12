@@ -6,6 +6,8 @@ import time
 
 import httpx
 
+from .intel import PRICE
+
 # Qualification evidence applies only to this exact program (issues 45 and 108).
 QUALIFIED_SURVIVAL = "edge-38545"
 POLL_SECONDS = 30
@@ -45,7 +47,17 @@ def standings(board, company, tick):
     return f"rank={rank}/{len(scores)} value={value:.0f} {gaps} completed={own['score']['contracts_completed']}"
 
 
-def cycle(gate, market, listing, program, live=False, *, survival=None, prospect=None):
+def cycle(
+    gate,
+    market,
+    listing,
+    program,
+    live=False,
+    *,
+    survival=None,
+    prospect=None,
+    intel_url=None,
+):
     status = read(gate, "/status")
     tick = status["last_tick"]
     company = status["company_id"]
@@ -73,8 +85,6 @@ def cycle(gate, market, listing, program, live=False, *, survival=None, prospect
             and re.search(r"\b" + re.escape(pid) + r"\b", offer["description"])
         ):
             offers[label] = offer
-    if not offers:
-        return "paused: check listing"
     board = read(market, "/v1/leaderboard")
     rank = standings(board, company, tick)
     contracts = read(market, "/v1/p2p/contracts")
@@ -91,6 +101,39 @@ def cycle(gate, market, listing, program, live=False, *, survival=None, prospect
     feed = read(market, "/v1/company/events")
     if abs(feed["tick"] - tick) > 3:
         return "paused: stale feed"
+    if (
+        intel_url
+        and prospect is None
+        and any(
+            a["company_id"] == company
+            and a["service_kind"] == "survey_intel"
+            and a["unit_price"] == PRICE
+            and a["capacity"] > 0
+            and intel_url in a["description"].split()
+            for a in book["listings"]
+        )
+    ):
+        for msg in reversed(feed["comms"]):
+            sender = msg["sender_id"]
+            key = f"intel-inquiry-{sender}"
+            if (
+                msg.get("topic") == "market_intel"
+                and msg["recipient_id"] == company
+                and sender != company
+                and re.fullmatch(r"co-\d+", sender)
+                and 0 <= feed["tick"] - msg["tick"] < FRESH_TICKS
+                and not DECLINE.search(msg["body"])
+                and not any(d["idempotency_key"] == key for d in history)
+            ):
+                action = {
+                    "kind": "send_comms",
+                    "recipient_id": sender,
+                    "topic": "intel_review",
+                    "body": f"Thanks for your inquiry. ${PRICE} per query for sector trends, company history or service asks. {intel_url} Please wait for human approval before paying. No charge yet.",
+                }
+                return submit(gate, live, key, action, rank, tick)
+    if not offers:
+        return "paused: check listing"
     chosen = None
     target = None
     if prospect is not None:
@@ -194,8 +237,12 @@ def cycle(gate, market, listing, program, live=False, *, survival=None, prospect
         "topic": f"{chosen}_license",
         "body": body,
     }
+    return submit(gate, live, key, action, rank, tick)
+
+
+def submit(gate, live, key, action, rank, tick):
     if not live:
-        return f"preview {rank} {key} {body}"
+        return f"preview {rank} {key} {action['body']}"
     response = gate.post(
         "/directives", json={"idempotency_key": key, "actions": [action]}
     )
@@ -225,6 +272,7 @@ def main():
                         env["SALES_LISTING"],
                         env["SALES_PROGRAM"],
                         live,
+                        intel_url=env.get("INTEL_URL"),
                         prospect=env.get("SALES_PROSPECT"),
                         survival=(env["SURVIVAL_LISTING"], env["SURVIVAL_PROGRAM"])
                         if env.get("SURVIVAL_LISTING")

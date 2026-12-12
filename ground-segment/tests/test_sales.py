@@ -241,3 +241,28 @@ def test_direct_never_defaults_to_public(products, reason):
         survival=None if reason == "no product" else ("lst-2", "edge-38545"),
     )
     assert not posts
+
+
+def test_intel_interest(scenario):
+    data, posts, run = scenario
+    url = "https://example.org"
+    data["/directives"]["directives"].append({"idempotency_key": "sales-lst-1-public"})
+    data["/v1/p2p/listings"]["listings"].append(
+        {
+            "id": "lst-9",
+            "company_id": "co-1",
+            "unit_price": 25,
+            "capacity": 1,
+            "service_kind": "survey_intel",
+            "description": url,
+        }
+    )
+    msg = data["/v1/company/events"]["comms"][0]
+    msg.update(topic="market_intel", body="company history")
+    run(intel_url=url)
+    assert not posts
+    msg.update(recipient_id="co-1")
+    run(intel_url=url)
+    run(intel_url=url)
+    assert len(posts) == 1 and posts[0]["recipient_id"] == "co-2"
+    assert "human approval" in posts[0]["body"]
