@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from .config import Settings
@@ -16,6 +16,7 @@ from .db import GroundStore
 from .ingestor import IngestorRuntimeState
 from .missions import MissionEngine
 from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
+from .events import ALL_KINDS, query_events, render_events_html, to_csv
 from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
 from .status import StatusTracker, build_snapshot, render_html
 
@@ -68,7 +69,30 @@ def create_app(
     def snapshot_fn() -> dict[str, Any]:
         snap = build_snapshot(store, tracker, ingestor_state, control_state)
         snap["launches"] = launch_log.summary(store)
+        snap["recent_events"] = query_events(store, launch_log.hitl_entries(), limit=8)["events"]
         return snap
+
+    def _events(kind: str, category: str, milestones: str, before_tick: int | None, limit: int) -> dict[str, Any]:
+        kinds = tuple(k for k in kind.split(",") if k in ALL_KINDS) or ALL_KINDS
+        return query_events(store, launch_log.hitl_entries(), kinds=kinds, category=category,
+                            milestones_only=milestones not in ("", "0", "false"), before_tick=before_tick, limit=limit)
+
+    @app.get("/events", response_model=None)
+    def events_page(kind: str = "", category: str = "", milestones: str = "", before_tick: int | None = None,
+                    limit: int = Query(default=200, ge=1, le=500), format: str = "") -> Any:
+        """Read-only event record from the ledger (+ HITL runs). ?format=json for machines."""
+        result = _events(kind, category, milestones, before_tick, limit)
+        if format == "json":
+            return result
+        params = {"kind": kind, "category": category, "milestones": milestones, "before_tick": before_tick,
+                  "limit": limit if limit != 200 else None}
+        return HTMLResponse(render_events_html(result, params), headers={"Cache-Control": "no-store"})
+
+    @app.get("/events.csv", response_model=None)
+    def events_csv(kind: str = "", category: str = "", milestones: str = "", before_tick: int | None = None,
+                   limit: int = Query(default=500, ge=1, le=500)) -> Any:
+        return Response(to_csv(_events(kind, category, milestones, before_tick, limit)), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="buttonsmissing-events.csv"'})
     if leaderboard is None:
         leaderboard = Leaderboard(settings.spacerace_api_url, default_ranks_db(settings.db_path) if settings.db_path else "")
 

@@ -166,7 +166,11 @@ class LaunchLog:
             self.skipped = skipped
 
     # ---------------------------------------------------------------- summary
-    def summary(self, store: GroundStore | None) -> dict[str, Any]:
+    def hitl_entries(self) -> list[dict[str, Any]]:
+        """Every imported HITL run, newest first (same shape as summary entries)."""
+        return [e for e in self.summary(None, limit=None)["entries"] if e["kind"] == "HITL"]
+
+    def summary(self, store: GroundStore | None, limit: int | None = MAX_ROWS) -> dict[str, Any]:
         self.scan()
         cur = self._db.execute("SELECT * FROM hitl_runs ORDER BY saved_at DESC")
         cols = [c[0] for c in cur.description]
@@ -220,7 +224,7 @@ class LaunchLog:
         entries.sort(key=lambda e: e["at"] or "", reverse=True)
         peris = [e["peri_km"] for e in entries if e["peri_km"] is not None]
         return {
-            "entries": entries[:MAX_ROWS],
+            "entries": entries[:limit] if limit else entries,
             "tests": len(tests),
             "test_orbits": sum(e["orbit"] for e in tests),
             "live": sum(1 for e in entries if e["kind"] == "LIVE"),
