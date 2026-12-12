@@ -436,6 +436,19 @@ class MissionEngine:
         return self._finish_step(m, tick)
 
 
+def launch_step(actions: list[dict[str, Any]], assembly_id: str, launch_phase: str = "ascent") -> dict[str, Any]:
+    """Launch step verified by its receipt AND a successful flight_playback of `assembly_id`."""
+    return {
+        "name": "launch",
+        "actions": actions,
+        "evidence": {
+            "kind": "flight_playback",
+            "match": {"assembly_id": assembly_id, "phase": launch_phase},
+            "success": {"outcome": "success"},
+        },
+    }
+
+
 def standard_mission(
     *,
     pad_build: list[dict[str, Any]],
@@ -456,15 +469,7 @@ def standard_mission(
         "steps": [
             {"name": "pad_build", "actions": pad_build},
             {"name": "fueling", "actions": fueling},
-            {
-                "name": "launch",
-                "actions": launch,
-                "evidence": {
-                    "kind": "flight_playback",
-                    "match": {"assembly_id": assembly_id, "phase": launch_phase},
-                    "success": {"outcome": "success"},
-                },
-            },
+            launch_step(launch, assembly_id, launch_phase),
             {"name": "arrival", "evidence": {"kind": "event", "match": arrival_event, "timeout_ticks": 400}},
             {"name": "deploy", "actions": deploy},
         ],

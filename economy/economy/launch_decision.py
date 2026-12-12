@@ -23,10 +23,10 @@ P_GRID = (0.3, 0.5, 0.7, 0.9)
 
 @dataclass
 class Config:
-    p: float = 0.5                    # GUESS: first flight of unflown software, no qualification result on record
+    p: float = 0.9                    # MEASURED-ish: 2/2 HITL orbits (264x297, 268x305 km w/ 10 t) + live flt-38077 266.8x282.5 km (#47)
     cost: float = 250_000             # ESTIMATE: team number; matches the compute-sat build cost in economy.payback
     floor: float = 1_000_000          # GUESS: cash to keep after launch for a rebuild plus a second attempt
-    azimuth: float = 90.0             # GUESS: due east, the most rotational assist (/docs/physics section 2)
+    azimuth: float = 87.5             # MEASURED: inc 2.5 deg = leo_equatorial shell; flown by both HITL orbits and flt-38077 (#47)
     max_lightning: float = 0.10       # GUESS
     max_wind_ms: float = 20.0         # GUESS: the sim's "scrub" override case is >= 52 m/s; jet-stream amplitude is 26
     max_cloud: float = 0.60           # GUESS
