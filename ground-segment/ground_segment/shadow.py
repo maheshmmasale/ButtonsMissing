@@ -5,12 +5,14 @@ import json
 import os
 
 import psycopg
+import uvicorn
 
 from .config import load_settings
 from .db import GroundStore
 from .log import log_event
 from .missions import MissionEngine
 from .orchestrator import configured
+from .swarm_status import observer_app
 
 
 class ShadowStore(GroundStore):
@@ -80,15 +82,25 @@ async def observe():
             log_event(
                 "shadow", "ready", tick=store.get_cursor()["last_tick"], dispatch=False
             )
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    observer_app(store, settings.internal_api_key),
+                    host=settings.host,
+                    port=settings.port,
+                    access_log=False,
+                )
+            )
+            web = asyncio.create_task(server.serve())
             task = asyncio.create_task(worker.run())
             try:
-                while not task.done():
+                while not task.done() and not web.done():
                     await asyncio.sleep(10)
                     lock.execute("SELECT 1")
-                await task
+                await (task if task.done() else web)
             finally:
+                server.should_exit = True
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.gather(task, web, return_exceptions=True)
         finally:
             store.close()
 

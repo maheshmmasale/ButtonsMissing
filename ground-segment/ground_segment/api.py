@@ -59,6 +59,8 @@ def create_app(
     def healthz() -> dict[str, Any]:
         return {"ok": True, "storage_backend": store.backend_name}
 
+    from .swarm_status import history_route, snapshot as swarm_snapshot
+    history_route(app,store,settings.internal_api_key)
     tracker = StatusTracker()
     if launch_log is None:
         launch_log = LaunchLog(
@@ -68,6 +70,7 @@ def create_app(
 
     def snapshot_fn() -> dict[str, Any]:
         snap = build_snapshot(store, tracker, ingestor_state, control_state)
+        snap["strategy"] = swarm_snapshot(store,1)
         snap["launches"] = launch_log.summary(store)
         snap["recent_events"] = query_events(store, launch_log.hitl_entries(), limit=8)["events"]
         return snap

@@ -431,6 +431,8 @@ def configured(engine, settings):
         proposals = SpecialistPool(cfg["specialists"])
     else:
         proposals = [Proposal.model_validate(p) for p in cfg["proposals"]]
-    return Orchestrator(
-        engine, model, proposals, mode == "live", audit=AuditLog(engine.store)
+    audit = AuditLog(engine.store)
+    engine.store.set_cache(
+        "swarm_runtime", {"mode": mode, "cap": float(budget.cap_usd)}
     )
+    return Orchestrator(engine, model, proposals, mode == "live", audit=audit)
