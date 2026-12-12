@@ -26,7 +26,7 @@ SEVERITY = {"high": 0, "medium": 1, "low": 2}
 # Only items of these kinds are cleared by the pulse; anything else in org_attention belongs to someone else.
 KINDS = frozenset({
     "stream_stale", "dsn_spend", "reserve_breach", "repay_debt", "vehicle_idle_on_pad", "vehicle_needs_fuel", "flight_failed",
-    "asset_unhealthy", "no_revenue_asset", "rfp_open", "no_listings", "no_revenue_line", "rank_drop",
+    "asset_unhealthy", "no_revenue_asset", "no_launch_vehicle", "rfp_open", "no_listings", "no_revenue_line", "rank_drop",
     "goal_overdue", "task_overdue",
 })
 
@@ -111,6 +111,8 @@ def _conditions(org, facts: dict, kpis: dict, mem: dict, tick: int) -> dict[str,
             add("vehicle_needs_fuel", "vp_launch", "medium", f"Vehicle {a.get('assembly_id')} is on the pad with empty tanks")
             break
     flights = facts.get("flights") or {}
+    if flights.get("total") and facts.get("assemblies") == []:   # we have flown before and now own nothing at all
+        add("no_launch_vehicle", "vp_launch", "medium", "The fleet is empty: nothing can fly or earn until a launch vehicle is built")
     if flights.get("total") and not flight_ok(flights.get("last_outcome")):
         add("flight_failed", "vp_launch", "high", f"Last flight (tick {flights.get('last_tick')}) ended in {flights.get('last_outcome') or 'unknown'}")
 

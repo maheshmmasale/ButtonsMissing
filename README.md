@@ -42,7 +42,7 @@ The `.gitignore` excludes common local state and sensitive files, but it does no
 
 Target design for the agent swarm. The company runs like an org: a CEO sets goals to raise Net Economic Value (NEV), VPs own orgs and set their own goals and deadlines, and individual contributors (ICs: specialist agents or humans via GitHub issues) do the work. Machine-readable charters: [`docs/org-charters.json`](docs/org-charters.json).
 
-**Status:** design agreed 2026-12-12. Running today: ingestor, 1 s fast loop, single-writer gate, market recorder, orchestrator in shadow mode. The org loop below is the build target.
+**Status (2026-12-12):** implemented and deployed. The org loop runs as its own service (`bm-org`) next to the ground segment: a 5 s deterministic pulse, a CEO and six VPs on Claude, short-lived subagents, a strategist that writes rules from past losses, and a portal. See [Implementation](#implementation-what-is-built-and-running) for the module map, controls and known gaps.
 
 ## The one decision rule
 
@@ -96,13 +96,13 @@ Goals cascade with tick deadlines: CEO company goals → VP org goals → IC tas
 
 | Interval | What happens | Cost |
 |---|---|---|
-| **5 s pulse** | Deterministic check of every charter: KPIs vs targets, task queues, deadlines, alarms. Raises attention items. | $0 (no LLM) |
-| On an attention item | Owning VP reasons (Claude) and acts within its rights, or escalates | per call |
-| ~2 min | Each VP reviews its org goals | per call |
-| ~5 min | CEO reviews the company; resets goals and budgets | per call |
-| ~15 min, or on a deal | Investment Committee | per call |
+| **5 s pulse** | Deterministic check of every charter: KPIs vs targets, task queues, deadlines, alarms. Raises attention items; the owning VP handles each new one in code. | $0 (no LLM) |
+| **48 ticks (~2 min)** | Every VP re-scores its open opportunities on current prices, cash, rules and ticks left. Each result is a decision row with the ΔNEV memo and the votes. | $0 (no LLM) |
+| **~1 min** | Strategist re-reads the recorded losses and warnings and rewrites the company rules. | $0 (no LLM) |
+| **240 s review** | CEO (Claude) sets the directive, focus org and budget scale. Each VP with open items (Claude) writes an assessment, one ask, and may spin up subagents. | per call, capped |
+| On approval | The Investment Committee vote is computed in the same cycle from the memo and the approval tier. | $0 |
 
-The org reacts every 5 seconds; it calls a model only when the pulse finds something to decide. Crashes, new RFPs and faults are interrupts that wake the owner early.
+The org reacts every 5 seconds in code. Models are called only on the review, at 240 s so the 5-minute prompt cache stays warm.
 
 ## How orgs share information: need-to-know only
 
@@ -159,3 +159,85 @@ The capability map lives in `ground-segment/ground_segment/org/capabilities.json
 7. **Only the gate writes to the game.** Every action from any org is a typed, schema-checked proposal through the single-writer gate, under the kill switch.
 
 **Storage** (Postgres, enforced with per-org roles and views): `org_goals`, `org_tasks`, `org_reports`, `org_messages` (requests, memos, alerts), `org_decisions` (votes and outcomes), plus the existing hash-chained `agent_audit`.
+
+## Implementation: what is built and running
+
+Code: [`ground-segment/ground_segment/org/`](ground-segment/ground_segment/org/). Entry point: `python3 -m ground_segment.org.app`. It holds no game credentials. It reads the recorder's ledger through read-only views, keeps its own state in the Postgres schema `bm_org`, and reaches the game only by asking the ground segment (the single writer) to run a mission.
+
+```
+recorder ledger (Postgres) ──read-only views──▶ org loop (5 s) ──▶ portal (HTML + /org.json)
+                                                  │  pulse → VPs propose → ΔNEV score → votes → decision
+                                                  │  strategist rules (block or warn)
+                                                  ▼
+                                   execution queue ──▶ ground segment /missions ──▶ single-writer gate ──▶ game
+                                   (shadow / approve / auto; launches only when the autonomy switch is ON)
+```
+
+**Modules**
+
+| Module | What it does |
+|---|---|
+| `app.py` | Process entry: ledger views, the 5 s loop, the review task, the HTTP routes. One loop per database (advisory lock). |
+| `world.py` | Builds the fact sheet from the ledger and projects it per agent (need-to-know views). |
+| `pulse.py` | Deterministic conditions per charter; raises and clears attention items; writes rate-limited reports. |
+| `agents.py` | The company: CEO goal setting, VP handlers, service interfaces, voting, and the 48-tick re-scoring of open opportunities. |
+| `scoring.py` | ΔNEV memo and verdict (`approve`, `reject`, `veto_reserve`, `needs_evidence`), approval tiers, $1.0M reserve floor. |
+| `charters.py`, `messages.py`, `store.py` | Charters and decision rights; typed, size-capped messages; goals, tasks, reports, decisions, attention. |
+| `strategist.py` | Reads recorded losses and warnings, derives rules, blocks launches that break a blocking rule, and fails closed when its analysis is stale. |
+| `llm.py` | Claude calls: one shared cached prefix (charters, constants, capability map) plus a per-agent block, one output schema for every agent, spend cap, failure reasons logged. |
+| `workers.py` | Subagents a VP spins up for one task and closes: `researcher`, `analyst`, `engineer`, `planner`, `auditor`. Up to 10 per VP and 30 per review, run side by side on the smaller model. |
+| `guidance.py` | Owner memos to the CEO, one VP or everyone. Each memo becomes a tracked task and is read in the next review. |
+| `execute.py`, `driver.py`, `launch_ops.py`, `autonomy.py` | The path to the game: generic executor, launch driver (prep then payload mission, built from the team's tested builders), the autonomy switch and its budget. |
+| `capabilities.py` | What each org can do today (built / partial / missing); VPs file build requests with the platform team for the gaps. |
+| `portal.py` | The page and `/org.json`. Tabs: Overview, Company structure, Decisions, Rules, Live feed, Subagents, Capabilities. |
+| `astrokit/astrokit/plan_ticks.py` | Integer-tick transfer planner used by the ventures line. |
+
+**Controls** (all need the board key in the `X-Board-Key` header; the portal has forms for them)
+
+| Control | Route | Default |
+|---|---|---|
+| Autonomous shipping switch | `POST /autonomy` `{enabled, by}` | off |
+| Autonomy budget | `POST /autonomy/budget` | $800,000 |
+| Owner guidance | `POST /guidance` `{to, text}` | none |
+| Waive or add a company rule | `POST /rules/{id}/waive`, `POST /rules` | none |
+| Approve one queued execution | `POST /decisions/{id}/approve` | none |
+
+**Safety, enforced in code**
+
+- Nothing is sent unless the switch is ON, the spend keeps cash above the $1.0M reserve, and it fits the autonomy budget.
+- A payload mission is created only after the ground segment's own preflight passes. One org mission at a time.
+- A create that fails ambiguously is never retried; a blocked mission or a driver error halts autonomy for a person.
+- Strategist rules are checked before scoring and again before sending. If the strategist is stale or broken, launches stop.
+- `ORG_EXECUTE_MODE` is `shadow` (record only), `approve` (queue for the board) or `auto`; an unknown value means `shadow`.
+
+**Configuration**
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | Recorder database. Without it the loop runs on a local SQLite ledger (`DB_PATH`). |
+| `ORG_PULSE_SECONDS` | Pulse interval (5). |
+| `ORG_LLM`, `ANTHROPIC_API_KEY`, `ORG_LLM_CAP_USD`, `ORG_LLM_REVIEW_SECONDS` | Turn reviews on, key, spend cap, review interval (240). |
+| `ORG_WORKER_MODEL`, `ORG_MAX_WORKERS_PER_VP`, `ORG_MAX_WORKERS_PER_ROUND` | Subagent model and limits (10 and 30). |
+| `ORG_LLM_BASE_URL`, `ORG_LLM_EXTRA_HEADERS` | Optional gateway in front of the model provider. |
+| `ORG_EXECUTE_MODE`, `ORG_AUTO_BUDGET_USD` | Execution mode and autonomy budget. |
+| `GROUND_SEGMENT_URL`, `GROUND_SEGMENT_KEY`, `SWARM_WRITE_KEY` | The ground segment the driver asks to run missions. |
+| `ORG_BOARD_KEY` | Key for the control routes. |
+
+**Run and test**
+
+```bash
+cd ground-segment
+python3 -m pytest -q                      # org tests are tests/test_org_*.py
+DB_PATH=./ground_segment.db python3 -m ground_segment.org.app   # local, shadow, no model calls
+```
+
+Deployment is an Azure Container App (`bm-org`) built with `ground-segment/deploy/push_acr_dockerless.py`. Diagram and slides: [`docs/presentation/`](docs/presentation/).
+
+**Known gaps**
+
+- The capability map counts 20 capabilities built, 11 partial and 14 missing. Missing items are on the portal's build backlog.
+- The launch driver flies an existing vehicle. It cannot buy or build a new launcher, so with no vehicle at the pad it waits.
+- RFP bids and exchange listings are decided and queued but are not yet sent automatically (they show as `not_executable`).
+- On-orbit survival is the open engineering problem: every asset flown so far was later lost in orbit, and the strategist's rules come from those losses.
+- Org-to-GitHub task sync (`github_tasks.py`) is written but not wired.
+

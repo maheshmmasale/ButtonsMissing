@@ -179,7 +179,8 @@ def test_pulse_rules(tmp_path):
                        ticks_left=200, revenue_per_tick=0, rank=7, assemblies=[],
                        listings={"total": 0, "ours": [], "software_median": None})
     got = {i["key"]: i for i in pulse(org, stale)}
-    assert set(got) == {"stream_stale", "dsn_spend", "repay_debt", "no_revenue_asset", "no_listings", "no_revenue_line", "rank_drop"}
+    assert set(got) == {"stream_stale", "dsn_spend", "repay_debt", "no_revenue_asset", "no_listings", "no_revenue_line", "rank_drop",
+                        "no_launch_vehicle"}
     assert got["dsn_spend"]["org"] == "vp_infra" and got["dsn_spend"]["severity"] == "high"
     assert (got["rank_drop"]["org"], got["rank_drop"]["severity"], got["no_listings"]["severity"]) == ("ceo", "medium", "low")
     assert [i["severity"] for i in got.values()] == sorted((i["severity"] for i in got.values()), key=["high", "medium", "low"].index)
@@ -217,3 +218,11 @@ def test_pulse_reports_are_rate_limited(tmp_path):
     pulse(org, base_facts(tick=1024))
     assert count() == 14 and org.latest_reports()["cfo"]["status"] == "green"
     assert org.db.get_cache(MEMORY_KEY)["data"]["last_report"]["cfo"] == 1024
+
+
+def test_pulse_flags_an_empty_fleet(tmp_path):
+    org = make_org(tmp_path)
+    raised = pulse(org, base_facts(assemblies=[]))
+    assert "no_launch_vehicle" in keys(raised)
+    assert "no_launch_vehicle" not in keys(pulse(make_org(tmp_path / "b"), base_facts(assemblies=[], flights={"total": 0, "failed": 0})))
+
