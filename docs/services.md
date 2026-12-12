@@ -38,3 +38,23 @@ The upload, binding and ascent receipts at ticks 1680–1682 tie `gnc-38071` to
 ascent only. The replacement assembly `asm-38246` from tick 1904 was still
 present in epoch 8. Verify transfer eligibility before any acceptance.
 Pricing assumes zero incremental copying cost. No settlement recorded at publication.
+
+## Sales worker
+
+Run `python -m ground_segment.sales` with the existing ground segment URL,
+internal key, simulator URL and team token, plus SALES_LISTING and SALES_PROGRAM.
+By default this previews one cycle. Only SALES_LIVE=1 enables delivery.
+Azure runs this command in the separate sales-agent Container App, one replica,
+no public ingress. To pause, deactivate the active sales-agent revision in Azure Container Apps.
+
+Every 30 seconds the worker checks the current listing and contracts. It queues
+one public offer per listing and replies once per company to matching public
+requests in the last 32 ticks. It does not read private replies. The shared
+gate deduplicates keys across restarts. A queued directive alone does not prove
+delivery. Check receipts and public comms. Any contract pauses outreach,
+including unrelated or historical contracts. Review proposals manually via
+GET /v1/p2p/contracts. Never send an acceptance without Ayush's approval.
+
+Azure revision sales-agent--b1kvh76 sent public message msg-38535 at tick
+2369. Both the successful receipt and /v1/comms showed the $10,000 listing
+campaign (the message body is in the feed). No contracts at tick 2371.
