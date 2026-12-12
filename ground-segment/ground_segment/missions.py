@@ -42,6 +42,9 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+import hashlib
+import re
+
 from astrokit import wire
 
 from .db import GroundStore
@@ -196,6 +199,76 @@ class MissionEngine:
     def step_key(mission_id: str, step_index: int, step_name: str, attempt: int) -> str:
         return wire.idempotency_key(mission_id, f"{step_index:02d}-{step_name}", attempt)
 
+    # ------------------------------------------------------------ captured ids + per-step approval
+    # A step may `capture` its receipt's created_id into a mission variable ({"var": "BP", "prefix": "bp"});
+    # later steps use "{BP}" in actions / receipt.contains (never inside program `source`). A step with
+    # `approval: true` waits in ENQUEUE until a named human approves THAT step's exact resolved actions.
+    _VAR = re.compile(r"\{([A-Z][A-Z0-9_]*)\}")
+
+    def variables(self, mission_id: str) -> dict[str, str]:
+        return dict((self.store.get_cache("mission_vars:" + mission_id) or {}).get("data") or {})
+
+    def resolve_step(self, mission_id: str, step: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """(step with {VAR}s filled from captured ids, names still missing). Program sources are untouched."""
+        vals = self.variables(mission_id)
+        missing: set[str] = set()
+
+        def fill(obj: Any, key: str = "") -> Any:
+            if isinstance(obj, dict):
+                return {k: fill(v, k) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [fill(v, key) for v in obj]
+            if isinstance(obj, str) and key != "source":
+                for name in self._VAR.findall(obj):
+                    if name in vals:
+                        obj = obj.replace("{%s}" % name, vals[name])
+                    else:
+                        missing.add(name)
+            return obj
+
+        out = dict(step)
+        for field in ("actions", "receipt", "evidence"):
+            if field in step:
+                out[field] = fill(step[field], field)
+        return out, sorted(missing)
+
+    @staticmethod
+    def actions_sha(actions: list[dict[str, Any]]) -> str:
+        return hashlib.sha256(json.dumps(actions, sort_keys=True).encode()).hexdigest()
+
+    def approve_step(self, mission_id: str, step_index: int, actor: str) -> dict[str, Any]:
+        """Named human approval of the CURRENT step's exact resolved actions (audited)."""
+        m = self.get_mission(mission_id)
+        if m is None:
+            raise ValueError("unknown mission")
+        if not actor.strip():
+            raise ValueError("approver name required")
+        if m["status"] != "RUNNING" or m["phase"] != "ENQUEUE" or m["step_index"] != step_index:
+            raise ValueError(f"step {step_index} is not the step awaiting approval "
+                             f"(mission at step {m['step_index']}, phase {m['phase']}, status {m['status']})")
+        step = m["spec"]["steps"][step_index]
+        if not step.get("approval"):
+            raise ValueError(f"step {step['name']} does not take an approval")
+        resolved, missing = self.resolve_step(mission_id, step)
+        if missing:
+            raise ValueError(f"step {step['name']} still needs captured id(s) {missing}")
+        record = {"actor": actor.strip(), "attempt": m["attempt"], "actions_sha": self.actions_sha(resolved["actions"]),
+                  "step": step["name"], "at": _now()}
+        self.store.set_cache(f"step_approval:{mission_id}:{step_index}:{m['attempt']}", record)
+        try:
+            from .audit import AuditLog
+
+            AuditLog(self.store).append("operator", "step_approval", {"mission_id": mission_id, "step_index": step_index, **record})
+        except Exception as exc:  # audit is best effort; the approval record itself is in kv_cache
+            log_event("missions", "audit_failed", level="warning", error=str(exc))
+        self._log(m, "STEP_APPROVED", self._cursor()[2], f"step {step_index} ({step['name']}) approved by {record['actor']}")
+        return {"mission_id": mission_id, "step_index": step_index, "step": step["name"],
+                "actions": [{k: v for k, v in a.items() if k != "source"} for a in resolved["actions"]], **record}
+
+    def _approved(self, m: dict[str, Any], step_index: int, resolved: dict[str, Any]) -> bool:
+        rec = (self.store.get_cache(f"step_approval:{m['mission_id']}:{step_index}:{m['attempt']}") or {}).get("data")
+        return bool(rec and rec.get("actions_sha") == self.actions_sha(resolved["actions"]))
+
     # ------------------------------------------------------------ public API
     def create_mission(self, mission_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         """Persist a mission (idempotent on mission_id; an existing mission is returned unchanged)."""
@@ -268,11 +341,19 @@ class MissionEngine:
         m = self.get_mission(mission_id)
         if m is None or m["status"] != "RUNNING":
             return False
-        step = m["spec"]["steps"][m["step_index"]]
+        step, missing = self.resolve_step(mission_id, m["spec"]["steps"][m["step_index"]])
         epoch, seq, tick = self._cursor()
         phase = m["phase"]
 
         if phase == "ENQUEUE":
+            if step.get("actions") and missing:
+                return self._block(m, tick, f"missing captured id(s) {missing} for step {step['name']}")
+            if step.get("approval") and not self._approved(m, m["step_index"], step):
+                flag = f"await_approval_logged:{mission_id}:{m['step_index']}:{m['attempt']}"
+                if not self.store.get_cache(flag):
+                    self.store.set_cache(flag, True)
+                    self._log(m, "AWAIT_APPROVAL", tick, f"step {m['step_index']} ({step['name']}) needs a named approval")
+                return False
             nxt = "SENT" if step.get("actions") else "AWAIT_EVIDENCE"
             self._update(
                 mission_id,
@@ -394,6 +475,15 @@ class MissionEngine:
                 self._log(m, "RETRY", tick, f"receipt ok=false ({data.get('summary', '')}); new key for attempt {m['attempt'] + 1}")
                 return True
             return self._block(m, tick, f"receipt_failed: {data.get('summary', '')}")
+        cap = step.get("capture")
+        if cap:
+            created = str(data.get("created_id") or "")
+            if not created.startswith(cap.get("prefix", "")):
+                return self._block(m, tick, f"capture_failed: receipt created_id {created!r} is not {cap.get('prefix')}-* for {cap['var']}")
+            vals = self.variables(m["mission_id"])
+            vals[cap["var"]] = created
+            self.store.set_cache("mission_vars:" + m["mission_id"], vals)
+            self._log(m, "CAPTURED", tick, f"{cap['var']}={created}")
         if step.get("evidence"):
             self._update(m["mission_id"], phase="AWAIT_EVIDENCE", ref_tick=tick)
             self._log({**m, "phase": "AWAIT_EVIDENCE"}, "AWAIT_EVIDENCE", tick, f"receipt verified seq={done['seq']}")
