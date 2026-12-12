@@ -213,12 +213,12 @@ async def ask(model, body, client, ready):
         )
     reserved = budget.reserve(size + max(128, size // 4), output)
     store.set_cache("chat_spend", spent + reserved)
-    result = await client.post(
-        MESSAGES,
+    result = await budget.post_reserved(
+        client, MESSAGES, reserved, chat=True,
         headers=model.headers,
         json={**payload, "max_tokens": output, "output_config": {"effort": "low"}},
     )
-    reply = result.raise_for_status().json()
+    reply = result.json()
     cost = budget.settle(reserved, reply["usage"])
     store.set_cache("chat_spend", spent + cost)
     answer = "\n".join(

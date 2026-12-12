@@ -52,6 +52,8 @@ def snapshot(store, limit=10):
         "spent": (store.get_cache("swarm_spend") or {}).get("data", 0) / MICRO,
         "cap": config.get("cap", 0),
         "team_budget": TEAM_USD,
+        "external_usd": max(float(config.get("external_floor", 0)),
+                            float((store.get_cache("swarm_external_usd") or {}).get("data", 0))),
         "paused": stopped(store),
         "decisions": [decision(r) for r in rows],
     }
