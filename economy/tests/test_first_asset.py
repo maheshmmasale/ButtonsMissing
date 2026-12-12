@@ -11,7 +11,7 @@ from economy.first_asset import CAP, FRAME, build_draft, compare
 from economy.payback import HOME
 
 
-def scenarios(kbps=5400, tick=0):
+def scenarios(kbps=5400, tick=0, launch_usd=133_000):
     prices = {
         FRAME: 34000,
         "radiator": 9000,
@@ -42,7 +42,9 @@ def scenarios(kbps=5400, tick=0):
         s: {"base_price_usd": price, "tick_world_supply": qty, "demand_capacity": 100}
         for s, price, qty in (("beamed_energy", 480, 30), ("orbital_compute", 620, 270))
     }
-    return compare(cat, sectors, tick, earning_ticks=4000, pass_kbps=kbps)
+    return compare(
+        cat, sectors, tick, earning_ticks=4000, pass_kbps=kbps, launch_usd=launch_usd
+    )
 
 
 def test_insured_costs_and_ranking():
@@ -74,8 +76,24 @@ def test_downlink_and_horizon():
 
 
 def test_build_review():
-    for ref, amount in [("", 100), ("id", CAP + 1), ("id", 0), ("id", float("nan"))]:
+    for ref, amount in [
+        ("", 100),
+        ("id", True),
+        (None, 100),
+        ("id", CAP + 1),
+        ("id", 0),
+        ("id", float("nan")),
+    ]:
         with pytest.raises(ValueError):
             build_draft(ref, amount)
     draft = build_draft("id", CAP)
     assert draft["insured"] and draft["packed"] and draft["blueprint_id"] == "id"
+
+
+def test_replacement_lifter():
+    old = scenarios()["cases"]["power_leo"]
+    new = scenarios(launch_usd=333_000)["cases"]["power_leo"]
+    assert new["net_cash_usd"] == round(old["net_cash_usd"] - 200_000, 2)
+    assert new["payback_ticks"] > old["payback_ticks"]
+    with pytest.raises(ValueError):
+        scenarios(launch_usd=-1)

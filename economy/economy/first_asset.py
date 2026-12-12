@@ -23,10 +23,10 @@ NOMINAL_PFLOPS = 4.5
 KBPS_PER_PFLOP = 1200
 
 
-def compare(cat, sectors, tick, *, earning_ticks, pass_kbps, launch_usd=133_000):
+def compare(cat, sectors, tick, *, earning_ticks, pass_kbps, launch_usd):
     """Earning ticks exclude setup time. Pass rate is sustained effective bandwidth."""
     if not all(
-        math.isfinite(x) and x >= 0
+        type(x) in (int, float) and math.isfinite(x) and x >= 0
         for x in (tick, earning_ticks, pass_kbps, launch_usd)
     ):
         raise ValueError("Inputs must be finite and nonnegative")
@@ -75,12 +75,22 @@ def compare(cat, sectors, tick, *, earning_ticks, pass_kbps, launch_usd=133_000)
                 "modules": list(parts),
             },
         }
-    return {"tick": tick, "earning_ticks": horizon, "cases": cases}
+    return {
+        "tick": tick,
+        "earning_ticks": horizon,
+        "launch_usd": launch_usd,
+        "cases": cases,
+    }
 
 
 def build_draft(blueprint_id, quote_usd):
     """Prepare a separate review after a verified registration receipt. No dispatch."""
-    if not blueprint_id.strip() or not 0 < quote_usd <= CAP:
+    if (
+        not isinstance(blueprint_id, str)
+        or not blueprint_id.strip()
+        or type(quote_usd) not in (int, float)
+        or not 0 < quote_usd <= CAP
+    ):
         raise ValueError("Require a receipt ID and an insured quote within the kit cap")
     return {
         "kind": "build_assembly",
@@ -96,5 +106,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--earning-ticks", type=int, required=True)
     parser.add_argument("--pass-kbps", type=float, required=True)
+    parser.add_argument(
+        "--launch-usd",
+        type=float,
+        required=True,
+        help="All launch costs including fuel, replacement vehicle and any transfer",
+    )
     args = parser.parse_args()
     print(json.dumps(compare(*payback.load(), **vars(args)), indent=2))

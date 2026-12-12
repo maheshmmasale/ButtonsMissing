@@ -1,5 +1,7 @@
 # #32 · First revenue asset decision
 
+The starter was lost at tick 1766. The original estimates below exclude replacement. Obtain a new launch quote and confirm the orbit survival checks in the launch decision before using a draft.
+
 **Prefer two solar transmitters in low Earth orbit if the confirmed insured kit costs at most $250,000. Otherwise review the single transmitter.** The smaller option fits both interpretations of the catalog price. Both still require flight qualification at that mass and team approval. No simulator writes or reserved funds.
 
 At tick 1338 the catalog showed $411.96/MWh and $227.62/PFLOP-tick. Estimates include our own supply in the price curve. This comparison uses 4,000 earning ticks as a scenario and $133,000 launch cost as a separate allowance. Recalculate with the time remaining before judging, less setup and recovery time.
@@ -18,7 +20,7 @@ GEO is a theoretical ceiling. The starter has no verified GEO route and the laun
 
 ## Review process
 
-From the economy directory with fresh recorder data run `python -m economy.first_asset --earning-ticks 4000 --pass-kbps 5400`. The command reads local files only. Check snapshot time, current site, payload, margin, insurance, opportunity cost and spare cash before choosing any draft.
+Set LAUNCH_USD to total launch costs including fuel and a replacement lifter. From the economy directory with fresh recorder data run `python -m economy.first_asset --earning-ticks 4000 --pass-kbps 5400 --launch-usd "$LAUNCH_USD"`. The command reads local files only. Check snapshot time, current site, payload, margin, insurance, opportunity cost and spare cash before choosing any draft.
 
 1. Pass only the selected register_draft through the existing single-writer review process with its own idempotency key. Require an unambiguous successful registration receipt and blueprint ID.
 2. Use `economy.first_asset.build_draft(blueprint_id, quote_usd)` with the confirmed insured quote. Require separate approval and a fresh cash check at dispatch. Reconcile the resulting receipt and kit ID before scheduling flight. Hold ambiguous receipts for manual reconciliation.

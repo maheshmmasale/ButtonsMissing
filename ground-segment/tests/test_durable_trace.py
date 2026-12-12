@@ -2,10 +2,9 @@ import json
 
 import httpx
 import pytest
-from test_orchestrator import candidate, replay
-
 from ground_segment.db import GroundStore
 from ground_segment.durable_trace import events, export
+from test_orchestrator import candidate, replay
 
 RECEIVER = "https://example.durableintel.com/test-only"
 

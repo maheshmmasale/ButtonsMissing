@@ -5,7 +5,6 @@ import json
 import os
 
 import httpx
-
 from ground_segment.config import load_settings
 from ground_segment.db import GroundStore
 from ground_segment.durable_trace import events, export

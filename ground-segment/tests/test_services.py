@@ -1,7 +1,6 @@
 import pytest
-from pydantic import ValidationError
-
 from ground_segment.services import Offer, drafts, review_terms
+from pydantic import ValidationError
 
 
 def example(**overrides):
