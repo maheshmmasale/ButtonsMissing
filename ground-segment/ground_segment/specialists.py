@@ -368,6 +368,7 @@ class RfpBidder:
     name = "rfp_bidder"
 
     def __init__(self, cfg):
+        self.floor = cfg.get("reserve_usd", 0)
         self.quotes = cfg.get("delivery_quotes", {})
 
     def propose(self, w):
@@ -389,7 +390,11 @@ class RfpBidder:
                 continue
             bid = price_rfp_bid(rid, r["ceiling"], cost, bond_on="ceiling")
             reserve = math.ceil(cost + r["bond_reserve"])
-            if not bid.bid or reserve > w.cash or bid.ask_payout <= reserve:
+            if (
+                not bid.bid
+                or reserve + self.floor > w.cash
+                or bid.ask_payout <= reserve
+            ):
                 continue
             step = {
                 "name": "bid",
@@ -425,8 +430,23 @@ class SpecialistPool:
         self, store, epoch: int, pulse: dict[str, Any], events: dict[str, Any]
     ) -> list[Proposal]:
         w = self.world_fn(store, epoch, pulse)
+        from .readiness import review
+
+        self.review = review(store, w, self.cfg.get("flight_review"))
         if events.get("rfp"):
             w.rfps = market_brief(store, w.tick).get("rfps", {})
+            if self.review:
+                self.review["contracts"] = [
+                    dict(
+                        id=r["id"],
+                        max_cost_after_bond_usd=r["ceiling"] - r["bond_reserve"],
+                        reviewed_quote=self.cfg.get("delivery_quotes", {})
+                        .get(r["id"], {})
+                        .get("qualified")
+                        is True,
+                    )
+                    for r in w.rfps.get("facts", [])
+                ]
         enabled = set(w.directive.get("enabled", [s.name for s in self.specialists]))
         cap = float(w.directive.get("risk_cap_usd", float("inf")))
         by_name: dict[str, list[Proposal]] = {}

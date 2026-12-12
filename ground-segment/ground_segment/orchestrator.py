@@ -343,6 +343,27 @@ class Orchestrator:
         }
         decision = Decision(choice="WAIT", reason="risk")
         call = None
+        review = getattr(self.provider, "review", None)
+        advisory = (
+            not self.live
+            and not candidates
+            and review
+            and state.get("review") != review
+        )
+        if review:
+            summary["flight_review"] = review
+            state["review"] = review
+        if advisory:
+            summary["advisory_only"] = (
+                "REVIEW means request operator review of the outstanding flight checks. WAIT means defer. Neither authorizes a mission."
+            )
+            summary["proposals"] = [
+                dict(
+                    id="REVIEW",
+                    steps=["review missing qualifications and estimated payback only"],
+                )
+            ]
+            summary["events"].append("qualification")
         if candidates:
             best = max(
                 candidates.values(), key=lambda p: p.revenue_usd - p.max_cost_usd
@@ -350,6 +371,7 @@ class Orchestrator:
             summary["margin_baseline"] = (
                 best.id if best.revenue_usd > best.max_cost_usd else "WAIT"
             )
+        if candidates or advisory:
             try:
                 decision = await self.model.choose(summary, client)
             finally:
@@ -358,10 +380,16 @@ class Orchestrator:
                     self.audit.append(
                         "swarm", "model_call", dict(call, summary=summary)
                     )
-        if decision.choice != "WAIT" and decision.choice not in candidates:
+        if (
+            decision.choice != "WAIT"
+            and decision.choice not in candidates
+            and not (advisory and decision.choice == "REVIEW")
+        ):
             raise ValueError("Unknown proposal")
         selected = candidates.get(decision.choice)
         result = "wait" if not selected else "shadow"
+        if advisory:
+            result = "review_only"
         if selected and self.live:
             fresh = fresh_pulse(db, epoch)
             if (

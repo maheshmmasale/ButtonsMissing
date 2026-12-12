@@ -367,6 +367,9 @@ def test_recorded_rfp_shadow(db):
     provider = SpecialistPool(dict(CFG, delivery_quotes={rid: quote}))
     events = {"rfp": {rid: tick}}
     assert not SpecialistPool(CFG)(db, 1, latest(db), events)
+    assert not SpecialistPool(
+        dict(CFG, delivery_quotes={rid: quote}, reserve_usd=3900000)
+    )(db, 1, latest(db), events)
     (bid,) = provider(db, 1, latest(db), events)
     assert bid.max_cost_usd == 178500 and bid.revenue_usd == 180000
     assert not bid.eligible(dict(latest(db), cash=100), events, 1)
@@ -440,3 +443,41 @@ def test_transfer_exact_departure(db):
     assert p.spec["steps"][0]["actions"][0]["tof_hours"] in transfer["hours"]
     pulse(db, 2, node_id="leo_equatorial")
     assert not ids(db)
+
+
+def test_review_receipt_and_advisory_only(db):
+    plan = dict(
+        epoch=1,
+        assembly_id=STARTER,
+        site_id="edge-1",
+        site_qualified=True,
+        kit_cost_ceiling_usd=302000,
+        estimated_gross_per_tick=1146,
+        reserve_usd=1000000,
+        payload_t=11.6,
+    )
+    db.persist_packet(
+        1,
+        dict(
+            seq=1,
+            tick=1,
+            kind="action_receipt",
+            data=dict(
+                ok=True,
+                summary=f"bound Edge Site Autonomy 'site' (edge-1) to {STARTER} (active)",
+            ),
+        ),
+    )
+    pulse(db, 2, fuel=519)
+    model = AsyncMock()
+    model.choose.return_value = Decision(choice="REVIEW", reason="progress")
+    pool = SpecialistPool(dict(CFG, flight_review=plan))
+    w = Orchestrator(MissionEngine(db), model, pool)
+    rec = asyncio.run(w.step(None, 1))
+    assert rec["result"] == "review_only" and not w.engine.list_missions()
+    assert pool.review["bindings"]["site"] == 1 and "bound" in pool.review["missing"]
+    assert pool.review["estimated_kit_payback_ticks"] == 264
+    asyncio.run(w.step(None, 65))
+    model.choose.assert_awaited_once()
+    plan["epoch"] = 2
+    assert not pool(db, 1, latest(db), {"heartbeat": []}) and pool.review is None
