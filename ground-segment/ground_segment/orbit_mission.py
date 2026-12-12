@@ -50,8 +50,10 @@ QUALIFIED_ASCENT: dict[str, float] = {
 }
 
 # sha256[:12] of site-autonomy (FDIR) programs that passed the autonomy stand (#45).
-# Empty until qualified: launchers then need an explicit, hand-asserted --fdir-sha.
-QUALIFIED_FDIR: dict[str, str] = {}
+# Anything else needs an explicit, hand-asserted --fdir-sha.
+QUALIFIED_FDIR: dict[str, str] = {
+    "ad14d67d30fd": "astrokit/flight_sw/site_fdir_orbital.py: autonomy stand 4/4 survived (#45, PR #84)",
+}
 
 # bp_starter_lifter_mk1 from the cold-recovery snapshot (stages + capacity).
 STARTER_STAGES: tuple[tuple[str, float], ...] = (("methalox", 410.0), ("hydrolox", 110.0))

@@ -215,3 +215,23 @@ def test_rerun_without_resume_file_uses_dedup_receipts(tmp_path):
     out = []
     assert L.run(_args(tmp_path, go=True), _api(game), game, out=out.append) == 0
     assert "(deduplicated)" in "\n".join(out) and [a[0]["kind"] for _, a in game.posts[n:]] == ["launch_transit"]
+
+
+def test_default_path_uses_the_qualified_repo_fdir_and_refuses_a_bad_bind(tmp_path):
+    from ground_segment.orbit_mission import QUALIFIED_FDIR
+
+    repo_fdir = L.REPO / L.FDIR_FILE
+    assert set(QUALIFIED_FDIR) == {"ad14d67d30fd"}
+    assert sha12(repo_fdir.read_text()) == "ad14d67d30fd"
+    game, out = FakeGame(), []
+    assert L.run(_args(tmp_path, go=True, fdir="", fdir_sha=""), _api(game), game, out=out.append) == 0
+    bind = next(a[0] for _, a in game.posts if a[0]["kind"] == "bind_site_autonomy")
+    assert bind == {"kind": "bind_site_autonomy", "assembly_id": ASM, "program_id": "bm-fdir-ad14d67d30fd"}
+    assert "NOT stand-qualified" not in "\n".join(out)
+    kinds = [a[0]["kind"] for _, a in game.posts]
+    assert kinds.index("bind_site_autonomy") < kinds.index("launch_transit")
+    L.STATE_DIR = tmp_path / "s-bind"
+    game = FakeGame(refuse={"bind_site_autonomy"})
+    with pytest.raises(L.Stop, match="bind_fdir was refused"):
+        L.run(_args(tmp_path, go=True, fdir="", fdir_sha=""), _api(game), game, out=lambda *_: None)
+    assert "launch_transit" not in [a[0]["kind"] for _, a in game.posts]

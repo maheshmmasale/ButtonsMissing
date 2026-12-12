@@ -7,7 +7,7 @@ One command, or one GitHub button. Both run `scripts/launch.py` (code: `ground-s
 
 1. Picks the HITL-qualified ascent by payload and checks its hash:
    `0` t → `ascent_starter_0t.py` (`b62521931af0`), `10` t → `ascent_starter_10t.py` (`6b0e39ecdbef`).
-2. Checks the site-autonomy (FDIR) program `astrokit/flight_sw/site_fdir_orbital.py` against its hash. **It refuses to launch
+2. Checks the site-autonomy (FDIR) program `astrokit/flight_sw/site_fdir_orbital.py` against its qualified hash `ad14d67d30fd` (4/4 on the autonomy stand, #45). **It refuses to launch
    without it.** The first live orbit was lost 4 minutes in because nothing kept the vehicle alive (#24, #45).
 3. Computes fuel from the tanks (S1 methalox 410 t + S2 hydrolox 110 t, 520 t cap), buys it, and refuels. It skips both if
    the vehicle is already full.
@@ -37,7 +37,7 @@ One-time setup: add the repo secret `SPACERACE_API_TOKEN`, and add a required re
 
 | Message | Meaning / what to do |
 |---|---|
-| `FDIR program not found` / `not in QUALIFIED_FDIR` | No qualified site-autonomy program yet (#45). Merge and qualify it, or pass `--fdir-sha <sha12>` (a hand assertion, shown in the checklist). |
+| `FDIR program not found` / `not in QUALIFIED_FDIR` | The FDIR file is missing or changed. The qualified one is `site_fdir_orbital.py` `ad14d67d30fd` (#45, 4/4 on the autonomy stand). Pull main; only pass `--fdir-sha` for a deliberate hand assertion. |
 | `refused: ascent sha12 ... not HITL-qualified` | The ascent file changed since qualification. Don't fly it. |
 | `is not in recent telemetry` | Wrong assembly id, or it isn't on the pad. Check the dashboard Fleet panel. |
 | `partly fueled` | Per-propellant levels aren't visible for free. Top it up by hand or ask the team. |
