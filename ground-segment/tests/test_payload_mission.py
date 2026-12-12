@@ -75,6 +75,7 @@ class World:
         self.seq, self.tick_n = 3000, 3000
         self.weather = dict(weather or CLEAR)
         self.fuel = fuel
+        self.extra_assemblies: list[dict[str, Any]] = []
         # steps 1-6 already done live (launch1-prep, receipts 2833-2843)
         self.packet("action_receipt", {"ok": True, "summary": "compiled & uploaded Edge Site Autonomy 'bm-fdir-ad14d67d30fd' (edge-38545)", "created_id": "edge-38545"})
         self.packet("action_receipt", {"ok": True, "summary": f"bound Edge Site Autonomy 'bm-fdir-ad14d67d30fd' (edge-38545) to {ASM} (0-lag local control active)"})
@@ -86,7 +87,8 @@ class World:
 
     def pulse(self) -> None:
         data = {"tick": self.tick_n, "cash": 3_000_000.0, "home_weather": self.weather,
-                "assemblies": [{"assembly_id": ASM, "node_id": "earth_pacific_sea_alpha", "fuel_t": self.fuel, "health": 1.0}]}
+                "assemblies": [{"assembly_id": ASM, "node_id": "earth_pacific_sea_alpha", "fuel_t": self.fuel, "health": 1.0}]
+                + self.extra_assemblies}
         self.packet("telemetry_pulse", data)
         self.store.set_cache("latest_telemetry", data)
 
@@ -394,3 +396,104 @@ def test_template_review_accepts_the_reordered_spec(tmp_path):
     moved = json.loads(json.dumps(_spec()))
     moved["steps"].insert(LAUNCH + 1, moved["steps"].pop(ORDER.index("upload_payload_fdir")))   # upload after launch
     assert review(w.store, moved) != []
+
+
+
+def _to_deploy_with_chain(w):
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH - 1)
+    w.tick()
+    w.engine.approve_step("p1", LAUNCH, "dan", chain=True)
+
+
+@pytest.mark.parametrize("created,why", [
+    (ASM, "the launcher itself"),            # reviewer's probe: payload FDIR must never be bound to the launcher
+    ("asm-old", "already existed"),          # an assembly seen in telemetry before the deploy step
+])
+def test_capture_must_be_a_new_assembly_or_nothing_is_bound(tmp_path, created, why):
+    w = World(tmp_path)
+    w.extra_assemblies = [{"assembly_id": "asm-old", "node_id": "leo_equatorial", "health": 1.0}]
+    w.sim.deploy_created = created
+    _to_deploy_with_chain(w)
+    w.tick(8)
+    m = w.mission()
+    assert m["status"] == "BLOCKED" and "capture_rejected" in m["last_error"] and why in m["last_error"]
+    assert not any(a[0]["kind"] == "bind_site_autonomy" for _, a in w.sim.calls)
+    assert "DEPLOYED" not in w.engine.variables("p1")
+    rec = w.store.get_cache(f"step_approval:p1:{ORDER.index('bind_payload_fdir')}:0")["data"]
+    assert rec.get("voided")
+
+
+def test_confirming_a_rejected_capture_still_needs_an_explicit_bind_approval(tmp_path):
+    w = World(tmp_path)
+    w.extra_assemblies = [{"assembly_id": "asm-old", "node_id": "leo_equatorial", "health": 1.0}]
+    w.sim.deploy_created = "asm-old"
+    _to_deploy_with_chain(w)
+    w.tick(8)
+    with pytest.raises(ValueError, match="exactly"):
+        w.engine.confirm_capture("p1", "DEPLOYED", "asm-other", "dan")
+    w.engine.confirm_capture("p1", "DEPLOYED", "asm-old", "dan")
+    w.tick(3)
+    m = w.mission()
+    assert m["step_index"] == ORDER.index("bind_payload_fdir") and m["phase"] == "ENQUEUE"   # waits: pre-approval voided
+    assert not any(a[0]["kind"] == "bind_site_autonomy" for _, a in w.sim.calls)
+    appr = w.engine.approve_step("p1", ORDER.index("bind_payload_fdir"), "dan")
+    assert appr["actions"][0]["assembly_id"] == "asm-old"   # the human saw the resolved id
+    w.tick(3)
+    assert any(a[0]["kind"] == "bind_site_autonomy" and a[0]["assembly_id"] == "asm-old" for _, a in w.sim.calls)
+
+
+def test_the_launcher_can_never_be_confirmed_as_the_payload(tmp_path):
+    w = World(tmp_path)
+    w.sim.deploy_created = ASM
+    _to_deploy_with_chain(w)
+    w.tick(8)
+    with pytest.raises(ValueError, match="launcher can never"):
+        w.engine.confirm_capture("p1", "DEPLOYED", ASM, "dan")
+
+
+def test_restart_voids_preapprovals(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    _approve_through(w, LAUNCH - 1)
+    w.weather = {**CLEAR, "clearance": "scrub"}   # hold the launch so the restart happens before deploy
+    w.tick()
+    w.engine.approve_step("p1", LAUNCH, "dan", chain=True)
+    w.tick(2)
+    w.engine.resume()                           # process restart
+    w.weather = CLEAR
+    w.tick(8)
+    m = w.mission()
+    assert m["step_index"] == ORDER.index("kit_deploy") and m["phase"] == "ENQUEUE"
+    assert not any(a[0]["kind"] == "deploy_kit" for _, a in w.sim.calls)
+
+
+def test_chain_preapproval_is_only_for_the_payload_launch(tmp_path):
+    w = World(tmp_path)
+    w.engine.create_mission("p1", _spec())
+    w.tick()
+    with pytest.raises(ValueError, match="only for an orbit-payload launch"):
+        w.engine.approve_step("p1", 0, "dan", chain=True)
+    other = json.loads(json.dumps(_spec()))
+    other["name"] = "something-else"
+    w.engine.create_mission("o1", other)
+    w.store._execute("UPDATE missions SET step_index = ? WHERE mission_id = 'o1'", (LAUNCH,))
+    with pytest.raises(ValueError, match="only for an orbit-payload launch"):
+        w.engine.approve_step("o1", LAUNCH, "dan", chain=True)
+
+
+def test_payload_locks_are_atomic_first_writer_wins(tmp_path):
+    w = World(tmp_path)
+    assert w.engine.claim_lock("payload_lock:asm:x", "m1") == "m1"
+    assert w.engine.claim_lock("payload_lock:asm:x", "m2") == "m1"      # m1 holds while it is being created
+    w.engine.create_mission("m1", _spec())
+    assert w.engine.claim_lock("payload_lock:asm:x", "m2") == "m1"
+    w.store._execute("UPDATE missions SET status = 'DONE' WHERE mission_id = 'm1'")
+    assert w.engine.claim_lock("payload_lock:asm:x", "m2") == "m2"
+
+
+def test_an_orphaned_lock_frees_after_a_minute(tmp_path):
+    w = World(tmp_path)
+    assert w.engine.claim_lock("payload_lock:kit:k", "ghost") == "ghost"   # mission never created
+    w.store._execute("UPDATE kv_cache SET updated_at = '2026-12-12T00:00:00+00:00' WHERE cache_key = 'payload_lock:kit:k'")
+    assert w.engine.claim_lock("payload_lock:kit:k", "m2") == "m2"
