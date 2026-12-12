@@ -5,13 +5,15 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
 from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
+from .status import StatusTracker, build_snapshot, render_html
 
 
 class DirectiveCreateRequest(BaseModel):
@@ -45,8 +47,14 @@ def create_app(
     def healthz() -> dict[str, Any]:
         return {"ok": True, "storage_backend": store.backend_name}
 
-    @app.get("/status")
-    def status() -> dict[str, Any]:
+    tracker = StatusTracker()
+
+    @app.get("/status", response_model=None)
+    def status(request: Request, format: str = Query(default="")) -> Any:
+        """Browsers (Accept: text/html) get the mission-control page; everything else gets JSON."""
+        if format == "html" or (not format and "text/html" in request.headers.get("accept", "")):
+            snapshot = build_snapshot(store, tracker, ingestor_state, control_state)
+            return HTMLResponse(render_html(snapshot), headers={"Cache-Control": "no-store"})
         cursor = store.get_cursor()
         telem_entry = store.get_cache("latest_telemetry")
         telem = telem_entry["data"] if telem_entry else {}
@@ -88,6 +96,7 @@ def create_app(
                 "last_error": control_state.last_error,
             },
             "last_ingestor_error": ingestor_state.last_error,
+            "mission_control": build_snapshot(store, tracker, ingestor_state, control_state),
         }
 
     @app.get("/query/telemetry", dependencies=[Depends(verify_internal_key)])
