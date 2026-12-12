@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -15,6 +16,7 @@ from .db import GroundStore
 from .ingestor import IngestorRuntimeState
 from .missions import MissionEngine
 from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
+from .launches import DEFAULT_RESULTS_DIR, LaunchLog, default_launches_db
 from .status import StatusTracker, build_snapshot, render_html
 
 
@@ -40,6 +42,7 @@ def create_app(
     ingestor_state: IngestorRuntimeState,
     control_state: ControlLoopRuntimeState,
     leaderboard: Leaderboard | None = None,
+    launch_log: LaunchLog | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Space Race Ground Segment",
@@ -56,6 +59,16 @@ def create_app(
         return {"ok": True, "storage_backend": store.backend_name}
 
     tracker = StatusTracker()
+    if launch_log is None:
+        launch_log = LaunchLog(
+            os.environ.get("HITL_RESULTS_DIR", DEFAULT_RESULTS_DIR),
+            default_launches_db(settings.db_path) if settings.db_path else "",
+        )
+
+    def snapshot_fn() -> dict[str, Any]:
+        snap = build_snapshot(store, tracker, ingestor_state, control_state)
+        snap["launches"] = launch_log.summary(store)
+        return snap
     if leaderboard is None:
         leaderboard = Leaderboard(settings.spacerace_api_url, default_ranks_db(settings.db_path) if settings.db_path else "")
 
@@ -72,7 +85,7 @@ def create_app(
     def status(request: Request, format: str = Query(default=""), view: str = Query(default="floor")) -> Any:
         """Browsers (Accept: text/html) get the mission-control page; everything else gets JSON."""
         if format == "html" or (not format and "text/html" in request.headers.get("accept", "")):
-            snapshot = build_snapshot(store, tracker, ingestor_state, control_state)
+            snapshot = snapshot_fn()
             return HTMLResponse(render_html(snapshot, view=view), headers={"Cache-Control": "no-store"})
         cursor = store.get_cursor()
         telem_entry = store.get_cache("latest_telemetry")
@@ -115,7 +128,7 @@ def create_app(
                 "last_error": control_state.last_error,
             },
             "last_ingestor_error": ingestor_state.last_error,
-            "mission_control": build_snapshot(store, tracker, ingestor_state, control_state),
+            "mission_control": snapshot_fn(),
         }
 
     @app.get("/query/telemetry", dependencies=[Depends(verify_internal_key)])
