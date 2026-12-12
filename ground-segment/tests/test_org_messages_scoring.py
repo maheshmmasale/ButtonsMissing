@@ -172,3 +172,16 @@ def test_decision_persisted_and_memos_reach_only_approvers(org):
     for agent in ("vp_ventures", "vp_launch", "vp_orbital", "vp_infra"):
         assert messages.inbox(org, agent, 100) == []
     assert len(org.messages()) == 3
+
+
+def test_owner_incentive_is_a_separate_line_and_cannot_beat_the_reserve():
+    from ground_segment.org import scoring
+
+    base = {"p_success": 0.1, "value_success": 300_000.0, "value_loss": 0.0, "cost_usd": 500_000.0,
+            "sources": {k: "test" for k in scoring.SOURCED_INPUTS}}
+    plain = scoring.score_proposal(base, 2_000_000.0, 1000)
+    assert plain["verdict"] == "reject" and "incentive_usd" not in plain and plain["delta_nev"] == -470_000.0
+    lifted = scoring.score_proposal({**base, "incentive_usd": 600_000.0}, 2_000_000.0, 1000)
+    assert lifted["verdict"] == "approve" and lifted["base_delta_nev"] == -470_000.0
+    assert lifted["incentive_usd"] == 600_000.0 and lifted["delta_nev"] == 130_000.0
+    assert scoring.score_proposal({**base, "incentive_usd": 600_000.0}, 1_400_000.0, 1000)["verdict"] == "veto_reserve"

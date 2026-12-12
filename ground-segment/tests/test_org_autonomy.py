@@ -99,3 +99,23 @@ def test_render(kv):
     h = _html({**base, "enabled": True, "halted": "<script>alert(1)</script>"})
     assert "HALTED: &lt;script&gt;alert(1)&lt;/script&gt;" in h and "<script>alert(1)</script>" not in h
     assert "autonomy-panel" not in portal.render_html({"loop": {}})
+
+
+def test_launch_incentive_defaults_to_zero_and_needs_the_board_key(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ground_segment.db import GroundStore
+    from ground_segment.org import autonomy
+
+    kv = GroundStore(db_path=str(tmp_path / "i.db"))
+    assert autonomy.state(kv)["launch_incentive_usd"] == 0.0
+    app = FastAPI()
+    autonomy.routes(app, kv, key="k1")
+    c = TestClient(app)
+    assert c.post("/autonomy/incentive", json={"usd": 600000, "by": "owner"}, headers={"X-Board-Key": "no"}).status_code == 403
+    assert c.post("/autonomy/incentive", json={"usd": -5, "by": "owner"}, headers={"X-Board-Key": "k1"}).status_code == 400
+    r = c.post("/autonomy/incentive", json={"usd": 600000, "by": "owner"}, headers={"X-Board-Key": "k1"})
+    assert r.status_code == 200 and r.json()["launch_incentive_usd"] == 600000
+    s = autonomy.state(kv)
+    assert s["launch_incentive_usd"] == 600000 and s["incentive_by"] == "owner" and s["enabled"] is False   # the switch is separate

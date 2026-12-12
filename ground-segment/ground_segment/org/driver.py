@@ -5,6 +5,9 @@ the team's own tested missions, in two stages:
   prep     buy propellant, refuel, upload and bind the vehicle survival program   (no launch)
   payload  build the insured power kit, bind ascent, launch, deploy, bind the payload program
 
+A third stage comes first when the fleet is empty:
+  vehicle  buy one Starter Lifter at the home pad (at most ORG_MAX_LAUNCHERS, counted when ordered, never on stale data)
+
 Safety rules (all enforced here, in code):
   * Nothing is created unless the autonomy switch is ON, not halted, and autonomy.can_spend() says the cost
     keeps cash above the reserve and inside the autonomy budget.
@@ -152,12 +155,15 @@ class LaunchDriver:
         if not decision:
             return self._save(st, status="idle", detail="no approved payload-launch decision")
         cash = facts.get("cash")
-        plan = launch_ops.plan((view("vp_launch", facts).get("assemblies") or []), cash)
+        bought = list(st.get("launchers") or [])
+        plan = launch_ops.plan((view("vp_launch", facts).get("assemblies") or []), cash, launchers_bought=len(bought))
+        if plan["ok"] and plan["stage"] == "vehicle" and not (facts.get("data") or {}).get("fresh"):
+            plan = {**plan, "ok": False, "reason": "the stream is not fresh: a launcher is never bought on old data"}
         did = decision["decision_id"]
         if not plan["ok"]:
             self._queue(did, "waiting", f"approved, not ready to fly: {plan['reason']}", tick)
             return self._save(st, status="idle", detail=f"not ready: {plan['reason']}")
-        want = f"{plan['stage']} on {plan['assembly_id']} (${plan['cost_usd']:,.0f})"
+        want = f"{plan['stage']} on {plan['assembly_id'] or 'a new launcher'} (${plan['cost_usd']:,.0f})"
         from . import strategist
 
         dest = next((a.get("destination_node") for s_ in plan["spec"]["steps"] for a in s_.get("actions", []) if a.get("destination_node")),
@@ -195,8 +201,11 @@ class LaunchDriver:
             autonomy.record_spend(self.kv, plan["cost_usd"], f"{plan['stage']} mission {plan['mission_id']}")
             self._note(st, tick, f"created {plan['stage']} mission {plan['mission_id']} for decision {decision['decision_id']}")
             self._queue(did, "sent", f"created {want} as mission {plan['mission_id']}", tick)
+            if plan["stage"] == "vehicle":   # counted when ordered, so a restart can never order a second one
+                bought = bought + [plan["mission_id"]]
             return self._save(st, status="sent", detail=f"created {want}", mission_id=plan["mission_id"], stage=plan["stage"],
-                              assembly_id=plan["assembly_id"], decision_id=decision["decision_id"], approved=[], refusals=0)
+                              assembly_id=plan["assembly_id"], decision_id=decision["decision_id"], approved=[], refusals=0,
+                              launchers=bought)
         refusals = int(st.get("refusals") or 0) + 1
         detail = f"ground segment refused {want}: {resp.status_code} {self._detail(resp)}"
         if refusals >= MAX_REFUSALS:

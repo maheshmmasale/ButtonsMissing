@@ -5,6 +5,7 @@ Flight programs are packaged under org/flight_sw/ (astrokit/flight_sw is not in 
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,23 @@ PAYLOAD_FDIR = "site_payload_leo.py"
 
 _DIR = Path(__file__).resolve().parent / "flight_sw"
 MIN_FUEL_T = 519.0
+MAX_LAUNCHERS = int(os.getenv("ORG_MAX_LAUNCHERS", "1"))   # launchers the org may buy on its own (hard cap, besides the cash guard)
+
+
+def launcher_label(n: int) -> str:
+    return f"bm-org-lifter-{n}"
+
+
+def launcher_spec(label: str) -> dict[str, Any]:
+    """Buy one Starter Lifter at the home pad.
+
+    The server's receipt reads "built '<label>' (asm-N) at <site> for $<cost>" (our receipts seq 2231, 5091, 5156):
+    it never names the blueprint, so the step is verified on the quoted label (#128).
+    """
+    a = {"kind": "build_assembly", "blueprint_id": k.LAUNCHER_BLUEPRINT, "node_id": HOME_SPACEPORT,
+         "use_local_fabrication": False, "label": label}
+    return {"name": "org-build-launcher",
+            "steps": [om._step("build", [a], ["built", f"'{label}'"], refusal_contains=[k.LAUNCHER_BLUEPRINT, label])]}
 
 
 def source(name: str) -> str:
@@ -63,20 +81,33 @@ def _check_programs() -> str:
     return ""
 
 
-def plan(assemblies: list[dict], cash: float | None = None) -> dict[str, Any]:
+def plan(assemblies: list[dict], cash: float | None = None, launchers_bought: int = 0,
+         max_launchers: int | None = None) -> dict[str, Any]:
+    """Next stage of a launch campaign: vehicle (buy a launcher) -> prep (fuel, bind FDIR) -> payload (kit, launch, deploy)."""
     bad = _check_programs()
     if bad:
         return _result(False, bad)
+    limit = MAX_LAUNCHERS if max_launchers is None else max_launchers
     asm = pick_vehicle(assemblies)
     if asm is None:
-        return _result(False, "no healthy idle vehicle at the home pad")
+        if any(a.get("node_id") == HOME_SPACEPORT for a in assemblies):
+            return _result(False, "a vehicle is at the home pad but is not healthy and idle: needs a human")
+        if launchers_bought >= limit:
+            return _result(False, f"no vehicle at the home pad and the launcher limit ({limit}) is used")
+        n = launchers_bought + 1
+        spec = launcher_spec(launcher_label(n))
+        problems = validate_spec(spec) + [p for s in spec["steps"] for a in s["actions"] for p in om.check_action_fields(a)]
+        if problems:
+            return _result(False, "; ".join(problems))
+        return _result(True, "no vehicle at the home pad: buy a launcher", "vehicle", "", f"org-launcher-{n}", spec,
+                       float(k.LAUNCHER_COST_USD))
     aid = asm["assembly_id"]
     slug = _slug(aid)
     try:
         if fuelled(asm):
             spec = om.payload_mission(assembly_id=aid, ascent_source=source(ASCENT_PAYLOAD),
                                       payload_fdir_source=source(PAYLOAD_FDIR))
-            cost = round(k.POWER_KIT_COST_USD * (1 + k.INSURANCE_PREMIUM), 2)
+            cost = round(k.POWER_KIT2_COST_USD * (1 + k.INSURANCE_PREMIUM), 2)
             return _result(True, "vehicle fuelled: payload launch", "payload", aid, f"org-payload-{slug}", spec, cost)
         if float(asm.get("fuel_t") or 0) > 0:
             return _result(False, "vehicle partly fuelled: needs a human", "", aid)
@@ -90,12 +121,14 @@ def plan(assemblies: list[dict], cash: float | None = None) -> dict[str, Any]:
         for s in full["steps"]:
             if s["name"] == "upload_ascent":
                 break
+            if s["name"] == "upload_fdir":
+                continue   # uploaded once already (receipt seq 2841) and bound by name on later vehicles (seq 5100): bind only
             steps.append(s)
         spec = {"name": "orbit-prep", "assembly_id": aid, "steps": steps}
         problems = validate_spec(spec)
         if problems:
             return _result(False, "; ".join(problems), "", aid)
-        return _result(True, "vehicle empty: fuel and bind FDIR", "prep", aid, f"org-prep-{slug}", spec,
+        return _result(True, "vehicle empty: fuel and bind the survival program", "prep", aid, f"org-prep-{slug}", spec,
                        float(k.FUEL_LOAD_USD))
     except (MissionRefused, ValueError) as exc:
         return _result(False, str(exc), "", aid)

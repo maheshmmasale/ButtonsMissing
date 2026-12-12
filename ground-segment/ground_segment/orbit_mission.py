@@ -244,6 +244,9 @@ def first_orbit_mission(
 
 # ----------------------------------------------------------------------------- payload mission (#107, option A)
 PAYLOAD_MISSION_NAME = "orbit-payload"
+# Suffix on the program names this mission uploads. The same sources were uploaded once already (receipts seq 4568,
+# 4574); what the server does with a second upload under an existing name is not documented, so upload under a new one.
+PROGRAM_REV = "-r2"
 VEHICLE_FDIR_FOR_PAYLOAD = "ad14d67d30fd"   # must already be bound to the launcher (steps 1-6 done live)
 
 
@@ -257,12 +260,12 @@ class PowerKit:
     480 kW generation vs 17.5 kW draw, 63 kW heat vs 186 kW reject. mass_t is the qualified ascent ceiling.
     """
 
-    blueprint_name: str = "bm-power-leo-2"
+    blueprint_name: str = "bm-power-leo-2b"   # fresh names for every new flight: -2 / kit-2 / power-2 flew at tick 4367
     frame: str = "frame_orbital"
     modules: tuple[str, ...] = ("solar_array", "solar_array", "solar_array", "solar_array",
                                 "power_beamer", "power_beamer", "radiator")
-    label: str = "bm-power-kit-2"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
-    deploy_label: str = "bm-power-2"
+    label: str = "bm-power-kit-3"          # stored and accepted as kit_id (/docs/actions build_assembly packed)
+    deploy_label: str = "bm-power-3"
     mass_t: float = 11.6
     duty_cycle: float = 1.0
     beam_target: str = ""                  # optional power_beam_target_node (the docs don't require it)
@@ -291,7 +294,7 @@ def payload_mission(
         raise MissionRefused(f"payload FDIR sha12 {pay} is not in QUALIFIED_PAYLOAD_FDIR")
     if not CORRIDOR[0] <= azimuth_deg <= CORRIDOR[1]:
         raise MissionRefused(f"azimuth {azimuth_deg} outside corridor {CORRIDOR}")
-    asc_name, pay_name = f"bm-ascent-{asc}", f"bm-payload-{pay}"
+    asc_name, pay_name = f"bm-ascent-{asc}{PROGRAM_REV}", f"bm-payload-{pay}{PROGRAM_REV}"
     policy = {"kind": "set_policy", "assembly_id": "{DEPLOYED}", "enabled": True, "duty_cycle": kit.duty_cycle}
     if kit.beam_target:
         policy["power_beam_target_node"] = kit.beam_target
@@ -315,7 +318,10 @@ def payload_mission(
               ["uploaded", f"'{pay_name}'"], **ok),
         {**launch_step([launch], assembly_id), "receipt": {"contains": ["ORBIT ACHIEVED (flt-"]},
          "require_weather": weather.directive(), "preapprove": ["kit_deploy", "bind_payload_fdir"], **ok},
-        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}], [kit.label],
+        # Real receipt, seq 5125: "deployed kit kit-42445 as 'bm-power-2' (asm-42455) at leo_freeflyer". It names the kit id
+        # and the deploy label, never the kit label, so the step is verified on the deploy label (#128).
+        _step("kit_deploy", [{"kind": "deploy_kit", "kit_id": kit.label, "label": kit.deploy_label}],
+              ["deployed kit", f"'{kit.deploy_label}'"],
               capture={"var": "DEPLOYED", "prefix": "asm", "new_assembly": True}, receipt_timeout_ticks=240,
               fail_hint=("the kit may need unloading to node inventory first: deploy_kit unpacks a stowed kit at its "
                          "current node, and whether a kit carried by the lifter counts is unverified; read the receipt "
@@ -374,7 +380,7 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
     asc = sha12(up.get("source", ""))
     if asc not in QUALIFIED_ASCENT or abs(QUALIFIED_ASCENT[asc] - 11.6) > 1e-9:
         problems.append(f"ascent source sha12 {asc} is not HITL-qualified for the 11.6 t kit")
-    if up.get("name") != f"bm-ascent-{asc}":
+    if up.get("name") != f"bm-ascent-{asc}{PROGRAM_REV}":
         problems.append("ascent program name must carry its sha12")
     pay_src = by["upload_payload_fdir"]["actions"][0].get("source", "")
     if sha12(pay_src) not in QUALIFIED_PAYLOAD_FDIR:
