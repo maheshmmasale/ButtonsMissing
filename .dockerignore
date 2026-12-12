@@ -1,0 +1,27 @@
+# Root build context (docker build -f ground-segment/Dockerfile .).
+# Honoured by every builder, unlike ground-segment/Dockerfile.dockerignore (BuildKit only).
+.git
+.github
+.devcontainer
+**/.env
+**/.env.*
+!**/.env.example
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite*
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/data
+**/tests
+docs
+economy-ryan
+scripts
+*.md
+**/*.png
+**/*.jpg
+**/*.jpeg
+**/*.pdf

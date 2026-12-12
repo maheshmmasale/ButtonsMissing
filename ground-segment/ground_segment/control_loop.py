@@ -133,6 +133,11 @@ class ControlLoop:
                         idempotency_key=idem_key,
                         error=str(exc),
                     )
+            except ValueError as exc:
+                # Failed local preflight (bad key/batch): retrying can never succeed.
+                self.store.mark_directive_failed(idem_key, str(exc))
+                self.runtime.last_error = str(exc)
+                log_event("control_loop", "directive_preflight_rejected", level="error", idempotency_key=idem_key, error=str(exc))
             except Exception as exc:
                 self.runtime.last_error = str(exc)
                 log_event(

@@ -217,6 +217,15 @@ def _build_app_layer(project_root: pathlib.Path) -> tuple[bytes, str, str]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, target)
 
+        # Shared stdlib wire rules: astrokit/astrokit -> /app/astrokit
+        src_ak = project_root.parent / "astrokit" / "astrokit"
+        for item in sorted(src_ak.rglob("*")):
+            if "__pycache__" in item.parts or item.suffix in (".pyc", ".pyo") or item.is_dir():
+                continue
+            target = rootfs / "app" / "astrokit" / item.relative_to(src_ak)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
         (rootfs / "data").mkdir(parents=True, exist_ok=True)
 
         tar_buf = io.BytesIO()

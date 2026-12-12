@@ -23,12 +23,12 @@ CLI (repo root):  python3 -m ground_segment.daemon [--dry-run] [--example]
 """
 import argparse
 import dataclasses
-import hashlib
 import json
 import logging
-import re
 import sys
 import time
+
+from astrokit import wire
 
 from .config import Config
 from .http_api import ApiError, PreflightError, SpaceRaceAPI, find_spaceport
@@ -37,19 +37,7 @@ from .store import Store
 log = logging.getLogger("ground_segment.daemon")
 
 ACTIVE = ("queued", "confirmed")
-_KEY_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def idempotency_key(mission_id, step_name, target_tick, max_len=64):
-    """Deterministic idempotency_key from (mission_id, step_name,
-    target_tick) (hybrid-swarm cookbook). Readable when short; long keys
-    keep a readable prefix plus a sha256 suffix so they stay unique."""
-    raw = "%s.%s.t%d" % (mission_id, step_name, int(target_tick))
-    key = _KEY_SAFE.sub("-", raw)
-    if len(key) > max_len or key != raw:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-        key = key[:max(1, max_len - 17)] + "-" + digest
-    return key
+idempotency_key = wire.idempotency_key   # shared rule, see astrokit.wire
 
 
 @dataclasses.dataclass
