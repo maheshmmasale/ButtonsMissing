@@ -35,6 +35,8 @@ class Config:
     ticks_to_revenue: int = 5         # GUESS
     deadline_hour: int = 15           # 3:00 PM local: judging
     software_bound: bool = False      # MANUAL override once the flight team confirms
+    site_bound: bool = False          # MANUAL override: orbit survival (step_site) program bound to this rocket
+    site_qualified: bool = False      # MANUAL only: survival program passed the autonomy stand (issue 45)
     fuel_cost: float | None = None    # CATALOG when None: shortfall priced at home-hub prices
 
 
@@ -96,6 +98,10 @@ def decide(g: dict, cfg: Config, now: float | None = None) -> dict:
          f"fuel loaded >= {fuel_needed:.0f} t total (have {'unknown' if fuel_t is None else f'{fuel_t:.1f} t'}; need 415 LOX / 91 LCH4 / 16 LH2)")
     bound = cfg.software_bound or bool(need("software_bound"))
     gate(hard, bound, "ascent flight software bound" + (" (MANUAL flag)" if cfg.software_bound else ""))
+    # The first lifter reached orbit and was lost 84 ticks later with no survival program bound before launch.
+    gate(hard, cfg.site_bound or bool(need("site_autonomy_bound")),
+         "orbit survival program (step_site) bound to the rocket BEFORE launch" + (" (MANUAL flag)" if cfg.site_bound else ""))
+    gate(hard, cfg.site_qualified, "survival program passed the autonomy stand, confirmed by flight team with --site-qualified (issue 45)")
     lo, hi = need("min_azimuth_deg"), need("max_azimuth_deg")
     gate(hard, lo is not None and hi is not None and lo <= cfg.azimuth <= hi,
          f"planned azimuth {cfg.azimuth:.0f} deg inside corridor {lo}..{hi} deg")
@@ -192,10 +198,12 @@ def main(argv=None):
     ap.add_argument("--value-success", type=float, default=None)
     ap.add_argument("--fuel-cost", type=float, default=None)
     ap.add_argument("--software-bound", action="store_true", help="flight team confirmed the ascent program is bound")
+    ap.add_argument("--site-bound", action="store_true", help="flight team confirmed the orbit survival program is bound")
+    ap.add_argument("--site-qualified", action="store_true", help="flight team confirmed it passed the autonomy stand")
     ap.add_argument("--watch", action="store_true")
     a = ap.parse_args(argv)
     cfg = Config(p=a.p, cost=a.cost, floor=a.floor, azimuth=a.azimuth, rev_per_tick=a.rev, value_success=a.value_success,
-                 fuel_cost=a.fuel_cost, software_bound=a.software_bound)
+                 fuel_cost=a.fuel_cost, software_bound=a.software_bound, site_bound=a.site_bound, site_qualified=a.site_qualified)
     if not a.watch:
         g = li.gather()
         print(render(decide(g, cfg), g, cfg))

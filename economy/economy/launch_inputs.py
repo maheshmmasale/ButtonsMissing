@@ -127,12 +127,23 @@ def gather(now: float | None = None) -> dict:
     # --- flight software and qualification: only visible as action receipts
     rc = (e_receipts or []) + receipts
     rsrc = "action_receipt (edward + recorder)" if e_receipts else "recorder:stream.jsonl action_receipt"
-    def last_ok(pattern):
-        hits = [r for r in rc if r.get("ok") and re.search(pattern, r.get("summary") or "", re.I)]
+    # A bind only counts for the rocket that is here now: it must name it and be newer than the last tick the
+    # rocket was absent (the first lifter was lost at tick 1766; its old binds must not clear a replacement).
+    since = 0
+    for r in pulses:
+        if not any(a.get("assembly_id") == ROCKET for a in r["packet"]["data"].get("assemblies", [])):
+            since = r["packet"]["tick"]
+    def last_ok(pattern, this_rocket=False):
+        hits = [r for r in rc if r.get("ok") and re.search(pattern, r.get("summary") or "", re.I)
+                and (not this_rocket or (rocket and ROCKET in r["summary"] and (r.get("tick") or 0) > since))]
         return max(hits, key=lambda r: r.get("tick") or 0) if hits else None
-    for key, pat in (("software_uploaded", r"upload"), ("software_bound", r"\bbind|\bbound")):
-        hit = last_ok(pat)
-        out[key] = Inp(True, rsrc, None, hit["summary"][:90]) if hit else MISSING("no matching receipt recorded; confirm with flight team")
+    # wording seen live: "bound Ascent GNC '..' to <id>" and "bound Edge Site Autonomy '..' to <id>"
+    for key, pat, mine in (("software_uploaded", r"uploaded Ascent", False), ("software_bound", r"bound Ascent", True),
+                           ("site_autonomy_bound", r"bound .*Site Autonomy", True)):
+        hit = last_ok(pat, mine)
+        out[key] = Inp(True, rsrc, None, hit["summary"][:90]) if hit else MISSING(
+            f"no matching receipt for the rocket on the pad{f' since tick {since}' if mine and since else ''}; confirm with flight team")
+    out["site_autonomy_qualified"] = MISSING("autonomy-stand results are HTTP replies to whoever ran them, not in the stream; ask flight team")
     out["qualification_runs_passed"] = MISSING("test-stand results are HTTP replies to whoever ran them, not in the stream; ask flight team")
     out["receipts"] = Inp(rc, rsrc, None)
     return out
