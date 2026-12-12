@@ -1,14 +1,21 @@
 """One-shot catalog publication, then a single announcement after listing verification."""
 
 import os
+import re
 
 import httpx
 
 from .intel import PRICE, TOPICS
-from .sales import read
+from .sales import DECLINE, read
+
+PITCH = {
+    "company": "Tracking rivals? Get one team’s rank, value and completed contract history",
+    "sectors": "Comparing markets? Get sector price, supply and demand history",
+    "asks": "Pricing services? Track lowest asks, seller IDs and listing counts for one category",
+}
 
 
-def promote(gate, market, catalog, url, live=False):
+def promote(gate, market, catalog, url, live=False, *, recipient=None, topic=None):
     status = read(gate, "/status")
     seller = status["company_id"]
     tick = status["last_tick"]
@@ -34,6 +41,8 @@ def promote(gate, market, catalog, url, live=False):
         return "paused: review contracts or stale data"
     own = [x for x in book["listings"] if x["company_id"] == seller]
     ads = [x for x in own if url in x["description"]]
+    if recipient is not None and not ads:
+        return "paused: no live listing"
     if not ads:
         if len(own) >= 24:
             return "paused: listing limit"
@@ -61,6 +70,45 @@ def promote(gate, market, catalog, url, live=False):
             "body": f"Where is demand growing? ${PRICE} per report for sector prices and saturation, one team's rank and value history, or lowest asks by service. {url} DM {seller} topic market_intel for manual purchase. {ad['id']}",
         }
     key = f"bm-market-intel-{action['kind']}-v1"
+    if recipient is not None:
+        if (
+            recipient == seller
+            or not re.fullmatch(r"co-\d+", recipient)
+            or topic not in PITCH
+        ):
+            return "paused: invalid target"
+        board = read(market, "/v1/leaderboard")
+        feed = read(market, "/v1/company/events")
+        history = read(gate, "/directives?limit=500")["directives"]
+        key = f"bm-market-intel-dm-{recipient}"
+        if (
+            len(history) >= 500
+            or any(abs(tick - x["tick"]) > 3 for x in (board, feed))
+            or not any(
+                x["score"]["company_id"] == recipient for x in board["leaderboard"]
+            )
+            or any(
+                m["sender_id"] == recipient
+                and (m["recipient_id"] == seller or DECLINE.search(m["body"]))
+                for m in feed["comms"]
+            )
+            or any(
+                d["idempotency_key"] == key
+                or any(
+                    a.get("recipient_id") == recipient
+                    and a.get("topic") in ("market_intel", "intel_review")
+                    for a in d.get("actions", [])
+                )
+                for d in history
+            )
+        ):
+            return "paused: stale, excluded or already contacted"
+        action = {
+            "kind": "send_comms",
+            "recipient_id": recipient,
+            "topic": "market_intel",
+            "body": f"{PITCH[topic]} for ${PRICE}/query. {url} Reply market_intel with {topic} for manual review. Please wait before paying.",
+        }
     if not live:
         return str(action)
     response = gate.post(
@@ -90,5 +138,7 @@ if __name__ == "__main__":
                 httpx.get(url + "/").raise_for_status().json(),
                 url,
                 env.get("SALES_LIVE") == "1",
+                recipient=env.get("INTEL_RECIPIENT"),
+                topic=env.get("INTEL_TOPIC"),
             )
         )

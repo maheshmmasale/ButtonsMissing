@@ -160,7 +160,7 @@ def test_promote(example):
     for data in catalog["topics"].values():
         data["samples"] = 3
     url = "https://example.org"
-    state = {
+    state: dict = {
         "/status": {
             "last_tick": 100,
             "healthy": True,
@@ -195,6 +195,39 @@ def test_promote(example):
         )
         promote(client, client, catalog, url, True)
         assert actions[1]["kind"] == "send_comms" and "$25" in actions[1]["body"]
+        state["/v1/leaderboard"] = {
+            "tick": 100,
+            "leaderboard": [{"score": {"company_id": "co-2"}}],
+        }
+        state["/v1/company/events"] = {"tick": 100, "comms": []}
+        state["/directives"] = {"directives": []}
+
+        def dm():
+            return promote(
+                client, client, catalog, url, True, recipient="co-2", topic="asks"
+            )
+
+        dm()
+        assert (
+            actions[-1]["recipient_id"] == "co-2"
+            and "$25" in actions[-1]["body"]
+            and actions[-1]["kind"] == "send_comms"
+        )
+        state["/v1/company/events"]["comms"] = [
+            {"sender_id": "co-2", "recipient_id": None, "body": "no thanks"}
+        ]
+        assert dm().startswith("paused")
+        state["/v1/company/events"]["comms"] = []
+        state["/directives"]["directives"] = [
+            {"idempotency_key": "bm-market-intel-dm-co-2"}
+        ]
+        assert dm().startswith("paused")
+        state["/directives"]["directives"] = []
+        state["/v1/p2p/contracts"]["contracts"] = [{}]
+        assert dm().startswith("paused")
+        state["/v1/p2p/listings"]["listings"] = []
+        state["/v1/p2p/contracts"]["contracts"] = []
+        assert dm().startswith("paused")
         state["/v1/p2p/contracts"]["contracts"] = [{}]
         assert promote(client, client, catalog, url, True).startswith("paused")
-        assert len(actions) == 2
+        assert len(actions) == 3

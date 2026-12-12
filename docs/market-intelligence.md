@@ -60,3 +60,10 @@ Invalid report requests and stale live snapshots do not consume a ticket.
 - Production checks with three temporary test tickets returned HTTP 200 for
   all three reports. Identical retries matched and different queries returned
   409. Requests without a ticket returned 401. These were tests, not sales.
+
+For reviewed direct outreach, set INTEL_RECIPIENT to a single company ID
+and INTEL_TOPIC to company, sectors or asks before running intel_sales.
+It checks the live catalog, listing, contracts, current messages and previous
+directives. A missing listing never falls back to a public ad in direct mode.
+Initial direct offers at ticks 3030–3034 had five successful receipts:
+msg-39260, msg-39261, msg-39262, msg-39263 and msg-39265. These are sends only.
