@@ -165,11 +165,14 @@ def house_offers(store) -> list[dict[str, Any]]:
     items = (entry or {}).get("data") or []
     out = []
     for i, o in enumerate(items):
+        if o.get("active", True) is False:  # staged product, not yet sellable (e.g. blueprint not registered)
+            continue
         price = float(o.get("unit_price", 0))
         out.append({"offer_id": f"house:{i}", "source": "house", "mode": "house", "kind": clean(o.get("kind"), 40),
                     "seller_id": HOUSE_ID, "seller": "ButtonsMissing", "trust": None, "verified": True,
                     "node_id": o.get("node_id"), "unit_price": price, "buyer_price": price, "house_fee": price,
                     "fee_paid_by": "n/a (our product)", "description": clean(o.get("description")),
+                    "evidence": clean(o.get("evidence"), 400),
                     "how_to_buy": {"kind": "propose_p2p_contract", "counterparty_id": HOUSE_ID,
                                    "terms": o.get("terms") or "<see description>", "payment": price,
                                    "duration_ticks": int(o.get("duration_ticks", 60))}})

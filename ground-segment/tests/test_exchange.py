@@ -131,3 +131,14 @@ def test_routes_public_read_and_internal_writes(store, tmp_path: Path):
                                                  "quantity": 0, "seller_unit_price": 1}).status_code == 400
     assert client.post("/exchange/house", json=[]).status_code == 401  # internal key required
     assert client.post("/exchange/verify", json=["co-good"], headers={"X-Internal-Key": "k"}).json()["verified"] == 1
+
+
+def test_seed_house_offers_file_active_flag_and_evidence(store):
+    import json as _json
+    seed = _json.loads((Path(__file__).resolve().parents[1] / "deploy" / "exchange_house_offers.json").read_text())
+    store.set_cache("exchange_house_offers", seed)
+    house = [o for o in build_exchange(store, 2100)["offers"] if o["mode"] == "house"]
+    assert len(house) == 1  # base-in-a-box is staged (active: false) until its blueprint exists
+    lic = house[0]
+    assert lic["how_to_buy"]["terms"] == {"kind": "software_license", "program_id": "edge-38545"}
+    assert lic["how_to_buy"]["payment"] == 25000.0 and "4/4 survived" in lic["evidence"]
