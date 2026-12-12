@@ -230,7 +230,7 @@ class State:
                          "cash_change": None if cash is None else cash - BASELINE,
                          "nev_change": None if last_w.get("nev") is None else last_w["nev"] - BASELINE,
                          "nev_age_s": None if not last_w else time.time() - last_w["recv_ts"],
-                         "rank": (self.board or {}).get("row", {}) and self.board["row"].get("rank"), "teams": (self.board or {}).get("teams"),
+                         "rank": ((self.board or {}).get("row") or {}).get("rank"), "teams": (self.board or {}).get("teams"),
                          "dsn_cost": ((self.board or {}).get("row") or {}).get("score", {}).get("dsn_downlink_cost")},
             "series": {"cash": [[p["tick"], p["cash"]] for p in self.pulses[::step]],
                        "debt": [[p["tick"], p["debt"]] for p in self.pulses[::step]],
@@ -246,11 +246,11 @@ class State:
         }
 
 
-PAGE = r"""<!doctype html><meta charset="utf-8"><title>ButtonsMissing economy</title>
+PAGE = r"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ButtonsMissing economy</title>
 <style>
 body{font:14px system-ui,sans-serif;background:#11151a;color:#dde3ea;margin:16px}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:#8b98a8;margin:0 0 8px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:12px}
 .card{background:#1a2028;border:1px solid #2a323d;border-radius:8px;padding:12px;overflow:auto;max-height:420px}
 .wide{grid-column:1/-1}.kpis{display:flex;gap:28px;flex-wrap:wrap}
 .kpi b{display:block;font-size:26px}.kpi span{color:#8b98a8}

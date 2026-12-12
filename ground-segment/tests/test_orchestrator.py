@@ -665,3 +665,26 @@ def test_human_approved_spend_counts_against_its_envelope(world, monkeypatch):
     c.headers.update({"X-Swarm-Write-Key": "test-only", "X-Approver": "ops"})
     assert c.post("/swarm/approve/" + candidate().mid).status_code == 200
     assert econ_spent_any(world) == {"launch": 60}
+
+
+@pytest.mark.parametrize("human", [True, False])
+def test_reserve_changed_after_selection(world, monkeypatch, human):
+    from ground_segment.approvals import approve
+
+    w = worker(world)
+    mid = candidate().mid
+    if human:
+        monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
+        assert step(w)["result"] == "proposed"
+        monkeypatch.setenv("SWARM_RESERVE_USD", "50")
+        with pytest.raises(ValueError, match="Budget"):
+            approve(w.engine, mid, "ops")
+    else:
+        async def change_reserve(*args):
+            monkeypatch.setenv("SWARM_RESERVE_USD", "50")
+            return Decision(choice="p1", reason="margin")
+
+        w.model.choose.side_effect = change_reserve
+        assert step(w)["result"] == "held"
+    assert not world.get_cache("approval:" + mid)
+    assert not w.engine.list_missions()

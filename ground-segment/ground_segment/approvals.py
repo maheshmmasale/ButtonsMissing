@@ -7,7 +7,7 @@ import os
 from fastapi import Depends, Header, HTTPException
 
 from .audit import AuditLog
-from .gate import econ_ok, econ_record, fresh_pulse, stopped
+from .gate import econ_ok, econ_record, endgame_ok, fresh_pulse, stopped
 from .policy import allowed, pause
 from .resources import actions, conflicts
 
@@ -48,12 +48,15 @@ def approve(engine, mid, actor):
             r["id"] for r in rfp["facts"]
         }:
             raise ValueError("Bid snapshot changed")
+    charges = econ_ok(db, pulse, p)
+    if charges is None or not endgame_ok(pulse, p):
+        raise ValueError("Budget or match timing changed")
     approval = dict(p.model_dump(), approved_by=actor)
     AuditLog(db).append(
         "swarm", "approval", {"mid": mid, "actor": actor, "tick": pulse["tick"]}
     )
     db.set_cache("approval:" + mid, approval)
-    econ_record(db, p, econ_ok(db, pulse, p))  # a human-approved spend counts against its envelope too
+    econ_record(db, p, charges)  # a human-approved spend counts against its envelope too
     engine.create_mission(mid, p.spec)
     db.set_cache(key, {"status": "APPROVED", "actor": actor})
     return {"mission_id": mid, "status": "APPROVED"}

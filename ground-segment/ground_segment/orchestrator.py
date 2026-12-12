@@ -435,6 +435,8 @@ class Orchestrator:
                 or db.get_cursor()["stream_epoch"] != epoch
                 or not allowed(selected.spec)
                 or not selected.eligible(fresh, events, epoch)
+                or not endgame_ok(fresh, selected)
+                or (charges := econ_ok(db, fresh, selected)) is None
                 or conflicts(db, selected.spec)
                 or self.engine.get_mission(selected.mid)
             ):
@@ -457,7 +459,7 @@ class Orchestrator:
                 result = "proposed"
             else:
                 db.set_cache("approval:" + selected.mid, selected.model_dump())
-                econ_record(db, selected, econ_ok(db, fresh, selected))
+                econ_record(db, selected, charges)
                 self.engine.create_mission(selected.mid, selected.spec)
                 result = "enqueued"
         record = {
