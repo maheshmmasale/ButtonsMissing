@@ -67,3 +67,18 @@ campaign (the message body is in the feed). No contracts at tick 2371.
 
 Revision sales-agent--0000001 sent the focused survival offer at tick 2685.
 Both receipt and public feed confirmed msg-38849 for lst-38609 ($25,000).
+
+### Reviewed direct outreach
+
+For a single selected company, set SALES_PROSPECT to its company ID in a
+one-off run. Preview first with SALES_LIVE=0. This mode exits after one cycle
+and never falls back to public posting. Keep SALES_PROSPECT unset on the
+continuous worker. An orbit milestone plus positive off-Earth asset value
+selects survival software. Teams without an orbit milestone see the ascent
+offer. These signals are heuristics. Check fit, existing messages and capacity
+before sending. A sales inquiry does not reserve inventory or accept a deal.
+
+The first six sends had successful receipts and matching recipient IDs in
+company events at ticks 2782–2792. Survival messages were msg-38993,
+msg-39001, msg-39009 and msg-39012. Ascent messages were msg-38997 and
+msg-39002. The ascent listing had capacity one. No sale was recorded.

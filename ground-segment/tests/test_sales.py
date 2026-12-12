@@ -189,3 +189,55 @@ def test_no_claim_for_other_program(products):
     data["/v1/p2p/listings"]["listings"][1]["description"] = "edge-4"
     run(survival=("lst-2", "edge-4"))
     assert not posts
+
+
+@pytest.mark.parametrize(
+    "orbit,topic", [(True, "survival_license"), (False, "ascent_license")]
+)
+def test_reviewed_lead(products, orbit, topic):
+    data, posts, run = products
+    data["/v1/leaderboard"]["leaderboard"][1]["score"].update(
+        earth_orbit_achieved=orbit, physical_off_earth_assets_value=50000
+    )
+    opts = {"prospect": "co-4", "survival": ("lst-2", "edge-38545")}
+    run(False, **opts)
+    assert not posts
+    run(**opts)
+    run(**opts)
+    assert (
+        len(posts) == 1
+        and posts[0]["recipient_id"] == "co-4"
+        and posts[0]["topic"] == topic
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["self", "unknown", "stale", "no product", "opt out", "previous", "contract"],
+)
+def test_direct_never_defaults_to_public(products, reason):
+    data, posts, run = products
+    board = data["/v1/leaderboard"]
+    board["leaderboard"][1]["score"].update(
+        earth_orbit_achieved=True, physical_off_earth_assets_value=40000
+    )
+    if reason == "stale":
+        board["tick"] = 0
+    if reason == "opt out":
+        data["/v1/company/events"]["comms"][0].update(
+            sender_id="co-4", body="no messages"
+        )
+    if reason == "previous":
+        data["/directives"]["directives"].append(
+            {
+                "idempotency_key": "team",
+                "actions": [{"kind": "send_comms", "recipient_id": "co-4"}],
+            }
+        )
+    if reason == "contract":
+        data["/v1/p2p/contracts"]["contracts"] = [{}]
+    run(
+        prospect={"self": "co-1", "unknown": "co-999"}.get(reason, "co-4"),
+        survival=None if reason == "no product" else ("lst-2", "edge-38545"),
+    )
+    assert not posts
