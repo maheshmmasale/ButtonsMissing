@@ -14,6 +14,7 @@ from .control_loop import ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState
 from .missions import MissionEngine
+from .ranks import Leaderboard, board_json, build_ranks, default_ranks_db, render_ranks_html
 from .status import StatusTracker, build_snapshot, render_html
 
 
@@ -38,6 +39,7 @@ def create_app(
     store: GroundStore,
     ingestor_state: IngestorRuntimeState,
     control_state: ControlLoopRuntimeState,
+    leaderboard: Leaderboard | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Space Race Ground Segment",
@@ -54,6 +56,17 @@ def create_app(
         return {"ok": True, "storage_backend": store.backend_name}
 
     tracker = StatusTracker()
+    if leaderboard is None:
+        leaderboard = Leaderboard(settings.spacerace_api_url, default_ranks_db(settings.db_path) if settings.db_path else "")
+
+    @app.get("/ranks", response_model=None)
+    def ranks(format: str = Query(default="")) -> Any:
+        """Leaderboard page from the public $0 GET /v1/leaderboard (throttled, no token)."""
+        leaderboard.refresh()
+        snap = build_ranks(leaderboard, store.get_cursor()["company_id"])
+        if format == "json":
+            return HTMLResponse(board_json(snap), media_type="application/json")
+        return HTMLResponse(render_ranks_html(snap), headers={"Cache-Control": "no-store"})
 
     @app.get("/status", response_model=None)
     def status(request: Request, format: str = Query(default=""), view: str = Query(default="floor")) -> Any:
