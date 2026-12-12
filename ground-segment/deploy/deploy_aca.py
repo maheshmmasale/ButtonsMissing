@@ -22,6 +22,8 @@ def main() -> int:
     action = sys.argv[1] if len(sys.argv) > 1 else "deploy"
     tag = sys.argv[2] if len(sys.argv) > 2 else "v1"
 
+    run_az(["config", "set", "extension.use_dynamic_install=yes_without_prompt"])
+
     env = load_env(ENV_PATH)
     rg = os.getenv("AZURE_RESOURCE_GROUP", "hack-rg")
     acr_name = env["ACR_NAME"]
