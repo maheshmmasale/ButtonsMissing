@@ -127,6 +127,9 @@ def page(data):
 def observer_app(store, key):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     history_route(app, store, key)
+    from .approvals import routes
+
+    routes(app, store)
 
     @app.get("/status")
     def status():

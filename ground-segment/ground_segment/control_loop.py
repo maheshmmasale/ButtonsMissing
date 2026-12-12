@@ -36,6 +36,7 @@ class ControlLoop:
         missions: MissionEngine | None = None,
     ) -> None:
         self.swarm_live = False
+        self.writer = None
         self.settings = settings
         self.store = store
         self.client = client
@@ -93,6 +94,8 @@ class ControlLoop:
         return True, "conditions_met"
 
     async def step_once(self) -> int:
+        if self.writer and not self.writer.valid():
+            return 0
         self.runtime.iterations += 1
         try:
             self.missions.step_all()  # verified packets -> enqueue the next directive
@@ -121,6 +124,17 @@ class ControlLoop:
                 continue
 
             try:
+                if self.writer and not self.writer.valid():
+                    break
+                if self.writer and not directive["mission_id"].startswith("swarm-") and any(
+                    a.get("kind")=="launch_transit" for a in directive["actions"]
+                ):
+                    ids = (directive["idempotency_key"], directive["mission_id"])
+                    proofs = [(self.store.get_cache("manual_approval:"+i) or {}).get("data",{}) for i in ids]
+                    if not any(proof.get("actor") and proof.get("epoch")==self.store.get_cursor()["stream_epoch"]
+                               and any(step.get("actions")==directive["actions"] for step in proof["steps"]) for proof in proofs):
+                        held += 1
+                        continue
                 if not allow_dispatch(self.store, directive):
                     held += 1
                     continue

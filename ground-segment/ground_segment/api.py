@@ -68,6 +68,10 @@ def create_app(
     from .swarm_status import history_route
     from .swarm_status import snapshot as swarm_snapshot
     history_route(app,store,settings.internal_api_key)
+    def writer_status():
+        writer = getattr(app.state,"writer",None)
+        return writer.status() if writer else {"holder":False,"writer_id":None}
+
     tracker = StatusTracker()
     if launch_log is None:
         launch_log = LaunchLog(
@@ -195,6 +199,7 @@ def create_app(
 
         return {
             "healthy": healthy,
+            "writer": writer_status(),
             "mode": ingestor_state.mode,
             "storage_backend": store.backend_name,
             "ws_connected": ingestor_state.ws_connected,
@@ -296,8 +301,23 @@ def create_app(
         rows = store.list_directives(status=status_filter, limit=limit)
         return {"count": len(rows), "directives": rows}
 
+    def manual_review(request, steps, identifier):
+        if identifier.startswith("swarm-"):
+            raise HTTPException(403,"Reserved swarm ID")
+        if not any(a.get("kind")=="launch_transit" for step in steps for a in step.get("actions",[])):
+            return
+        from .approvals import write_key
+        from .audit import AuditLog
+        write_key(request.headers.get("X-Swarm-Write-Key",""))
+        actor=request.headers.get("X-Approver","").strip()
+        if not actor:
+            raise HTTPException(403,"Named launch approval required")
+        AuditLog(store).append("operator","approval",dict(actor=actor,identifier=identifier,steps=steps))
+        store.set_cache("manual_approval:"+identifier,dict(actor=actor,steps=steps,epoch=store.get_cursor()["stream_epoch"]))
+
     @app.post("/directives", dependencies=[Depends(verify_internal_key)])
-    def enqueue_directive(req: DirectiveCreateRequest) -> dict[str, Any]:
+    def enqueue_directive(req: DirectiveCreateRequest, request: Request) -> dict[str, Any]:
+        manual_review(request,[{"actions":req.actions}],req.idempotency_key)
         record = store.enqueue_directive(
             idempotency_key=req.idempotency_key,
             actions=req.actions,
@@ -312,8 +332,12 @@ def create_app(
 
     missions = MissionEngine(store)  # stateless view over the missions tables; the control loop advances them
 
+    from .approvals import routes
+    routes(app,store,missions)
+
     @app.post("/missions", dependencies=[Depends(verify_internal_key)])
-    def create_mission(req: MissionCreateRequest) -> dict[str, Any]:
+    def create_mission(req: MissionCreateRequest, request: Request) -> dict[str, Any]:
+        manual_review(request,req.spec.get("steps",[]),req.mission_id)
         try:
             return {"ok": True, "mission": missions.create_mission(req.mission_id, req.spec)}
         except ValueError as exc:

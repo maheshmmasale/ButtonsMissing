@@ -13,11 +13,14 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from .approvals import human_required
 from .budget import FIELDS, Budget
 from .gate import check_funds, fresh_pulse, stopped
 from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
+from .policy import allowed, errors, pause, unattended
+from .resources import conflicts
 
 MODEL = "claude-fable-5-2"
 MESSAGES = "https://api.anthropic.com/v1/messages"
@@ -136,13 +139,14 @@ class Claude:
         if type(size) is not int or size <= 0 or stopped(self.budget.store):
             raise ValueError("Invalid count or paused")
         # Allow headroom for provider-side accounting differences. Never retry ambiguous charges.
-        reserved = self.budget.reserve(size + max(128, size // 4), MAX_OUTPUT)
+        limit = MAX_OUTPUT // 2 if unattended() else MAX_OUTPUT
+        reserved = self.budget.reserve(size + max(128, size // 4), limit)
         result = await client.post(
             MESSAGES,
             headers=self.headers,
             json=dict(
                 payload,
-                max_tokens=MAX_OUTPUT,
+                max_tokens=limit,
                 output_config={
                     "effort": "low",
                     "format": {
@@ -235,20 +239,13 @@ def signals(rows):
 
 
 class Orchestrator:
-    def busy(self):
-        return bool(
-            self.store._fetchone(
-                "SELECT 1 FROM missions WHERE status IN ('RUNNING','BLOCKED') LIMIT 1"
-            )
-            or self.store.get_directive_counts().get("PENDING", 0)
-        )
-
     def __init__(self, engine, model, proposals, live=False, audit=None):
         self.engine, self.store, self.model = engine, engine.store, model
         # proposals: a static list, or a callable provider (store, epoch, pulse, events) -> list
         self.provider = proposals if callable(proposals) else None
         self.proposals = [] if self.provider else proposals
         self.audit = audit
+        self.writer = None
         self._lock = asyncio.Lock()
         self.live = live
         ids = [p.id for p in self.proposals]
@@ -256,7 +253,7 @@ class Orchestrator:
             raise ValueError("Expected up to 16 unique, non-WAIT proposals")
 
     async def step(self, client, now=None):
-        if self._lock.locked():
+        if self._lock.locked() or (self.writer and not self.writer.valid()):
             return
         async with self._lock:
             return await self._decide(client, now)
@@ -268,7 +265,13 @@ class Orchestrator:
             return
         cursor = db.get_cursor()
         epoch = cursor["stream_epoch"]
+        if isinstance(self.model, Claude):
+            self.model.budget.alert()
+            if stopped(db):
+                return
         pulse = fresh_pulse(db, epoch)
+        if not pulse and cursor["last_seq"] and not fresh_pulse(db, epoch, 60):
+            pause(db, "stale_telemetry")
         if not pulse or pulse.get("command_queue_len", 0):
             return
         state = (db.get_cache("swarm_cursor") or {"data": {}})["data"]
@@ -310,19 +313,30 @@ class Orchestrator:
         if "heartbeat" in events:
             state["next"] = now + HEARTBEAT
         # Commit consumption only after an outcome. Mission IDs survive a crash before checkpoint.
-        if self.busy():
-            return
 
         pool = (
             self.provider(db, epoch, pulse, events) if self.provider else self.proposals
         )
+        if self.provider:
+            from .specialists import pid
+
+            for proposal in pool:
+                if proposal.id.startswith(("fuel-", "repair-", "repay-")):
+                    prior = self.engine.get_mission(proposal.mid)
+                    if prior and prior["status"] == "DONE":
+                        proposal.id = pid(proposal.id, str(pulse["tick"]))
         ids = [p.id for p in pool]
         if len(ids) != len(set(ids)) or "WAIT" in ids or len(ids) > 16:
             raise ValueError("Provider returned invalid proposals")
+        available = [p for p in pool if not conflicts(db, p.spec)]
+        if pool and not available:
+            return
         candidates = {
             p.id: p
-            for p in pool
-            if p.eligible(pulse, events, epoch) and not self.engine.get_mission(p.mid)
+            for p in available
+            if allowed(p.spec)
+            and p.eligible(pulse, events, epoch)
+            and not self.engine.get_mission(p.mid)
         }
         summary = {
             "epoch": epoch,
@@ -343,6 +357,34 @@ class Orchestrator:
         }
         decision = Decision(choice="WAIT", reason="risk")
         call = None
+        review = getattr(self.provider, "review", None)
+        advisory = (
+            not self.live
+            and not unattended()
+            and not candidates
+            and review
+            and (
+                state.get("review")
+                != {k: v for k, v in review.items() if k != "contracts"}
+                or events.get("rfp")
+            )
+        )
+        if review:
+            summary["flight_review"] = review
+            state["review"] = {k: v for k, v in review.items() if k != "contracts"}
+        if advisory:
+            summary["advisory_only"] = (
+                "REVIEW means request operator review of the outstanding flight checks. WAIT means defer. Neither authorizes a mission."
+            )
+            summary["proposals"] = [
+                {
+                    "id": "REVIEW",
+                    "steps": [
+                        "review missing qualifications and estimated payback only"
+                    ],
+                }
+            ]
+            summary["events"].append("qualification")
         if candidates:
             best = max(
                 candidates.values(), key=lambda p: p.revenue_usd - p.max_cost_usd
@@ -350,30 +392,67 @@ class Orchestrator:
             summary["margin_baseline"] = (
                 best.id if best.revenue_usd > best.max_cost_usd else "WAIT"
             )
+        if candidates or advisory:
             try:
                 decision = await self.model.choose(summary, client)
+                if (
+                    decision.choice not in candidates
+                    and decision.choice != "WAIT"
+                    and not (advisory and decision.choice == "REVIEW")
+                ):
+                    raise ValueError("Unknown proposal")
+                errors(db, False)
+            except (
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                IndexError,
+                ArithmeticError,
+            ):
+                errors(db, True)
+                raise
             finally:
                 call = getattr(self.model, "last_call", None)
                 if self.audit and isinstance(call, dict):
                     self.audit.append(
                         "swarm", "model_call", dict(call, summary=summary)
                     )
-        if decision.choice != "WAIT" and decision.choice not in candidates:
-            raise ValueError("Unknown proposal")
         selected = candidates.get(decision.choice)
         result = "wait" if not selected else "shadow"
+        if advisory:
+            result = "review_only"
         if selected and self.live:
             fresh = fresh_pulse(db, epoch)
             if (
-                stopped(db)
+                (self.writer and not self.writer.valid())
+                or stopped(db)
                 or not fresh
                 or fresh.get("command_queue_len", 0)
                 or fresh.get("cash") != pulse.get("cash")
                 or db.get_cursor()["stream_epoch"] != epoch
+                or not allowed(selected.spec)
                 or not selected.eligible(fresh, events, epoch)
-                or self.busy()
+                or conflicts(db, selected.spec)
+                or self.engine.get_mission(selected.mid)
             ):
                 result = "held"
+            elif human_required(selected.spec, selected.max_cost_usd):
+                key = "swarm_pending:" + selected.mid
+                prior = (db.get_cache(key) or {}).get("data")
+                if not prior or (
+                    prior["status"] == "PROPOSED"
+                    and prior["proposal"]["expires_tick"] < fresh["tick"]
+                ):
+                    db.set_cache(
+                        key,
+                        {
+                            "status": "PROPOSED",
+                            "proposal": selected.model_dump(),
+                            "events": events,
+                        },
+                    )
+                result = "proposed"
             else:
                 db.set_cache("approval:" + selected.mid, selected.model_dump())
                 self.engine.create_mission(selected.mid, selected.spec)

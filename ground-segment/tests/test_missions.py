@@ -262,7 +262,8 @@ def test_spec_validation_rejects_unverifiable_steps() -> None:
     assert validate_spec({"steps": [{"name": "x", "actions": [{}]}]})
 
 
-def test_mission_api_roundtrip(tmp_path: Path) -> None:
+def test_mission_api_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SWARM_WRITE_KEY","test-write")
     from fastapi.testclient import TestClient
 
     from ground_segment.api import create_app
@@ -272,6 +273,8 @@ def test_mission_api_roundtrip(tmp_path: Path) -> None:
     store = GroundStore(db_path=str(tmp_path / "api.db"))
     c = TestClient(create_app(SETTINGS, store, IngestorRuntimeState(), ControlLoopRuntimeState()))
     assert c.post("/missions", json={"mission_id": "bad", "spec": {"steps": []}}).status_code == 422
+    assert c.post("/missions",json={"mission_id":"m1","spec":SPEC}).status_code==403
+    c.headers.update({"X-Swarm-Write-Key":"test-write","X-Approver":"test"})
     assert c.post("/missions", json={"mission_id": "m1", "spec": SPEC}).json()["mission"]["status"] == "RUNNING"
     assert c.post("/missions", json={"mission_id": "m1", "spec": SPEC}).status_code == 200  # idempotent
     assert c.get("/missions").json()["count"] == 1

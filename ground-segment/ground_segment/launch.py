@@ -3,7 +3,7 @@
     python3 scripts/launch.py --assembly asm-38246 --payload 0          # dry run (default)
     python3 scripts/launch.py --assembly asm-38246 --payload 0 --go     # live, asks for LAUNCH
 
-Needs only SPACERACE_API_TOKEN (and optionally SPACERACE_API_URL); no recorder DB.
+Remote writes require the shared recorder DATABASE_URL, token and interactive approval.
 Talks to exactly three FREE endpoints, enforced by an allow-list:
   GET  /v1/company/whoami     weather gate, stream cursor, cash (polled <= every 10 s)
   GET  /v1/company/stream     receipts, telemetry_pulse, flight_playback (16-tick window)
@@ -15,9 +15,7 @@ The action bodies come from orbit_mission.first_orbit_mission (the same spec the
 mission engine runs), so they are hash-checked and FDIR-guarded the same way.
 Resume state: ~/.buttonsmissing/launch-<assembly>.json.
 
-Note: --go goes through the ActionGate seam but NOT the control loop's dispatch checks
-(kill switch, approvals): it is the manual path Dan asked for ("make it easy to launch
-so Mahesh can do it"). Use one launcher at a time.
+The manual writer must acquire the same PostgreSQL lease as the supervisor.
 """
 
 from __future__ import annotations
@@ -120,7 +118,28 @@ def make_gate(base_url: str, token: str):
     settings = Settings(spacerace_api_url=base_url, spacerace_api_token=token, spacerace_site_gate="",
                         database_url="", db_path="", host="127.0.0.1", port=0, control_tick_seconds=1.0,
                         internal_api_key="", anthropic_api_key="", durable_api_key="")
-    return DirectGate(SpaceRaceClient(settings))
+    if urllib.parse.urlsplit(base_url).hostname in {"127.0.0.1","::1"}:
+        return DirectGate(SpaceRaceClient(settings))
+    from .config import load_settings
+    from .writer import Writer
+    from .policy import unattended
+
+    shared = load_settings()
+    if not shared.is_postgres:
+        raise Stop("Manual writer requires the shared PostgreSQL DATABASE_URL")
+    class ManualGate(DirectGate):
+        async def submit(self,idempotency_key,actions):
+            lease = self.client.writer
+            if not lease.acquire() or unattended():
+                raise Stop("Another writer holds the lease or unattended mode is active")
+            paused = lease.handle.execute("SELECT value_json FROM public.kv_cache WHERE cache_key='dispatch_stopped'").fetchone()
+            if paused and json.loads(paused[0]):
+                raise Stop("Dispatch stopped")
+            return await super().submit(idempotency_key,actions)
+
+    client = SpaceRaceClient(settings)
+    client.writer = Writer(shared)
+    return ManualGate(client)
 
 
 class GateRunner:
@@ -137,6 +156,8 @@ class GateRunner:
     def close(self) -> None:
         client = getattr(self.gate, "client", None)
         if client is not None and hasattr(client, "aclose"):
+            if getattr(client,"writer",None):
+                client.writer.close()
             self.loop.run_until_complete(client.aclose())
         self.loop.close()
 
@@ -461,9 +482,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--weather", choices=("dan", "issue47"), default="dan", help="dan = clear only (default)")
     ap.add_argument("--wait-weather", type=float, default=30.0, help="minutes to wait for a GO (default 30)")
     ap.add_argument("--go", action="store_true", help="LIVE: send the actions")
-    ap.add_argument("--yes", action="store_true", help="skip the LAUNCH prompt (GitHub workflow)")
+    ap.add_argument("--yes", action="store_true", help="deprecated, refused with --go")
     args = ap.parse_args(argv)
     token = os.environ.get("SPACERACE_API_TOKEN", "")
+    if args.go and args.yes:
+        print("Remote launch requires interactive confirmation", file=sys.stderr)
+        return 2
     if args.go and not token:
         print("STOP: SPACERACE_API_TOKEN is not set.", file=sys.stderr)
         return 2

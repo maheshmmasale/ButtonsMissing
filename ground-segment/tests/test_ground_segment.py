@@ -373,7 +373,8 @@ def test_client_uses_shared_wire_rules() -> None:
     asyncio.run(_run())
 
 
-def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
+def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SWARM_WRITE_KEY","test-write")
     store = GroundStore(db_path=str(tmp_path / "control.db"))
     submitted_keys: list[str] = []
 
@@ -404,7 +405,7 @@ def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
         # Enqueue a weather-gated launch directive via HTTP API
         r_post = api_client.post(
             "/directives",
-            headers={"X-Internal-Key": "team-secret-123"},
+            headers={"X-Internal-Key": "team-secret-123","X-Approver":"test","X-Swarm-Write-Key":"test-write"},
             json={
                 "idempotency_key": "m1-launch-leo",
                 "mission_id": "m1",
@@ -439,6 +440,8 @@ def test_control_loop_weather_and_pass_holds_plus_api(tmp_path: Path) -> None:
             )
             mock_http = httpx.AsyncClient(base_url=settings.spacerace_api_url, transport=httpx.MockTransport(handler))
             sr_client = SpaceRaceClient(settings, http_client=mock_http)
+            from types import SimpleNamespace
+            sr_client.writer = SimpleNamespace(valid=lambda: True)
             loop = ControlLoop(settings, store, sr_client, control_state)
             count = await loop.step_once()
             await mock_http.aclose()
