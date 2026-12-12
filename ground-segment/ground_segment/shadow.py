@@ -1,4 +1,4 @@
-"""Standalone Azure observer. No simulator credentials, ingestor, HTTP server or dispatcher."""
+"""Standalone Azure observer. Read-only HTTP views, no simulator credentials or dispatcher."""
 
 import asyncio
 import json

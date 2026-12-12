@@ -407,3 +407,59 @@ def test_recorded_signals():
     assert not signals(
         [{"seq": 9, "kind": "event", "payload_json": '{"category":"rfp_opened"}'}]
     )
+
+
+@pytest.mark.parametrize(
+    "outcome,status", [("success", "DONE"), ("failed_orbit", "BLOCKED")]
+)
+def test_multistep_gate(world, outcome, status):
+    from ground_segment.missions import launch_step
+
+    fuel = {
+        "name": "fuel",
+        "actions": [
+            {"kind": "refuel_assembly", "assembly_id": "asm1", "lox_tonnes": 1}
+        ],
+    }
+    launch = launch_step(
+        [
+            {
+                "kind": "launch_transit",
+                "assembly_id": "asm1",
+                "destination_node": "leo_equatorial",
+                "launch_azimuth_deg": 87.5,
+            }
+        ],
+        "asm1",
+    )
+    w = worker(world, spec={"steps": [fuel, launch]})
+    assert step(w)["result"] == "enqueued"
+    gate = AsyncMock()
+    gate.submit.return_value = {"queued": 1}
+    loop = ControlLoop(load_settings(), world, None, gate=gate)
+    loop.swarm_live = True
+    assert asyncio.run(loop.step_once()) == 1
+    assert asyncio.run(loop.step_once()) == 0
+    assert gate.submit.await_count == 1
+    packet(world, 2, "action_receipt", ok=True, summary="refueled asm1")
+    assert asyncio.run(loop.step_once()) == 1
+    assert gate.submit.await_args.kwargs["actions"] == launch["actions"]
+    packet(world, 3, "action_receipt", ok=True, summary="launched asm1")
+    packet(
+        world,
+        4,
+        "flight_playback",
+        id="flight",
+        assembly_id="asm1",
+        phase="ascent",
+        outcome=outcome,
+    )
+    assert asyncio.run(loop.step_once()) == 0
+    assert w.engine.get_mission(candidate().mid)["status"] == status
+    assert gate.submit.await_count == 2
+
+
+def test_assembly_required_even_without_link():
+    assert not ControlLoop.is_directive_ready(
+        {"require_assembly_id": "missing"}, {"assemblies": []}
+    )[0]

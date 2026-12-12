@@ -83,7 +83,7 @@ def test_mission_planner_fuels_empty_starter(db):
     props = SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})
     fuel = [p for p in props if p.id.startswith("fuel")]
     assert len(fuel) == 1
-    kinds = [a["kind"] for a in fuel[0].spec["steps"][0]["actions"]]
+    kinds = [a["kind"] for step in fuel[0].spec["steps"] for a in step["actions"]]
     assert kinds == ["spot_trade", "spot_trade", "spot_trade", "refuel_assembly"]
     assert not any(i.startswith("launch") for i in ids(db))  # no launch while empty
 
@@ -97,6 +97,9 @@ def test_launch_needs_human_qualification_and_uses_corridor_azimuth(db):
             "assembly_id": STARTER,
             "program": "ascent_v1",
             "bound": True,
+            "site_bound": True,
+            "site_qualified": True,
+            "epoch": 1,
             "set_at_seq": 1,
         },
     )
@@ -104,7 +107,7 @@ def test_launch_needs_human_qualification_and_uses_corridor_azimuth(db):
     launch = next(p for p in props if p.id.startswith("launch"))
     step = launch.spec["steps"][0]
     act = step["actions"][0]
-    assert step["require_weather"] == "clear" and "weather_override" not in act
+    assert step["require_weather"].startswith("clear") and not act["weather_override"]
     assert act["destination_node"] == "leo_equatorial"
     assert (
         abs(act["launch_azimuth_deg"] - 87.5) < 0.6
@@ -113,6 +116,7 @@ def test_launch_needs_human_qualification_and_uses_corridor_azimuth(db):
     assert step["evidence"] == {
         "kind": "flight_playback",
         "match": {"assembly_id": STARTER, "phase": "ascent"},
+        "success": {"outcome": "success"},
     }
 
 
@@ -124,6 +128,9 @@ def test_flight_engineer_grounds_launches_after_failure_until_requalified(db):
             "assembly_id": STARTER,
             "program": "ascent_v1",
             "bound": True,
+            "site_bound": True,
+            "site_qualified": True,
+            "epoch": 1,
             "set_at_seq": 1,
         },
     )
@@ -150,6 +157,9 @@ def test_flight_engineer_grounds_launches_after_failure_until_requalified(db):
             "assembly_id": STARTER,
             "program": "ascent_v2",
             "bound": True,
+            "site_bound": True,
+            "site_qualified": True,
+            "epoch": 1,
             "set_at_seq": 3,
         },
     )
@@ -380,3 +390,53 @@ def test_recorded_rfp_shadow(db):
     assert asyncio.run(worker.step(None, now=2)) is None
     quote["qualified"] = False
     assert not provider(db, 1, latest(db), events)
+
+
+def test_qualified_kit_sequence(db):
+    pulse(db, 1)
+    q = {
+        "assembly_id": STARTER,
+        "program": "asc",
+        "epoch": 1,
+        "site_bound": True,
+        "site_qualified": True,
+        "bound": True,
+        "kit_id": "kit-1",
+        "payload_qualified": True,
+    }
+    db.set_cache("flight_qualified", q)
+    (p,) = SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})
+    assert p.eligible(latest(db), {"heartbeat": []}, 1)
+    steps = p.spec["steps"]
+    assert [s["name"] for s in steps[-3:]] == ["fuel", "launch", "deploy"]
+    assert steps[-2]["actions"][0]["kits"] == ["kit-1"]
+    assert (
+        sum(v for k, v in steps[-3]["actions"][0].items() if k.endswith("_tonnes"))
+        <= 520
+    )
+    db.set_cache("flight_qualified", dict(q, site_bound=False))
+    assert not any(i.startswith("launch") for i in ids(db))
+
+
+def test_transfer_exact_departure(db):
+    pulse(db, 1, node_id="leo_equatorial")
+    transfer = {
+        "assembly_id": STARTER,
+        "qualified": True,
+        "epoch": 1,
+        "departure_tick": 1,
+        "origin": "leo_equatorial",
+        "destination": "geo_ring",
+        "hours": [4, 5, 6],
+        "position": [7000, 0, 0],
+        "velocity": [0, 7.546, 0],
+        "target_position": [0, 42164, 0],
+        "target_velocity": [-3.075, 0, 0],
+        "available_km_s": 10,
+        "max_cost_usd": 2000,
+    }
+    db.set_cache("swarm_directive", {"transfer": transfer})
+    (p,) = SpecialistPool(CFG)(db, 1, latest(db), {"heartbeat": []})
+    assert p.spec["steps"][0]["actions"][0]["tof_hours"] in transfer["hours"]
+    pulse(db, 2, node_id="leo_equatorial")
+    assert not ids(db)
