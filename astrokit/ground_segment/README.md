@@ -27,7 +27,7 @@ python3 tests/test_ground_segment.py                             # offline tests
 ```
 
 `daemon --example` enables `ExampleOrbitMission` and **will POST real
-launch_transit actions** (omit `--dry-run` only when you mean it).
+launch_transit actions** (omit `--dry-run` only when you mean it, **and** set `SPACERACE_ALLOW_LEGACY_WRITER=1`: by default this library refuses live POSTs to `/v1/company/actions` because ground-segment's ActionGate is the single writer).
 
 ### Environment variables
 

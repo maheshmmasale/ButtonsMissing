@@ -75,6 +75,12 @@ class Config:
     # (/docs/protocol 3). Calls past the cap are refused locally ($0).
     max_full_state_calls: int = wire.DEFAULT_MAX_FULL_STATE_CALLS
 
+    # Single-writer rule: the deployed ground-segment/ service (ActionGate) is
+    # the only thing that POSTs /v1/company/actions. This sync client refuses
+    # live action POSTs unless explicitly opted in (SPACERACE_ALLOW_LEGACY_WRITER=1);
+    # dry runs never POST at all.
+    allow_legacy_writer: bool = False
+
     # --- daemon ----------------------------------------------------------
     tick_period_s: float = 1.0               # ~1 s/tick (SKILL.md)
     home_spaceport_id: str = ""              # SPACERACE_HOME_SPACEPORT
@@ -106,6 +112,7 @@ class Config:
             http_timeout_s=_env_float("SPACERACE_HTTP_TIMEOUT", 15.0),
             backfill_on_seq_gap=_env_bool("SPACERACE_BACKFILL_ON_GAP", True),
             cold_resync=os.environ.get("SPACERACE_COLD_RESYNC", "off"),
+            allow_legacy_writer=_env_bool("SPACERACE_ALLOW_LEGACY_WRITER", False),
             max_full_state_calls=wire.parse_max_full_state_calls(
                 os.environ.get(wire.FULL_STATE_ENV)),
             tick_period_s=_env_float("SPACERACE_TICK_PERIOD", 1.0),

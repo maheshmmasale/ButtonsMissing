@@ -400,6 +400,7 @@ def fake_server():
 
 def make_config(base_url, tmp, **kw):
     d = dict(base_url=base_url, token=TOKEN, use_env_proxy=False,
+             allow_legacy_writer=True,
              db_path=os.path.join(tmp, "gs.db"),
              catalog_cache_path=os.path.join(tmp, "catalog.json"),
              http_retry_delays_s=(0.0, 0.0, 0.0), ws_ping_interval_s=5.0,
@@ -663,6 +664,19 @@ def test_catalog_cache_and_public_endpoints():
         assert api.event()["retention_window_ticks"] == 16
         paths = [r[1] for r in st.requests]
         assert paths.count("/v1/catalog") == 1
+
+
+def test_legacy_writer_refuses_live_action_posts_by_default():
+    with tempfile.TemporaryDirectory() as tmp, fake_server() as (st, url):
+        api = SpaceRaceAPI(make_config(url, tmp, allow_legacy_writer=False))
+        try:
+            api.post_actions([{"kind": "set_peering_policy"}], "k1")
+        except PreflightError as exc:
+            assert "ActionGate" in str(exc)
+        else:
+            raise AssertionError("live POST not refused")
+        assert st.action_posts == [] and st.company_requests("/v1/company/actions") == []
+        assert Config.from_env().allow_legacy_writer is False
 
 
 def test_full_state_pull_is_capped_and_never_retried():
