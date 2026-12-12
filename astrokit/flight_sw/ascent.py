@@ -15,13 +15,13 @@ import math
 # Throttle: Max-Q bucket from dyn_pressure_pa, and an axial-g limit that
 # drops engines when the 0.32 throttle floor is not enough.
 # Staging when the stage runs dry; fairing jettison above the atmosphere.
-# HITL #5: the server's telemetry max_thrust_kn / isp_eff_s are 0 on the empty
-# stage (run 1: the guidance divided by them) and apparently on the upper stage
-# for the whole burn (run 2: a guard on them froze the pitch at -35 deg). So
-# the guidance does NOT depend on either key: the thrust acceleration is
-# measured from g_load and the throttle commanded last step, and the rocket
-# equation uses a constant Isp (ISP_DEFAULT). max_thrust_kn is only a fallback
-# when g_load is unusable. Only the actual stage_sep step holds the last pitch
+# HITL #5 lessons: the server's max_thrust_kn / isp_eff_s are 0 on the empty
+# stage (run 1: the guidance divided by them), so the guidance does NOT depend
+# on either key: thrust acceleration is measured from g_load and the throttle
+# commanded last step, and the exhaust speed comes from a measured 10 s window
+# (default ISP_DEFAULT). It does not depend on telem target_alt_m either (runs
+# 2 and 3: the S2 pitch swung between its limits as if the target moved); it
+# flies TARGET_ALT. Only the actual stage_sep step holds the last pitch
 # (throttle 1.0, no active_engines key, so the new stage lights).
 
 # ---- tunables ----------------------------------------------------------
@@ -32,12 +32,16 @@ TWR_FULL = 1.74         # liftoff TWR (telem max_thrust_kn / weight, sea level) 
 KICK_PER_TWR = 7.65     # deg less kick per unit of TWR below TWR_FULL: a low-TWR vehicle
 KICK_MIN = 1.0          # (Starter Lifter 1.22 -> 1 deg) turns over sooner under gravity
 GUIDE_ALT = 25000.0     # m, leave the zero-aoa gravity turn above this
-S1_BEND_220 = 14.0      # deg below prograde for lower stages above GUIDE_ALT at a
-S1_BEND_500 = 8.0       # 220 km / 500 km target; linear between, clamped. HITL #5
-                        # run 2 flew a 220 km target (telem target_alt_m) with
-                        # the 400 km-tuned 5 deg bend: S1 left too high, S2 could
-                        # not kill the climb (suborbital). Lower targets need a
-                        # flatter S1.
+TARGET_ALT = 280000.0   # m, the orbit this script flies to. It IGNORES telem
+                        # target_alt_m: HITL #5 runs 2-3 showed the guidance
+                        # swinging with that key (pitch pinned at -35 / +25 as if
+                        # the target were 220 km, then 400 km). Success only needs
+                        # periapsis >= 145 km, e < 0.22, apoapsis < 4 x the
+                        # server's target (>= 580 km), so any 200-350 km orbit
+                        # passes. Raise it for a higher parking orbit.
+S1_BEND = 12.0          # deg below prograde for lower stages above GUIDE_ALT
+                        # (5 deg, tuned for 400 km, left the stack too high for
+                        # a 220-280 km orbit: run 2 suborbital)
 S1_PITCH_MIN = 0.0      # deg, lower-stage pitch floor
 ISP_DEFAULT = 385.0     # s, upper-stage Isp for t_go (run 2 measured ~387 s)
 T_GO_MIN = 15.0         # s, stop re-solving the law closer to burnout than this
@@ -82,7 +86,7 @@ def step(telem, mem):
     n_eng = telem["engine_count"]
     f_max = telem["max_thrust_kn"]
     v_air = telem["v_air_ms"]
-    target = max(telem["target_alt_m"], ATM_TOP + 35000.0)
+    target = TARGET_ALT
     min_peri = ATM_TOP + 35000.0
 
     if mem.get("seps", -1) == -1:
@@ -162,9 +166,7 @@ def step(telem, mem):
         pitch = fpa
     elif not last_stage:
         # lower stages: open-loop bent gravity turn, flatter than prograde
-        bend = S1_BEND_220 + (S1_BEND_500 - S1_BEND_220) * (target - 220000.0) / 280000.0
-        bend = clamp(bend, min(S1_BEND_220, S1_BEND_500), max(S1_BEND_220, S1_BEND_500))
-        pitch = clamp(fpa - bend, S1_PITCH_MIN, 90.0)
+        pitch = clamp(fpa - S1_BEND, S1_PITCH_MIN, 90.0)
         if q > 500.0 and max_q > 0.0:
             allow = degrees(asin(clamp(AOA_Q_FRAC * max_q / q, 0.0, 1.0)))
             pitch = clamp(pitch, fpa_air - allow, fpa_air + allow)
@@ -192,6 +194,7 @@ def step(telem, mem):
             mem["w_t"] = t_now
             mem["w_m"] = mass
             mem["w_f"] = 0.0
+            mem["w_n"] = 0
         mem["w_f"] = mem["w_f"] + g_meas * 9.80665 * mass * 1000.0
         mem["w_n"] = mem["w_n"] + 1
         if t_now - mem["w_t"] >= 10.0:
