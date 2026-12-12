@@ -492,6 +492,7 @@ def test_human_order_conflict(world):
 def test_approval_permissions_and_revalidation(world, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+
     from ground_segment.approvals import routes
 
     monkeypatch.setenv("SWARM_APPROVAL_USD", "50")
@@ -501,7 +502,8 @@ def test_approval_permissions_and_revalidation(world, monkeypatch):
     app = FastAPI()
     routes(app, world, w.engine)
     from types import SimpleNamespace
-    app.state.writer=SimpleNamespace(valid=lambda:True)
+
+    app.state.writer = SimpleNamespace(valid=lambda: True)
     c = TestClient(app)
     url = "/swarm/approve/" + candidate().mid
     assert c.get("/swarm/pending").status_code == 403
@@ -518,6 +520,7 @@ def test_approval_permissions_and_revalidation(world, monkeypatch):
 
 def test_operator_stop_and_unattended(world, monkeypatch):
     from fastapi.testclient import TestClient
+
     from ground_segment.swarm_status import observer_app
 
     monkeypatch.setenv("SWARM_WRITE_KEY", "ops")

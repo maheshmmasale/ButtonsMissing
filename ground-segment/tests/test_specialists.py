@@ -447,27 +447,27 @@ def test_transfer_exact_departure(db):
 
 
 def test_review_receipt_and_advisory_only(db):
-    plan = dict(
-        epoch=1,
-        assembly_id=STARTER,
-        site_id="edge-1",
-        site_qualified=True,
-        kit_cost_ceiling_usd=302000,
-        estimated_gross_per_tick=1146,
-        reserve_usd=1000000,
-        payload_t=11.6,
-    )
+    plan = {
+        "epoch": 1,
+        "assembly_id": STARTER,
+        "site_id": "edge-1",
+        "site_qualified": True,
+        "kit_cost_ceiling_usd": 302000,
+        "estimated_gross_per_tick": 1146,
+        "reserve_usd": 1000000,
+        "payload_t": 11.6,
+    }
     db.persist_packet(
         1,
-        dict(
-            seq=1,
-            tick=1,
-            kind="action_receipt",
-            data=dict(
-                ok=True,
-                summary=f"bound Edge Site Autonomy 'site' (edge-1) to {STARTER} (active)",
-            ),
-        ),
+        {
+            "seq": 1,
+            "tick": 1,
+            "kind": "action_receipt",
+            "data": {
+                "ok": True,
+                "summary": f"bound Edge Site Autonomy 'site' (edge-1) to {STARTER} (active)",
+            },
+        },
     )
     pulse(db, 2, fuel=519)
     model = AsyncMock()
@@ -495,3 +495,48 @@ def test_repeat_fuel_after_done(db):
     model.choose.return_value = Decision(choice="WAIT", reason="risk")
     rec = asyncio.run(Orchestrator(MissionEngine(db), model, pool).step(None, 1))
     assert rec["summary"]["proposals"][0]["id"] == p.id + "-2"
+
+
+def test_review_needs_latest_matching_bindings(db):
+    from ground_segment.readiness import review
+    from ground_segment.specialists import world_from_store
+
+    plan = {
+        "epoch": 1,
+        "assembly_id": STARTER,
+        "site_id": "edge-1",
+        "site_qualified": True,
+        "kit_cost_ceiling_usd": 302000,
+        "estimated_gross_per_tick": 1146,
+        "reserve_usd": 1000000,
+        "payload_t": 11.6,
+        "ascent_id": "gnc-1",
+        "ascent_pass": True,
+        "kit_id": "kit",
+        "payload_qualified": True,
+        "program": "test",
+    }
+    for seq, name in enumerate(
+        [
+            "Edge Site Autonomy 'site' (edge-1)",
+            "Ascent GNC 'asc' (gnc-1)",
+            "Ascent GNC 'other' (gnc-2)",
+        ],
+        1,
+    ):
+        db.persist_packet(
+            1,
+            {
+                "seq": seq,
+                "tick": seq,
+                "kind": "action_receipt",
+                "data": {"ok": True, "summary": f"bound {name} to {STARTER}"},
+            },
+        )
+        w = world_from_store(
+            db,
+            1,
+            {"tick": seq, "cash": 2000000, "assemblies": [{"assembly_id": STARTER}]},
+        )
+        review(db, w, plan)
+        assert bool(w.qualified) == (seq == 2)

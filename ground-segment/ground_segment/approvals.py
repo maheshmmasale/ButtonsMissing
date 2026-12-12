@@ -7,8 +7,8 @@ import os
 from fastapi import Depends, Header, HTTPException
 
 from .audit import AuditLog
-from .policy import allowed, pause
 from .gate import fresh_pulse, stopped
+from .policy import allowed, pause
 from .resources import actions, conflicts
 
 
@@ -50,11 +50,11 @@ def approve(engine, mid, actor):
             raise ValueError("Bid snapshot changed")
     approval = dict(p.model_dump(), approved_by=actor)
     AuditLog(db).append(
-        "swarm", "approval", dict(mid=mid, actor=actor, tick=pulse["tick"])
+        "swarm", "approval", {"mid": mid, "actor": actor, "tick": pulse["tick"]}
     )
     db.set_cache("approval:" + mid, approval)
     engine.create_mission(mid, p.spec)
-    db.set_cache(key, dict(status="APPROVED", actor=actor))
+    db.set_cache(key, {"status": "APPROVED", "actor": actor})
     return {"mission_id": mid, "status": "APPROVED"}
 
 

@@ -18,7 +18,7 @@ def review(store, world, plan):
     bindings = {}
     for row in rows:
         d = json.loads(row["payload_json"])
-        msg = d.get("summary", "")
+        msg = d.get("summary") or ""
         if d.get("ok") is not True or msg.split(" to ")[-1].split(" ")[0] != asm:
             continue
         for kind, prefix in (
@@ -34,29 +34,29 @@ def review(store, world, plan):
     gross = plan["estimated_gross_per_tick"]
     if not (0 < cost < math.inf and 0 < gross < math.inf):
         raise ValueError("Invalid kit estimates")
-    checks = dict(
-        site_bound=bool(bindings.get("site")),
-        bound=bool(bindings.get("ascent")),
-        site_qualified=plan.get("site_qualified") is True,
-        ascent_pass=plan.get("ascent_pass") is True,
-        payload_qualified=plan.get("payload_qualified") is True,
-        kit_confirmed=bool(plan.get("kit_id")),
-        program_confirmed=bool(plan.get("program")),
-        cash_floor=world.cash - cost >= plan["reserve_usd"],
-    )
+    checks = {
+        "site_bound": bool(bindings.get("site")),
+        "bound": bool(bindings.get("ascent")),
+        "site_qualified": plan.get("site_qualified") is True,
+        "ascent_pass": plan.get("ascent_pass") is True,
+        "payload_qualified": plan.get("payload_qualified") is True,
+        "kit_confirmed": bool(plan.get("kit_id")),
+        "program_confirmed": bool(plan.get("program")),
+        "cash_floor": world.cash - cost >= plan["reserve_usd"],
+    }
     missing = [k for k, v in checks.items() if not v]
     if not missing:
-        world.qualified = dict(plan, **checks, set_at_seq=bindings["ascent"])
+        world.qualified = {**plan, **checks, "set_at_seq": bindings["ascent"]}
     else:
         world.qualified = None
-    return dict(
-        assembly_id=asm,
-        missing=missing,
-        bindings=bindings,
-        payload_t=plan["payload_t"],
-        fuel_t=vehicle.get("fuel_t"),
-        kit_cost_ceiling_usd=cost,
-        estimated_gross_per_tick=gross,
-        estimated_kit_payback_ticks=math.ceil(cost / gross),
-        sale_verified=plan.get("sale_verified") is True,
-    )
+    return {
+        "assembly_id": asm,
+        "missing": missing,
+        "bindings": bindings,
+        "payload_t": plan["payload_t"],
+        "fuel_t": vehicle.get("fuel_t"),
+        "kit_cost_ceiling_usd": cost,
+        "estimated_gross_per_tick": gross,
+        "estimated_kit_payback_ticks": math.ceil(cost / gross),
+        "sale_verified": plan.get("sale_verified") is True,
+    }

@@ -13,14 +13,14 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from .approvals import human_required
 from .budget import FIELDS, Budget
 from .gate import check_funds, fresh_pulse, stopped
 from .log import log_event
 from .market import market_brief
 from .missions import validate_spec
-from .resources import conflicts
 from .policy import allowed, errors, pause, unattended
-from .approvals import human_required
+from .resources import conflicts
 
 MODEL = "claude-fable-5-2"
 MESSAGES = "https://api.anthropic.com/v1/messages"
@@ -363,20 +363,26 @@ class Orchestrator:
             and not unattended()
             and not candidates
             and review
-            and state.get("review") != review
+            and (
+                state.get("review")
+                != {k: v for k, v in review.items() if k != "contracts"}
+                or events.get("rfp")
+            )
         )
         if review:
             summary["flight_review"] = review
-            state["review"] = review
+            state["review"] = {k: v for k, v in review.items() if k != "contracts"}
         if advisory:
             summary["advisory_only"] = (
                 "REVIEW means request operator review of the outstanding flight checks. WAIT means defer. Neither authorizes a mission."
             )
             summary["proposals"] = [
-                dict(
-                    id="REVIEW",
-                    steps=["review missing qualifications and estimated payback only"],
-                )
+                {
+                    "id": "REVIEW",
+                    "steps": [
+                        "review missing qualifications and estimated payback only"
+                    ],
+                }
             ]
             summary["events"].append("qualification")
         if candidates:
@@ -440,11 +446,11 @@ class Orchestrator:
                 ):
                     db.set_cache(
                         key,
-                        dict(
-                            status="PROPOSED",
-                            proposal=selected.model_dump(),
-                            events=events,
-                        ),
+                        {
+                            "status": "PROPOSED",
+                            "proposal": selected.model_dump(),
+                            "events": events,
+                        },
                     )
                 result = "proposed"
             else:

@@ -6,6 +6,7 @@ import asyncio
 
 import uvicorn
 
+from .accept import poll_contracts
 from .api import create_app
 from .client import SpaceRaceClient
 from .config import load_settings
@@ -13,7 +14,6 @@ from .control_loop import ControlLoop, ControlLoopRuntimeState
 from .db import GroundStore
 from .ingestor import IngestorRuntimeState, StreamIngestor
 from .log import log_event
-from .accept import poll_contracts
 from .market import poll_market
 from .orchestrator import configured
 from .writer import Writer
@@ -68,9 +68,14 @@ async def run_supervisor() -> None:
     client.writer = writer
     worker = None
     tasks = [ingestor_task]
+    pollers = []
     if settings.has_spacerace_credentials and settings.internal_api_key:
-        tasks.append(asyncio.create_task(poll_market(store, client)))
-        tasks.append(asyncio.create_task(poll_contracts(store, client, lambda: store.get_cursor().get("company_id") or "")))
+        pollers.append(lambda: poll_market(store, client))
+        pollers.append(
+            lambda: poll_contracts(
+                store, client, lambda: store.get_cursor().get("company_id") or ""
+            )
+        )
     try:
         worker = configured(control_loop.missions, settings)
         if worker:
@@ -79,7 +84,9 @@ async def run_supervisor() -> None:
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
         log_event("swarm", "disabled", level="error", error=type(exc).__name__)
 
-    tasks.append(asyncio.create_task(writer.run(control_loop, worker, stop_event)))
+    tasks.append(
+        asyncio.create_task(writer.run(control_loop, worker, stop_event, pollers))
+    )
     try:
         await http_server.serve()
     finally:

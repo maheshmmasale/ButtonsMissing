@@ -2,10 +2,11 @@
 
 import asyncio
 import os
-from pathlib import Path
 import socket
+from pathlib import Path
 
 import psycopg
+
 from .log import log_event
 
 
@@ -34,7 +35,7 @@ class Writer:
             return False
         import fcntl
 
-        file = Path(str(Path(self.settings.db_path).resolve()) + ".writer").open("a")
+        file = Path(str(Path(self.settings.db_path).resolve()) + ".writer").open("a")  # noqa: SIM115 - held until close()
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -59,14 +60,16 @@ class Writer:
             self.handle = None
 
     def status(self):
-        return dict(holder=self.valid(), writer_id=self.id)
+        return {"holder": self.valid(), "writer_id": self.id}
 
-    async def run(self, control, worker, stop):
+    async def run(self, control, worker, stop, pollers=()):
         while not stop.is_set():
             tasks = []
             try:
                 if self.acquire():
                     tasks.append(asyncio.create_task(control.run_forever(stop)))
+                    for poll in pollers:
+                        tasks.append(asyncio.create_task(poll()))
                     if worker:
                         tasks.append(asyncio.create_task(worker.run()))
                     while (

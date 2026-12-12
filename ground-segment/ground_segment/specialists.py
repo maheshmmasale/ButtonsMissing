@@ -436,14 +436,14 @@ class SpecialistPool:
             w.rfps = market_brief(store, w.tick).get("rfps", {})
             if self.review:
                 self.review["contracts"] = [
-                    dict(
-                        id=r["id"],
-                        max_cost_after_bond_usd=r["ceiling"] - r["bond_reserve"],
-                        reviewed_quote=self.cfg.get("delivery_quotes", {})
+                    {
+                        "id": r["id"],
+                        "max_cost_after_bond_usd": r["ceiling"] - r["bond_reserve"],
+                        "reviewed_quote": self.cfg.get("delivery_quotes", {})
                         .get(r["id"], {})
                         .get("qualified")
                         is True,
-                    )
+                    }
                     for r in w.rfps.get("facts", [])
                 ]
         enabled = set(w.directive.get("enabled", [s.name for s in self.specialists]))

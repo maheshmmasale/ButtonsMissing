@@ -2,11 +2,13 @@ import asyncio
 import os
 from dataclasses import replace
 from unittest.mock import AsyncMock
+
 import pytest
-from ground_segment.writer import Writer
+
 from ground_segment.config import load_settings
 from ground_segment.control_loop import ControlLoop
 from ground_segment.db import GroundStore
+from ground_segment.writer import Writer
 
 
 @pytest.mark.parametrize("pg", [False, True])
@@ -39,7 +41,7 @@ def test_two_writers_and_loss(tmp_path, pg):
 
 
 def test_remote_manual_writer_requires_shared_db(monkeypatch):
-    from ground_segment.launch import make_gate, Stop
+    from ground_segment.launch import Stop, make_gate
 
     monkeypatch.delenv("DATABASE_URL", raising=False)
     with pytest.raises(Stop, match="shared PostgreSQL"):
