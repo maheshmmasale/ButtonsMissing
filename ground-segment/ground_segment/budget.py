@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 
+import httpx
+
 from .log import log_event
 from .policy import pause, unattended
 
@@ -59,10 +61,35 @@ class Budget:
             )
         )
         total = self.spent() + amount
-        if total > self.limit() or total + self.external_usd * MICRO > TEAM_USD * MICRO:
+        if total > self.limit() or total + self.external() * MICRO > TEAM_USD * MICRO:
             raise ValueError("Claude budget exhausted")
         self.store.set_cache("swarm_spend", total)
         return amount
+
+    def external(self):
+        operator = (self.store.get_cache("swarm_external_usd") or {}).get("data", "0")
+        return max(self.external_usd, Decimal(operator))
+
+    async def post_reserved(self, client, url, reserved, *, chat=False, **kwargs):
+        try:
+            return (await client.post(url, **kwargs)).raise_for_status()
+        except (httpx.ConnectError, httpx.HTTPStatusError) as error:
+            if isinstance(error, httpx.HTTPStatusError):
+                code = error.response.status_code
+                if not 400 <= code < 500 or code in (408, 409, 429):
+                    raise
+            self.release(reserved)
+            if chat:
+                current = self.store.get_cache("chat_spend")["data"]
+                self.store.set_cache("chat_spend", current - reserved)
+            raise
+
+    def release(self, reserved):
+        """Only for a definite rejection or failure before sending."""
+        spent = self.spent()
+        if not 0 <= reserved <= spent:
+            raise ValueError("Invalid reservation")
+        self.store.set_cache("swarm_spend", spent - reserved)
 
     def settle(self, reserved, usage):
         cost = self.cost(usage)
@@ -74,7 +101,7 @@ class Budget:
         return cost
 
     def alert(self):
-        total = self.external_usd + Decimal(self.spent()) / MICRO
+        total = self.external() + Decimal(self.spent()) / MICRO
         if total >= TEAM_USD * Decimal("0.8") or self.spent() >= self.limit() * Decimal(
             "0.8"
         ):
