@@ -252,7 +252,7 @@ class MissionEngine:
         resolved, missing = self.resolve_step(mission_id, step)
         if missing:
             raise ValueError(f"step {step['name']} still needs captured id(s) {missing}")
-        record = {"actor": actor.strip(), "attempt": m["attempt"], "actions_sha": self.actions_sha(resolved["actions"]),
+        record = {"actor": actor.strip(), "epoch": self._cursor()[0], "attempt": m["attempt"], "actions_sha": self.actions_sha(resolved["actions"]),
                   "step": step["name"], "at": _now()}
         self.store.set_cache(f"step_approval:{mission_id}:{step_index}:{m['attempt']}", record)
         try:
@@ -267,7 +267,7 @@ class MissionEngine:
 
     def _approved(self, m: dict[str, Any], step_index: int, resolved: dict[str, Any]) -> bool:
         rec = (self.store.get_cache(f"step_approval:{m['mission_id']}:{step_index}:{m['attempt']}") or {}).get("data")
-        return bool(rec and rec.get("actions_sha") == self.actions_sha(resolved["actions"]))
+        return bool(rec and rec.get("epoch") == self._cursor()[0] and rec.get("actions_sha") == self.actions_sha(resolved["actions"]))
 
     # ------------------------------------------------------------ public API
     def create_mission(self, mission_id: str, spec: dict[str, Any]) -> dict[str, Any]:
@@ -449,7 +449,7 @@ class MissionEngine:
             rows = self.store._fetchall(
                 f"SELECT * FROM action_receipts WHERE {clause} ORDER BY stream_epoch, seq", params
             )
-            if m["mission_id"].startswith("swarm-"):
+            if m["mission_id"].startswith("swarm-") or step.get("approval"):
                 sent = self.store.get_cache("dispatch:" + key)
                 rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]
                         and r["seq"] > sent["data"]]
@@ -507,7 +507,7 @@ class MissionEngine:
                 f"SELECT * FROM stream_packets WHERE kind = ? AND {clause} ORDER BY stream_epoch, seq",
                 (ev["kind"], *params),
             )
-            if m["mission_id"].startswith("swarm-") and step.get("actions"):
+            if (m["mission_id"].startswith("swarm-") or step.get("approval")) and step.get("actions"):
                 key = self.step_key(m["mission_id"], m["step_index"], step["name"], m["attempt"])
                 sent = self.store.get_cache("dispatch:" + key)
                 rows = [r for r in rows if sent and r["stream_epoch"] == m["baseline_epoch"]

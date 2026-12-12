@@ -370,11 +370,14 @@ def create_app(
     @app.post("/missions", dependencies=[Depends(verify_internal_key)])
     def create_mission(req: MissionCreateRequest, request: Request) -> dict[str, Any]:
         if req.spec.get("name") == "orbit-payload":
-            from .orbit_mission import check_payload_preconditions, check_payload_spec
+            from .payload_review import review
 
-            problems = check_payload_spec(req.spec) or check_payload_preconditions(store, req.spec)
+            problems = review(store, req.spec)
             if problems:
                 raise HTTPException(status_code=422, detail="; ".join(problems))
+        previous = missions.get_mission(req.mission_id)
+        if previous and previous["spec"] != req.spec:
+            raise HTTPException(409, "Mission ID already used for a different spec")
         manual_review(request,req.spec.get("steps",[]),req.mission_id)
         try:
             return {"ok": True, "mission": missions.create_mission(req.mission_id, req.spec)}
@@ -385,6 +388,30 @@ def create_app(
     def list_missions(status: str = "") -> dict[str, Any]:
         rows = missions.list_missions(status.upper())
         return {"count": len(rows), "missions": rows}
+
+    @app.post("/missions/preflight", dependencies=[Depends(verify_internal_key)])
+    def preflight(req: MissionCreateRequest) -> dict[str, Any]:
+        """Validate a simulated payload mission without creating, approving or enqueueing it."""
+        from .payload_review import review
+        from .gate import stopped
+        from .control_loop import ControlLoop
+
+        problems = review(store, req.spec)
+        if not problems:
+            pulse = (store.get_cache("latest_telemetry") or {}).get("data")
+            good, reason = ControlLoop.is_directive_ready(req.spec["steps"][4], pulse)
+            if not good:
+                problems.append(reason)
+        if stopped(store) or not writer_status()["holder"]:
+            problems.append("Writer unavailable or paused")
+        if not os.environ.get("SWARM_WRITE_KEY"):
+            problems.append("Approval key unavailable")
+        if missions.get_mission(req.mission_id):
+            problems.append("Mission already present")
+        if store.get_directive_counts().get("PENDING",0) or missions.list_missions("RUNNING"):
+            problems.append("Existing work requires review")
+        return {"checks_passed":not problems, "problems": problems, "writer":writer_status(),
+                "tick":store.get_cursor()["last_tick"], "approved":False, "submitted":False}
 
     @app.get("/missions/{mission_id}", dependencies=[Depends(verify_internal_key)])
     def get_mission(mission_id: str) -> dict[str, Any]:

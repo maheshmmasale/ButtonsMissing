@@ -380,16 +380,24 @@ def check_payload_spec(spec: dict[str, Any]) -> list[str]:
 def check_payload_preconditions(store: Any, spec: dict[str, Any]) -> list[str]:
     """Steps 1-6 really done: the vehicle FDIR bind receipt is in the ledger and the launcher is fueled."""
     asm = spec.get("assembly_id", "")
-    seeded = spec.get("seeded") or {}
-    name = f"'bm-fdir-{seeded.get('vehicle_fdir_sha12', '')}'"
-    rows = store._fetchall("SELECT summary FROM action_receipts WHERE ok = 1 ORDER BY stream_epoch DESC, seq DESC LIMIT 2000")
+    from .gate import fresh_pulse
+
+    name = f"'bm-fdir-{VEHICLE_FDIR_FOR_PAYLOAD}'"
+    rows = store._fetchall("SELECT summary FROM action_receipts WHERE ok = 1 AND summary LIKE ? "
+                           "ORDER BY stream_epoch DESC, seq DESC", ("bound Edge Site Autonomy %",))
+    # A recorder restart may change epoch. Only the newest binding for this exact ID counts.
+    binding = next((r["summary"] for r in rows if r["summary"].split(" to ")[-1].split(" ")[0] == asm), "")
     problems = []
-    if not any("bound" in r["summary"] and name in r["summary"] and asm in r["summary"] for r in rows):
-        problems.append(f"no ok receipt binding {name} to {asm} in the ledger (steps 1-6 not done?)")
-    telem = (store.get_cache("latest_telemetry") or {}).get("data") or {}
-    a = next((x for x in telem.get("assemblies") or [] if x.get("assembly_id") == asm), None)
-    if a is None or float(a.get("fuel_t") or 0) < float(seeded.get("min_fuel_t", 519.0)):
-        problems.append(f"{asm} fuel {None if a is None else a.get('fuel_t')} t < {seeded.get('min_fuel_t', 519.0)} t in latest telemetry")
+    if name not in binding:
+        problems.append(f"no ok receipt binding {name} to {asm} as latest vehicle autonomy")
+    telem = fresh_pulse(store, store.get_cursor()["stream_epoch"]) or {}
+    if not telem:
+        problems.append("Missing or stale telemetry")
+    a = next((x for x in telem.get("assemblies", []) if x.get("assembly_id") == asm), {})
+    if not 519.0 <= float(a.get("fuel_t") or 0) <= STARTER_CAPACITY_T:
+        problems.append(f"{asm} fuel outside the reviewed range")
+    if a.get("node_id") != HOME_SPACEPORT or a.get("has_fault") or a.get("in_transit") or a.get("health") != 1:
+        problems.append("Vehicle not healthy and idle at the home site")
     return problems
 
 
