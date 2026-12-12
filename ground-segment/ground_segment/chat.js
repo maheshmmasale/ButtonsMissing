@@ -57,7 +57,13 @@ function message(label,text,style) {
   const row = document.createElement("article"), meta = document.createElement("small");
   row.className = style;
   meta.textContent = label;
-  row.append(meta, document.createTextNode(text));
+  row.append(meta);
+  // Only support bold spans. Ledger and model text must never become HTML.
+  for (const [i, part] of text.split(/\*\*([^*\n]+)\*\*/g).entries()) {
+    const node = i % 2 ? document.createElement("strong") : document.createTextNode("");
+    node.textContent = part;
+    row.append(node);
+  }
   el("messages").append(row);
   return row;
 }
