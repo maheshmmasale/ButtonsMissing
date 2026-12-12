@@ -1,6 +1,7 @@
 """Standalone Azure observer. No simulator credentials, ingestor, HTTP server or dispatcher."""
 
 import asyncio
+import json
 import os
 
 import psycopg
@@ -32,17 +33,26 @@ class ShadowStore(GroundStore):
             "t"
         ]:
             return []
-        import json
 
+        cursor = self.get_cursor()
         rows = self._fetchall(
             "SELECT tick, to_jsonb(m) AS body FROM public.market_snapshots m "
-            "WHERE source=? AND tick>=? ORDER BY tick DESC LIMIT ?",
-            (source, since_tick, limit),
+            "WHERE source=? AND tick>=? AND tick<=? ORDER BY tick DESC LIMIT ?",
+            (source, since_tick, cursor["last_tick"], limit),
         )
-        epoch = self.get_cursor()["stream_epoch"]
+        epoch = cursor["stream_epoch"]
         for row in rows:
             body = row.pop("body")
-            if body.get("epoch", body.get("stream_epoch")) != epoch:
+            recorded_epoch = body.get("epoch", body.get("stream_epoch"))
+            if recorded_epoch is None and body.get("captured_at"):
+                # v2 predates epoch tags. Reject snapshots captured before this stream.
+                first = self._fetchone(
+                    "SELECT received_at FROM stream_packets WHERE stream_epoch=? ORDER BY seq LIMIT 1",
+                    (epoch,),
+                )
+                if not first or body["captured_at"] < first["received_at"]:
+                    return []
+            elif recorded_epoch != epoch:
                 return []
             payload = body.get("payload", body.get("payload_json"))
             row["payload"] = (
