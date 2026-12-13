@@ -5,10 +5,14 @@ the team's own tested missions, in two stages:
   prep     buy propellant, refuel, upload and bind the vehicle survival program   (no launch)
   payload  build the insured power kit, bind ascent, launch, deploy, bind the payload program
 
+A third stage comes first when the fleet is empty:
+  vehicle  buy one Starter Lifter at the home pad (at most ORG_MAX_LAUNCHERS, counted when ordered, never on stale data)
+
 Safety rules (all enforced here, in code):
   * Nothing is created unless the autonomy switch is ON, not halted, and autonomy.can_spend() says the cost
     keeps cash above the reserve and inside the autonomy budget.
   * A payload mission is created only after the ground segment's own preflight passes.
+  * A launcher or fuel is bought only after a read-only preflight shows the ground segment accepts our payload template.
   * One org mission at a time. A create that fails ambiguously is never retried: autonomy halts for a person.
   * A mission that ends BLOCKED/FAILED halts autonomy.
   * Step approvals are given under a fixed, clearly labelled approver name and recorded by the ground segment's audit log.
@@ -28,6 +32,9 @@ APPROVER = "org-ceo (autonomous, owner-authorized)"
 DECISION_MAX_AGE_TICKS = 600
 RETRY_SECONDS = 30
 MAX_REFUSALS = 5
+# Problems a preflight must report for a vehicle that does not exist yet. Anything else means the ground segment
+# would not accept our payload mission (different template, paused writer, other work in flight).
+EXPECTED_WITHOUT_VEHICLE = ("no ok receipt binding", "fuel outside the reviewed range", "Vehicle not healthy and idle at the home site")
 
 
 class LaunchDriver:
@@ -87,6 +94,22 @@ class LaunchDriver:
             return str(body.get("detail") or body.get("problems") or body)[:300]
         except Exception:  # noqa: BLE001
             return str(getattr(resp, "text", ""))[:300]
+
+    async def _template_accepted(self) -> tuple[bool, str]:
+        """Before spending on a launcher or fuel: would the ground segment accept the payload mission we send later?
+        A read-only preflight for a placeholder vehicle; only the problems a missing vehicle must cause are tolerated."""
+        try:
+            resp = await self._call("POST", "/missions/preflight", {"mission_id": "org-template-probe", "spec": launch_ops.probe_spec()})
+        except Exception as exc:  # noqa: BLE001 - no answer means no spending
+            return False, f"preflight unreachable ({type(exc).__name__})"
+        if resp.status_code != 200:
+            return False, f"preflight returned {resp.status_code}"
+        try:
+            problems = [str(p) for p in (resp.json().get("problems") or [])]
+        except Exception:  # noqa: BLE001
+            return False, "preflight answer unreadable"
+        other = [p for p in problems if not any(e in p for e in EXPECTED_WITHOUT_VEHICLE)]
+        return (not other), "; ".join(other)[:200]
 
     def _decision(self, tick: int) -> dict | None:
         for d in self.org.decisions(limit=100):
@@ -152,12 +175,15 @@ class LaunchDriver:
         if not decision:
             return self._save(st, status="idle", detail="no approved payload-launch decision")
         cash = facts.get("cash")
-        plan = launch_ops.plan((view("vp_launch", facts).get("assemblies") or []), cash)
+        bought = list(st.get("launchers") or [])
+        plan = launch_ops.plan((view("vp_launch", facts).get("assemblies") or []), cash, launchers_bought=len(bought))
+        if plan["ok"] and plan["stage"] == "vehicle" and not (facts.get("data") or {}).get("fresh"):
+            plan = {**plan, "ok": False, "reason": "the stream is not fresh: a launcher is never bought on old data"}
         did = decision["decision_id"]
         if not plan["ok"]:
             self._queue(did, "waiting", f"approved, not ready to fly: {plan['reason']}", tick)
             return self._save(st, status="idle", detail=f"not ready: {plan['reason']}")
-        want = f"{plan['stage']} on {plan['assembly_id']} (${plan['cost_usd']:,.0f})"
+        want = f"{plan['stage']} on {plan['assembly_id'] or 'a new launcher'} (${plan['cost_usd']:,.0f})"
         from . import strategist
 
         dest = next((a.get("destination_node") for s_ in plan["spec"]["steps"] for a in s_.get("actions", []) if a.get("destination_node")),
@@ -176,6 +202,12 @@ class LaunchDriver:
         if self._last_try is not None and now - self._last_try < RETRY_SECONDS:
             return st
         self._last_try = now
+        if plan["stage"] in ("vehicle", "prep"):   # never buy a launcher or fuel for a flight the ground segment would refuse
+            ok, why = await self._template_accepted()
+            if not ok:
+                detail = f"not starting {want}: the ground segment would not accept the payload mission ({why})"
+                self._queue(did, "waiting", detail, tick)
+                return self._save(st, status="waiting", detail=detail)
         body = {"mission_id": plan["mission_id"], "spec": plan["spec"]}
         if plan["stage"] == "payload":
             try:
@@ -195,8 +227,11 @@ class LaunchDriver:
             autonomy.record_spend(self.kv, plan["cost_usd"], f"{plan['stage']} mission {plan['mission_id']}")
             self._note(st, tick, f"created {plan['stage']} mission {plan['mission_id']} for decision {decision['decision_id']}")
             self._queue(did, "sent", f"created {want} as mission {plan['mission_id']}", tick)
+            if plan["stage"] == "vehicle":   # counted when ordered, so a restart can never order a second one
+                bought = bought + [plan["mission_id"]]
             return self._save(st, status="sent", detail=f"created {want}", mission_id=plan["mission_id"], stage=plan["stage"],
-                              assembly_id=plan["assembly_id"], decision_id=decision["decision_id"], approved=[], refusals=0)
+                              assembly_id=plan["assembly_id"], decision_id=decision["decision_id"], approved=[], refusals=0,
+                              launchers=bought)
         refusals = int(st.get("refusals") or 0) + 1
         detail = f"ground segment refused {want}: {resp.status_code} {self._detail(resp)}"
         if refusals >= MAX_REFUSALS:

@@ -17,6 +17,8 @@ from pydantic import BaseModel
 
 KEY = "org_autonomy"
 DEFAULT_BUDGET_USD = float(os.getenv("ORG_AUTO_BUDGET_USD", "800000"))
+DEFAULT_INCENTIVE_USD = float(os.getenv("ORG_LAUNCH_INCENTIVE_USD", "0"))   # owner-set strategic value of one launch
+MAX_INCENTIVE_USD = 2_000_000.0
 RESERVE_USD = 1_000_000.0
 LOG_MAX = 20
 
@@ -31,7 +33,9 @@ def state(kv) -> dict:
     d = d if isinstance(d, dict) else {}
     return {"enabled": bool(d.get("enabled", False)), "by": str(d.get("by", "")), "at": str(d.get("at", "")),
             "budget_usd": float(d.get("budget_usd", DEFAULT_BUDGET_USD)), "spent_usd": float(d.get("spent_usd", 0.0)),
-            "halted": str(d.get("halted", "") or ""), "log": list(d.get("log") or [])[-LOG_MAX:]}
+            "halted": str(d.get("halted", "") or ""), "log": list(d.get("log") or [])[-LOG_MAX:],
+            "launch_incentive_usd": float(d.get("launch_incentive_usd", DEFAULT_INCENTIVE_USD)),
+            "incentive_by": str(d.get("incentive_by", ""))}
 
 
 def _save(kv, s: dict) -> dict:
@@ -86,6 +90,18 @@ def can_spend(kv, cost_usd: float, cash: float | None, reserve_usd: float = RESE
     return True, "ok"
 
 
+def set_incentive(kv, usd: float, by: str) -> dict:
+    """Owner-set value added to the score of a launch proposal. It widens what the rule approves; the reserve and
+    the autonomy budget still cap what can actually be spent."""
+    v = float(usd)
+    if not math.isfinite(v) or not 0 <= v <= MAX_INCENTIVE_USD:
+        raise ValueError(f"incentive must be between 0 and {MAX_INCENTIVE_USD:,.0f}")
+    s = state(kv)
+    s.update(launch_incentive_usd=v, incentive_by=str(by)[:40])
+    s["log"].append({"at": _now(), "what": f"launch incentive set to ${v:,.0f} by {str(by)[:40]}", "usd": 0.0})
+    return _save(kv, s)
+
+
 def record_spend(kv, cost_usd: float, what: str) -> dict:
     s = state(kv)
     cost = float(cost_usd)
@@ -103,6 +119,11 @@ def halt(kv, reason: str) -> dict:
 
 class _Switch(BaseModel):
     enabled: bool
+    by: str = "board"
+
+
+class _Incentive(BaseModel):
+    usd: float
     by: str = "board"
 
 
@@ -136,6 +157,16 @@ def routes(app, kv, key: str | None = None) -> None:
         board(x_board_key)
         try:
             s = set_budget(kv, body.budget_usd, body.by)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        s.pop("log", None)
+        return {"ok": True, **s}
+
+    @app.post("/autonomy/incentive")
+    def post_incentive(body: _Incentive, x_board_key: str = Header("")) -> dict[str, Any]:
+        board(x_board_key)
+        try:
+            s = set_incentive(kv, body.usd, body.by)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         s.pop("log", None)

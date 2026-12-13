@@ -29,7 +29,7 @@ TITLES = {
 }
 COMPANY_KEYS = ("tick", "ticks_left", "nev", "rank", "teams", "cash", "orbit_achieved", "revenue_per_tick")
 MEMO_KEYS = ("p_success", "value_success", "value_loss", "cost_usd", "expected_earnings", "delta_nev", "verdict",
-             "ceo_override")
+             "ceo_override", "base_delta_nev", "incentive_usd", "revision")
 CLOSED_TASK_STATUSES = {"done", "closed", "cancelled", "canceled", "complete", "completed", "failed", "dropped"}
 APPROVED_STATUSES = ("approved", "approved_override")  # scoring.decide: a logged CEO override still approves
 REJECTED_STATUSES = ("rejected", "vetoed")  # a standing CFO veto is a rejection
@@ -480,10 +480,12 @@ def render_html(snap: dict) -> str:
         vote_txt = ", ".join(f"{who(k)}: {e(_fmt_val(v))}" for k, v in votes.items()) or "no votes"
         appr = ", ".join(who(x) for x in d.get("approvers") or []) or "none"
         override = " <span class=d>(CEO override)</span>" if memo.get("ceo_override") else ""
+        boost = (f"<div class=d>measured {e(fmt_money(memo.get('base_delta_nev')))} + owner incentive {e(fmt_money(memo.get('incentive_usd')))}</div>"
+                 if memo.get("incentive_usd") else "")
         drows.append(
             f"<tr><td class=n>{e(_clock(d.get('at')))}</td><td class=n>{tick(d.get('tick'))}</td><td>{who(d.get('proposer'))}</td>"
             f"<td>{e(d.get('title'))}<div class=d>{e(d.get('kind'))} · {e(_fmt_val(d.get('n_actions') or 0))} drafted actions</div></td>"
-            f"<td class=n>{e(fmt_money(d.get('cost_usd')))}</td><td class=n>{e(fmt_money(d.get('delta_nev')))}</td>"
+            f"<td class=n>{e(fmt_money(d.get('cost_usd')))}</td><td class=n>{e(fmt_money(d.get('delta_nev')))}{boost}</td>"
             f"<td class=n>{e(f'{p:.0%}') if p is not None else 'n/a'}</td>"
             f"<td>{tag(label, tone(d.get('status'), verdict))}{override}</td>"
             f"<td>{appr}<div class=d>{vote_txt}</div></td></tr>")
@@ -581,15 +583,23 @@ def render_html(snap: dict) -> str:
         a_who = f" · switched by {e(au.get('by'))} at {e(au.get('at'))}" if au.get("by") or au.get("at") else ""
         autonomy_html = (f"<section id=autonomy-panel style=\"border:2px solid {a_col};padding:8px 12px;margin:8px 0\">"
                          f"<b style=\"color:{a_col}\">{e(a_head)}</b> "
-                         f"<span class=d>budget ${_money(au.get('spent_usd'))} of ${_money(au.get('budget_usd'))} used{a_who}</span>")
+                         f"<span class=d>budget ${_money(au.get('spent_usd'))} of ${_money(au.get('budget_usd'))} used{a_who}"
+                         f" · owner launch incentive ${_money(au.get('launch_incentive_usd'))}</span>")
         if loop_d.get("guidance_form"):
             autonomy_html += (" <button onclick=\"setAutonomy(true)\">Turn ON</button> <button onclick=\"setAutonomy(false)\">Turn OFF</button>"
+                              " <button onclick=\"setIncentive()\">Set launch incentive</button>"
                               " <span id=au-out class=d></span><script>"
                               "async function setAutonomy(on){var k=document.getElementById('g-key'),o=document.getElementById('au-out');"
                               "var key=k?k.value:'';if(!key){key=prompt('Board key')||'';}if(!key){return;}"
                               "var by=prompt('Your name')||'board';"
                               "var r=await fetch('/autonomy',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Key':key},"
                               "body:JSON.stringify({enabled:on,by:by})});"
+                              "if(r.ok){location.reload();}else{o.textContent='Failed ('+r.status+')';}}"
+                              "async function setIncentive(){var k=document.getElementById('g-key'),o=document.getElementById('au-out');"
+                              "var key=k?k.value:'';if(!key){key=prompt('Board key')||'';}if(!key){return;}"
+                              "var v=prompt('Owner launch incentive in dollars (0 turns it off)');if(v===null||v===''||isNaN(Number(v))){return;}"
+                              "var r=await fetch('/autonomy/incentive',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Key':key},"
+                              "body:JSON.stringify({usd:Number(v),by:'board'})});"
                               "if(r.ok){location.reload();}else{o.textContent='Failed ('+r.status+')';}}"
                               "</script>")
         autonomy_html += "</section>"

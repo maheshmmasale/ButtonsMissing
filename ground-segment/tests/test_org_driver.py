@@ -99,7 +99,7 @@ def test_payload_flow_preflight_create_then_approve_each_step_once(env):
     assert [c[1] for c in gs.calls] == ["missions/preflight", "missions"]
     create_headers = gs.calls[1][2]
     assert create_headers["X-Swarm-Write-Key"] == "wkey" and "autonomous" in create_headers["X-Approver"]
-    assert autonomy.state(kv)["spent_usd"] == pytest.approx(241650.0)
+    assert autonomy.state(kv)["spent_usd"] == pytest.approx(206550.0)
     run(d.step(facts()))
     run(d.step(facts()))            # same step again: must not approve twice
     assert gs.approved == ["missions/org-payload-asm-9/steps/0/approve?chain=false"]
@@ -120,7 +120,8 @@ def test_unfuelled_vehicle_runs_prep_without_launch(env):
     assert st["stage"] == "prep" and st["mission_id"] == "org-prep-asm-9"
     kinds = [a["kind"] for s in gs.missions["org-prep-asm-9"]["spec"]["steps"] for a in s["actions"]]
     assert "launch_transit" not in kinds and "refuel_assembly" in kinds
-    assert "missions/preflight" not in [c[1] for c in gs.calls]
+    # one read-only probe first (does the ground segment accept the payload mission we send later?), then the create
+    assert [c[1] for c in gs.calls] == ["missions/preflight", "missions"]
 
 
 def test_reserve_and_budget_block_creation(env):
@@ -165,3 +166,79 @@ def test_no_decision_or_unconfigured(env):
     assert run(d.step(facts()))["status"] == "blocked"
     d2, _ = drv(env, FakeGS())
     assert "no approved" in run(d2.step(facts(tick=9000)))["detail"]      # decision too old
+
+
+def empty_fleet(cash=1_771_467.0, tick=4400, fresh=True):
+    return {"tick": tick, "cash": cash, "fleet_value": 0.0, "assemblies": [], "flights": {"total": 5, "failed": 0},
+            "company_id": "co-36923", "data": {"fresh": fresh}}
+
+
+def test_empty_fleet_buys_exactly_one_launcher_then_waits(env):
+    kv, org = env
+    gs = FakeGS()
+    d, t = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet(fresh=False)))                      # stale stream: never buy
+    assert st["status"] == "idle" and "not fresh" in st["detail"] and not gs.missions
+    st = run(d.step(empty_fleet()))
+    assert st["status"] == "sent" and st["stage"] == "vehicle" and list(gs.missions) == ["org-launcher-1"]
+    assert autonomy.state(kv)["spent_usd"] == pytest.approx(248861.0)
+    spec = gs.missions["org-launcher-1"]["spec"]
+    assert spec["steps"][0]["actions"][0]["blueprint_id"] == "bp_starter_lifter_mk1"
+    gs.missions["org-launcher-1"]["status"] = "DONE"
+    st = run(d.step(empty_fleet()))                                   # mission finished
+    assert st["status"] == "done"
+    t[0] += 60
+    st = run(d.step(empty_fleet()))                                   # telemetry still shows no vehicle: do not buy again
+    assert "launcher limit" in st["detail"] and list(gs.missions) == ["org-launcher-1"]
+    assert autonomy.state(kv)["spent_usd"] == pytest.approx(248861.0)
+    rows = {x["execution_id"]: x for x in __import__("ground_segment.org.execute", fromlist=["x"]).executions(org)}
+    assert rows and all(x["decision_id"] == "launch:asm-9" for x in rows.values())
+
+
+def test_launcher_is_not_bought_below_the_reserve(env):
+    kv, org = env
+    gs = FakeGS()
+    d, _ = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet(cash=1_200_000.0)))                   # 1.2M - 248,861 < 1.0M reserve
+    assert st["status"] == "waiting" and "reserve" in st["detail"] and not gs.missions
+
+
+def test_no_launcher_is_bought_when_the_ground_segment_would_refuse_the_payload_mission(env):
+    kv, org = env
+
+    class OldTemplateGS(FakeGS):
+        async def post(self, url, json=None, headers=None):
+            if url.endswith("/missions/preflight"):
+                self.calls.append(("POST", "missions/preflight", dict(headers or {})))
+                assert json["mission_id"] == "org-template-probe" and json["spec"]["name"] == "orbit-payload"
+                return Resp(200, {"checks_passed": False, "problems": [
+                    "Mission differs from the reviewed power kit template. Check program bindings, receipts, evidence and weather."]})
+            return await super().post(url, json=json, headers=headers)
+
+    gs = OldTemplateGS()
+    d, _ = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet()))
+    assert st["status"] == "waiting" and "would not accept the payload mission" in st["detail"] and not gs.missions
+    assert autonomy.state(kv)["spent_usd"] == 0.0
+
+
+def test_probe_tolerates_only_the_problems_a_missing_vehicle_causes(env):
+    kv, org = env
+
+    class RealisticGS(FakeGS):
+        async def post(self, url, json=None, headers=None):
+            if url.endswith("/missions/preflight"):
+                return Resp(200, {"checks_passed": False, "problems": [
+                    "no ok receipt binding 'bm-fdir-ad14d67d30fd' to asm-org-probe as latest vehicle autonomy",
+                    "asm-org-probe fuel outside the reviewed range", "Vehicle not healthy and idle at the home site"]})
+            return await super().post(url, json=json, headers=headers)
+
+    gs = RealisticGS()
+    d, _ = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet()))
+    assert st["status"] == "sent" and list(gs.missions) == ["org-launcher-1"]
+

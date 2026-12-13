@@ -22,7 +22,7 @@ from .world import view
 CEO_REVIEW_S = 300
 VP_REVIEW_S = 120
 STANDING_TICKS = 48        # every VP re-scores its open opportunities on fresh numbers this often (about 2 minutes)
-PROPOSING = ("vehicle_idle_on_pad", "vehicle_needs_fuel", "no_revenue_asset", "rfp_open", "no_revenue_line")
+PROPOSING = ("vehicle_idle_on_pad", "vehicle_needs_fuel", "no_launch_vehicle", "no_revenue_asset", "rfp_open", "no_revenue_line")
 STALE_TASK_TICKS = 300     # reminder tasks this far past due are expired so they stop counting as workload
 STALE_TASK_PREFIXES = ("att:", "gonogo:", "err:", "fdir:")
 VPS = ["vp_launch", "vp_orbital", "vp_markets", "cfo", "vp_infra", "vp_ventures"]
@@ -111,7 +111,8 @@ class Company:
             return "no"
         if agent == "ceo":   # the CEO funds positive-ΔNEV bets inside the proposer's goal budget
             budgets = [_n(g.get("budget_usd")) for g in self.org.goals(proposal["proposer"])]
-            return "yes" if not budgets or proposal["cost_usd"] <= max(budgets) else "no"
+            room = (max(budgets) if budgets else 0.0) + _n(memo.get("incentive_usd"))   # an owner incentive widens the envelope
+            return "yes" if not budgets or proposal["cost_usd"] <= room else "no"
         if agent != proposal["proposer"]:   # an affected VP agrees only if it has capacity (work not yet past due)
             live = [t for t in self.org.tasks(org=agent, status="open") if t.get("due_tick") is None or t["due_tick"] >= self.tick]
             return "yes" if len(live) < 6 else "no"
@@ -143,6 +144,9 @@ class Company:
         reports = self.org.latest_reports()
         tight = reports.get("cfo", {}).get("status") == "red"   # reserve under pressure: halve discretionary budgets
         scale = 0.5 if tight else 1.0
+        said = ((self.org.db.get_cache("org_ceo_directive") or {}).get("data")) or {}
+        if not tight and said.get("budget_scale") in ("0.5", "1.0", "1.5") and 0 <= t - int(_n(said.get("tick"))) <= 600:
+            scale = float(said["budget_scale"])   # the CEO's own review widens or narrows the envelopes, in fixed steps only
         self.org.set_goal("ceo", "ceo", "Maximize NEV at match end", "nev", round(nev + 250_000, 0), t, deadline_tick=t + min(1200, left))
         plan = [
             ("vp_launch", "Launch the ready vehicle and keep it alive in orbit", "vehicles_in_orbit", 1, 600, 400_000),
@@ -182,6 +186,47 @@ class Company:
             messages.send(self.org, "alert", owner, "ceo", t, {"severity": "high", "summary": item["summary"][:200]})
         self.org.add_task(owner, "ic", f"Follow up: {item['summary'][:120]}", t, due_tick=t + 120, task_id=f"att:{key}")
 
+    def launch_incentive(self) -> float:
+        """Owner-set value of one launch (portal, board key). 0 unless the owner raised it."""
+        try:
+            from . import autonomy
+            return max(0.0, float(autonomy.state(self.org.db).get("launch_incentive_usd") or 0.0))
+        except Exception:  # noqa: BLE001 - no incentive is the safe reading
+            return 0.0
+
+    def _launch_odds(self) -> dict:
+        """P(a launched asset is still alive at match end) from our own record: reached orbit x survived in orbit."""
+        fl = view("vp_launch", self.facts).get("flights") or {}
+        total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
+        reached = max(0, total - failed)
+        alive = min(reached, len([a for a in self.facts.get("assemblies") or [] if a.get("off_earth")]))
+        p_orbit, p_survive = _laplace(reached, total), _laplace(alive, reached)
+        return {"p": round(p_orbit * p_survive, 3),
+                "source": f"reached orbit {reached}/{total} x still alive in orbit {alive}/{reached}, each with Laplace smoothing"}
+
+    def _vp_launch_no_launch_vehicle(self, item):
+        """Empty fleet: propose the whole campaign (buy a launcher, fuel it, fly the power kit). Scored on our own record."""
+        t, odds = self.tick, self._launch_odds()
+        lifter, kit = k.LAUNCHER_COST_USD, k.POWER_KIT2_COST_USD
+        price = self.ask("vp_launch", "vp_markets", "price_quote", {"item": "beamed_energy", "node": "leo_equatorial"})
+        unit = _n(price.get("unit_price"))
+        self.propose({
+            "id": "launch:campaign", "proposer": "vp_launch", "kind": "launch_payload", "new_business": False, "affected": ["vp_orbital"],
+            "title": "Launch campaign: buy a launcher, fuel it and fly the power kit to leo_equatorial",
+            "cost_usd": round(lifter + k.FUEL_LOAD_USD + kit * (1 + k.INSURANCE_PREMIUM), 2),
+            "p_success": odds["p"],
+            "value_success": round(k.SALVAGE_FACTOR * lifter + k.APPRAISAL * kit, 2), "value_loss": 0.0,
+            "earnings_per_tick": round(k.POWER_KIT2_MWH_PER_TICK * unit, 2), "ticks_to_revenue": 60,
+            "incentive_usd": self.launch_incentive(),
+            "actions": [{"kind": "launch_transit", "assembly_id": "new-launcher", "destination_node": "leo_equatorial", "launch_azimuth_deg": 87.5}],
+            "sources": {"p_success": odds["source"],
+                        "value_success": f"launcher at {k.SALVAGE_FACTOR} x cost (fleet value) + kit at {k.APPRAISAL} x cost (appraisal assumption, #97)",
+                        "value_loss": "everything at risk is already in cost; the 45% insurance pays only on a launch failure and is not counted",
+                        "cost_usd": "launcher receipt seq 5091 + fuel receipts + kit receipt seq 5111 with the 8% premium (org/constants.py)",
+                        "earnings_per_tick": f"vp_markets price_quote {unit} ({price.get('trend')}) x {k.POWER_KIT2_MWH_PER_TICK} MWh/tick (unverified output)"}})
+        self.org.add_task("vp_launch", "launch_director", "Run the launch campaign when it is approved: launcher, fuel, power kit", t,
+                          due_tick=t + 300, task_id="campaign:launcher")
+
     def _vp_launch_vehicle_idle_on_pad(self, item):
         v, t = view("vp_launch", self.facts), self.tick
         cands = [a for a in v.get("assemblies") or [] if not a.get("off_earth") and not a.get("in_transit")
@@ -195,27 +240,27 @@ class Company:
             age = t - int(_n(prior.get("tick")))
             if prior["status"] == "approved" and age < 400:   # an approved launch stays put while the driver works on it
                 return
-        fl = v.get("flights") or {}
-        total, failed = int(_n(fl.get("total"))), int(_n(fl.get("failed")))
+        odds = self._launch_odds()
         price = self.ask("vp_launch", "vp_markets", "price_quote", {"item": "beamed_energy", "node": "leo_equatorial"})
         unit = _n(price.get("unit_price"))
         hull = _n(self.facts.get("fleet_value"), 200_000.0)
         fuelled = asm.get("fuel_t") is not None and _n(asm.get("fuel_t")) >= 1
-        kit = k.POWER_KIT_COST_USD
+        kit = k.POWER_KIT2_COST_USD
         self.propose({
             "id": f"launch:{aid}", "proposer": "vp_launch", "kind": "launch_payload", "new_business": False, "affected": ["vp_orbital"],
             "title": f"Fly the power-beaming kit on {aid} to leo_equatorial",
             "cost_usd": round(kit * (1 + k.INSURANCE_PREMIUM) + (0.0 if fuelled else k.FUEL_LOAD_USD), 2),
-            "p_success": _laplace(total - failed, total),
+            "p_success": odds["p"],
+            "incentive_usd": self.launch_incentive(),
             "value_success": round(k.APPRAISAL * kit, 2),
             "value_loss": max(0.0, round(hull - k.INSURANCE_PAYOUT * kit, 2)),
-            "earnings_per_tick": round(k.POWER_KIT_MWH_PER_TICK * unit, 2), "ticks_to_revenue": 40,
+            "earnings_per_tick": round(k.POWER_KIT2_MWH_PER_TICK * unit, 2), "ticks_to_revenue": 40,
             "actions": [{"kind": "launch_transit", "assembly_id": aid, "destination_node": "leo_equatorial", "launch_azimuth_deg": 87.5}],
-            "sources": {"p_success": f"flight record {total - failed}/{total}, Laplace",
+            "sources": {"p_success": odds["source"],
                         "value_success": f"{k.APPRAISAL} x kit cost (appraisal assumption, #97)",
                         "value_loss": "leaderboard fleet_value less insured part of the kit (45% payout)",
                         "cost_usd": "kit cost + 8% insurance premium (org/constants.py)" + ("" if fuelled else " + fuel load receipts"),
-                        "earnings_per_tick": f"vp_markets price_quote {unit} ({price.get('trend')}) x {k.POWER_KIT_MWH_PER_TICK} MWh/tick"}})
+                        "earnings_per_tick": f"vp_markets price_quote {unit} ({price.get('trend')}) x {k.POWER_KIT2_MWH_PER_TICK} MWh/tick (unverified output)"}})
         self.org.add_task("vp_launch", "human:launch_director", "Watch the autonomous payload launch (go/no-go is automatic when autonomy is on)", t,
                           due_tick=t + 200, task_id=f"gonogo:{aid}")
 

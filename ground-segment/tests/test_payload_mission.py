@@ -116,7 +116,7 @@ class World:
                 if not self.sim.deploy_ok:
                     self.packet("action_receipt", {"ok": False, "summary": f"deploy_kit '{a['kit_id']}' refused: kit not at node"})
                     continue
-                s, created = f"deployed kit '{a['kit_id']}' as '{a['label']}' ({self.sim.deploy_created})", self.sim.deploy_created
+                s, created = f"deployed kit kit-900 as '{a['label']}' ({self.sim.deploy_created}) at leo_equatorial", self.sim.deploy_created
             elif k == "upload_site_autonomy":
                 s, created = f"compiled & uploaded Edge Site Autonomy '{a['name']}' (edge-2)", "edge-2"
             elif k == "bind_site_autonomy":
@@ -151,7 +151,7 @@ def test_spec_starts_at_kit_blueprint_with_approvals_and_stricter_weather():
     assert all(s["approval"] is True for s in spec["steps"]) and check_payload_spec(spec) == []
     launch = spec["steps"][LAUNCH]
     assert launch["require_weather"] == "clear;max_shear_ms=30;max_lightning=0.1"  # Ryan's 0.10, not Dan's 0.15
-    assert launch["actions"][0]["kits"] == ["bm-power-kit-2"] and launch["actions"][0]["weather_override"] is False
+    assert launch["actions"][0]["kits"] == ["bm-power-kit-3"] and launch["actions"][0]["weather_override"] is False
     assert spec["ascent_sha12"] == "422c9f3efeac" and spec["payload_fdir_sha12"] == "2fcedd98933f"
     assert spec["steps"][LAUNCH]["preapprove"] == ["kit_deploy", "bind_payload_fdir"]
     assert spec["steps"][LAUNCH]["evidence"]["match"]["assembly_id"] == ASM
@@ -546,7 +546,7 @@ def test_replayed_seq_4362_refusal_blocks_at_once_with_its_summary(tmp_path):
     w.tick()                                  # the refusal arrives and is processed in this tick
     m = w.mission()
     assert m["status"] == "BLOCKED", m
-    assert m["last_error"].startswith("receipt_failed: blueprint 'bm-power-leo-2' requires Vacuum Orbital Shipyard")
+    assert m["last_error"].startswith(f"receipt_failed: blueprint '{PowerKit.blueprint_name}' requires Vacuum Orbital Shipyard")
     assert "outcome unknown" not in m["last_error"]
 
 

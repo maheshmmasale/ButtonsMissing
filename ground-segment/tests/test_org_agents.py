@@ -98,7 +98,7 @@ def test_unfuelled_vehicle_raises_need_and_launch_cost_includes_fuel(tmp_path):
     assert any(i["kind"] == "vehicle_needs_fuel" for st in ("open", "handled") for i in org.attention(status=st))
     launch = {x["decision_id"]: x for x in org.decisions()}["launch:asm-2"]
     assert launch["kind"] == "launch_payload"
-    assert launch["cost_usd"] >= k.POWER_KIT_COST_USD * (1 + k.INSURANCE_PREMIUM) + k.FUEL_LOAD_USD - 1
+    assert launch["cost_usd"] >= k.POWER_KIT2_COST_USD * (1 + k.INSURANCE_PREMIUM) + k.FUEL_LOAD_USD - 1
 
 
 def test_same_condition_is_not_redecided_every_pulse_and_portal_renders(tmp_path):
@@ -108,3 +108,29 @@ def test_same_condition_is_not_redecided_every_pulse_and_portal_renders(tmp_path
     page = render_html(snap)
     assert "SHADOW" in page and "power-beaming kit" in page
     assert len(org.tasks()) >= 1
+
+
+def test_empty_fleet_proposes_the_campaign_and_only_the_owner_incentive_approves_it(tmp_path):
+    import pytest
+
+    from ground_segment.org import autonomy
+
+    db, org, company = run(tmp_path)
+    facts = {**build_facts(db), "assemblies": [], "flights": {"total": 5, "failed": 0, "last_outcome": "success", "last_tick": 90}}
+    item = {"org": "vp_launch", "kind": "no_launch_vehicle", "key": "no_launch_vehicle", "severity": "medium", "summary": "fleet empty"}
+    company.facts = facts
+    company._vp_launch_no_launch_vehicle(item)
+    d = {x["decision_id"]: x for x in org.decisions()}["launch:campaign"]
+    assert d["kind"] == "launch_payload" and d["status"] != "approved"
+    assert d["votes"]["ceo"] == "no"          # $587,632 is outside the launch org's $400,000 envelope
+    assert d["cost_usd"] == pytest.approx(k.LAUNCHER_COST_USD + k.FUEL_LOAD_USD + k.POWER_KIT2_COST_USD * (1 + k.INSURANCE_PREMIUM))
+    assert d["memo"]["p_success"] == pytest.approx((6 / 7) * (1 / 7), abs=0.002)       # reached orbit 5/5, alive in orbit 0/5
+    assert "incentive_usd" not in d["memo"]
+
+    autonomy.set_incentive(db, 900_000.0, "owner")
+    company._vp_launch_no_launch_vehicle(item)
+    d = {x["decision_id"]: x for x in org.decisions()}["launch:campaign"]
+    assert d["status"] == "approved", (d["votes"], d["memo"])
+    assert d["memo"]["incentive_usd"] == 900_000.0 and d["delta_nev"] == pytest.approx(d["memo"]["base_delta_nev"] + 900_000.0)
+    assert d["votes"]["ceo"] == "yes"         # the owner incentive widens the envelope
+

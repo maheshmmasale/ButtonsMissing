@@ -18,6 +18,11 @@ POWER_KIT_COST_USD = 223_750.0    # catalog import_cost 34k + 2 x 68k + 9k = 179
 POWER_KIT_MASS_T = 11.6           # catalog mass_t 3.0 + 2 x 3.8 + 1.0
 POWER_KIT_MWH_PER_TICK = 2.97     # 840 kW x 8.64 h x 0.62 x 0.66 / 1000
 
+LAUNCHER_BLUEPRINT = "bp_starter_lifter_mk1"   # Starter Lifter Mk-I: the only vehicle our ascent program is qualified on
+LAUNCHER_COST_USD = 248_861.0     # our build receipts seq 2231, 5091, 5156: the same price all three times
+POWER_KIT2_COST_USD = 191_250.0   # our receipt seq 5111: the Earth-buildable power kit (4 solar arrays, 2 beamers, radiator), 11.0 t
+POWER_KIT2_MWH_PER_TICK = 1.70    # UNVERIFIED: 480 kW x 8.64 h x 0.62 x 0.66 / 1000, same coupling as the v1 kit; no beamed revenue seen yet
+
 FUEL_LOAD_USD = 132_221.0         # our receipts at ticks 2388-2390: LOX 80,241 + LCH4 39,329 + LH2 12,651
 INSURANCE_PREMIUM = 0.08          # catalog economy.company.hull_insurance_premium
 INSURANCE_PAYOUT = 0.45           # catalog economy.company.hull_insurance_payout

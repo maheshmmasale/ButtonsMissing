@@ -37,6 +37,10 @@ def score_proposal(proposal: dict, cash: float | None, ticks_left: int) -> dict:
     memo = delta_nev(proposal.get("p_success"), proposal.get("value_success"), proposal.get("value_loss"),
                      proposal.get("cost_usd"), proposal.get("earnings_per_tick") or 0.0, ticks_left,
                      proposal.get("ticks_to_revenue") or 0)
+    incentive = proposal.get("incentive_usd") or 0.0
+    if incentive:   # owner-set strategic value (for example for launches): shown separately, never mixed into the measured terms
+        inc = _num("incentive_usd", incentive)
+        memo = {**memo, "base_delta_nev": memo["delta_nev"], "incentive_usd": round(inc, 2), "delta_nev": round(memo["delta_nev"] + inc, 2)}
     sources = dict(proposal.get("sources") or {})
     missing = [k for k in SOURCED_INPUTS if not sources.get(k)]
     reserve_after = None if cash is None else round(cash - memo["cost_usd"], 2)
