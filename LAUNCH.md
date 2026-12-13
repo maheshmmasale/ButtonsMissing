@@ -15,6 +15,15 @@ One command: `scripts/launch.py` (code: `ground-segment/ground_segment/launch.py
 5. Waits for weather: **clear only, lightning < 15 %, shear < 30 m/s, never `weather_override`** (Dan's rule).
 6. Launches to `leo_equatorial` at azimuth 87.5° and waits for the flight result.
 
+The target, azimuth and qualified ascents depend on the token's home spaceport (`SITES` in `launch.py`):
+
+| Home spaceport | Target | Azimuth | Qualified from that pad | Writer lease |
+|---|---|---|---|---|
+| `earth_pacific_sea_alpha` (team) | `leo_equatorial` | 87.5° | 0 t `b62521931af0`, 10 t `6b0e39ecdbef` | team PostgreSQL lease required |
+| `earth_sardinia` | `leo_return` | 53.72° | 0 t `7ce7f324245b` only | none (another company) |
+
+An ascent qualified from one pad is not qualified from another: the rotational assist differs with latitude.
+
 It only calls free endpoints (`whoami`, `stream`) plus the actions it sends. It never calls the metered `/state` or `/telemetry`.
 
 ## On your laptop
@@ -41,7 +50,7 @@ python3 scripts/launch.py --assembly asm-38246 --payload 0 --go    # live: type 
 | `a refusal appeared right after X that doesn't name this step` | Possibly another writer's refusal. Check `/events`. If it was yours, re-run with `--retry-step X`; otherwise re-run as is. |
 | `weather data is stale` | The server tick hasn't advanced for 30 s. Wait, or check the server status. |
 | `is not ready: node=... in_transit=... health=...` | The vehicle isn't idle and healthy on `earth_pacific_sea_alpha`. |
-| `home spaceport is ...` | Wrong team token. |
+| `home spaceport is ...; no launch profile` | Wrong token, or a pad with no entry in `SITES` yet. |
 | `no receipt ... within` | The action may have run. Check `/events`, then re-run: same keys, so the server won't double-execute. |
 | `already ran in an earlier attempt ... can't be proven` | Re-run without the resume file and the old receipt has left the 16-tick window. Check `/events`; if it really failed, `--retry-step NAME`. |
 | `flight ... ended 'X'` | The launch happened and failed. Read the diagnostic and don't re-run blindly. |

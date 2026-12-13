@@ -20,6 +20,8 @@ ASM = "asm-38246"
 class FakeGame:
     """Free endpoints + a gate. Executes actions on the next 'tick' and emits receipts like the live server."""
 
+    home, report_home = "earth_pacific_sea_alpha", False   # report_home: whoami carries home_spaceport_id
+
     def __init__(self, weather=None, fuel=0.0, launch_outcome="success", refuse=None, launch_weather=None, frozen=False):
         self.frozen = frozen
         self.foreign_refusal: set[str] = set()   # kinds after which ANOTHER writer's refusal arrives instead of ours
@@ -38,7 +40,7 @@ class FakeGame:
 
     def _pulse(self):
         self._emit("telemetry_pulse", {"tick": self.tick, "assemblies": [
-            {"assembly_id": ASM, "node_id": "earth_pacific_sea_alpha", "in_transit": False, "health": 1.0, "fuel_t": self.fuel}]})
+            {"assembly_id": ASM, "node_id": self.home, "in_transit": False, "health": 1.0, "fuel_t": self.fuel}]})
 
     # urllib opener for GETs
     def __call__(self, req, timeout=None):
@@ -52,7 +54,8 @@ class FakeGame:
             else:
                 wx = self.weather.pop(0) if len(self.weather) > 1 else self.weather[0]
             body = {"tick": self.tick, "cash_usd": 3_600_000.0, "stream_latest_seq": self.seq,
-                    "home_spaceport": {"id": "earth_pacific_sea_alpha", "weather": wx}}
+                    "home_spaceport": {"id": self.home, "weather": wx},
+                    **({"home_spaceport_id": self.home} if self.report_home else {})}
         elif u.path == "/v1/company/stream":
             after = int(urllib.parse.parse_qs(u.query)["after_seq"][0])
             body = {"packets": [p for p in self.packets if p["seq"] > after]}
@@ -175,7 +178,7 @@ def test_weather_hold_then_go_and_hold_timeout(tmp_path):
     assert game.posts[-1][1][0]["kind"] == "bind_flight_software"  # launch never sent
 
 
-def test_hash_mismatch_and_missing_fdir_refuse_before_any_call(tmp_path):
+def test_hash_mismatch_and_missing_fdir_refuse_before_any_post(tmp_path):
     game = FakeGame()
     with pytest.raises(L.Stop, match="FDIR program sha12"):
         L.run(_args(tmp_path, go=True, fdir_sha="000000000000"), _api(game), game, out=lambda *_: None)
@@ -185,7 +188,43 @@ def test_hash_mismatch_and_missing_fdir_refuse_before_any_call(tmp_path):
         L.run(_args(tmp_path, go=True, fdir_sha=""), _api(game), game, out=lambda *_: None)
     with pytest.raises(L.Stop, match="0 or 10"):
         L.run(_args(tmp_path, go=True, payload="5"), _api(game), game, out=lambda *_: None)
-    assert game.posts == [] and game.paths == []
+    assert game.posts == [] and set(game.paths) <= {"/v1/company/whoami"}   # whoami (free) picks the site first
+
+
+class Sardinia(FakeGame):
+    home, report_home = "earth_sardinia", True
+
+
+def test_site_profile_comes_from_whoami(tmp_path, monkeypatch):
+    from astrokit.azimuth import launch_azimuth_deg
+    from ground_segment.gate import DirectGate
+
+    sard = L.SITES["earth_sardinia"]
+    assert abs(sard["azimuth_deg"] - launch_azimuth_deg(39.66, 51.64)) < 0.01
+    assert sard["corridor"][0] <= sard["azimuth_deg"] <= sard["corridor"][1]
+    # an ascent qualified from the Pacific pad is NOT qualified from Sardinia
+    with pytest.raises(L.Stop, match="refused at earth_sardinia: .*not HITL-qualified"):
+        L.run(_args(tmp_path, go=True), _api(Sardinia()), None, out=lambda *_: None)
+    asc = sha12(Path(L.ASCENT_FILES[0]).read_text(encoding="utf-8"))
+    monkeypatch.setitem(L.SITES, "earth_sardinia", {**sard, "qualified": {asc: 0.0}})
+    game = Sardinia()
+    assert L.run(_args(tmp_path, go=True), _api(game), game, out=lambda *_: None) == 0
+    launch = game.posts[-1][1][0]
+    assert (launch["destination_node"], launch["launch_azimuth_deg"]) == ("leo_return", 53.72)
+    # another company's token never needs the team's PostgreSQL writer lease; the team's still does
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    local = L.make_gate("https://sim.example", "sr-x", shared_writer=False)
+    assert type(local) is DirectGate and local.client.writer.valid()   # client refuses remote posts without a writer
+    with pytest.raises(L.Stop, match="local writer lock"):
+        L.make_gate("https://sim.example", "sr-x", shared_writer=False)
+    local.client.writer.close()
+    with pytest.raises(L.Stop, match="PostgreSQL"):
+        L.make_gate("https://sim.example", "sr-x")
+    game = Sardinia()
+    game.home = "earth_kourou"
+    with pytest.raises(L.Stop, match="no launch profile"):
+        L.run(_args(tmp_path), _api(game), game, out=lambda *_: None)
+    assert game.posts == []
 
 
 def test_refused_step_stops_and_resume_skips_done_steps(tmp_path):

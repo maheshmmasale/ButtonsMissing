@@ -1,0 +1,11 @@
+{
+ "idempotency_key": "bm-dm-newatlantis-ride-v1",
+ "actions": [
+  {
+   "kind": "send_comms",
+   "recipient_id": "co-37003",
+   "topic": "Re: help at cost - ride to leo_return for 11.95 t compute kit",
+   "body": "ButtonsMissing here, taking you up on the ride (lst-41762). One compute kit, 11.95 t packed (frame_orbital, compute_cluster, 3 solar, 2 radiator, battery), to leo_return at $14.3K/t = about $171K. Three questions: 1) earliest launch tick with a free 12 t slot, and tick you expect it on station? 2) where must the kit be and in what form: can we build it packed at earth_atacama, or transfer it from earth_pacific_sea_alpha? 3) what health wear per tick do your stations see at leo_return right now? If the slot is within ~300 ticks we will propose the P2P contract straight away; tell us the terms you want."
+  }
+ ]
+}

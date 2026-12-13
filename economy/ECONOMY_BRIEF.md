@@ -2,8 +2,7 @@
 
 For Edward, from Ryan. Written 10:15 AM, before the match server URL was posted.
 Everything here comes from the published docs; nothing has been checked against the
-live server yet, except the three answers in section 6, added later.
-**[C]** = stated in the docs, **[I]** = our inference, **[?]** = unknown.
+live server yet. **[C]** = stated in the docs, **[I]** = our inference, **[?]** = unknown.
 
 ## 1. What we are optimizing
 
@@ -25,13 +24,13 @@ What follows from it **[I]**:
 - A lost vehicle drops to 0.05x. Launch failure is the largest single NEV risk we control.
 - Escrowed cash (resting buy orders, RFP bonds, contract payments) still counts. Bidding does not cost NEV unless we default.
 - Borrowing does not raise NEV: cash and debt rise together, minus the 2% fee and interest.
-- Not stated: how assets are appraised and the stockpile haircut. The home pad and starter rocket appear to count for nothing (section 6, answer 2).
+- Not stated: how assets are appraised, the stockpile haircut, and whether the home pad and starter rocket count.
 
 ## 2. Starting position
 
 | Item | Value | Status |
 |---|---|---|
-| Cash | $4,000,000, not counting the credit line | [C], confirmed in section 6 |
+| Cash | $4,000,000 | [C], see open question 1 |
 | Venture credit line | $1.0M, rising to $2.5M after first Earth orbit | [C] |
 | Rocket | Starter Lifter Mk-I `asm_starter_lifter_1`, 13.5 t to LEO, dry tanks, empty flight computer | [C] |
 | Stage fuels | Stage 1 methalox, Stage 2 hydrolox | [C] |
@@ -101,20 +100,15 @@ The dollar inputs are placeholders until we read the catalog.
 
 Not running yet: the recorder and snapshot need `SR_SERVER_URL` and `SR_TOKEN`.
 
-## 6. Top three open questions, with answers so far
+## 6. Top three open questions
 
 1. **Is the $1.0M credit line inside the $4M or on top of it?** The quickstart says
    starting cash "includes" the credit line. If inside, real equity is $3M. The first
    `whoami` answers it: compare `cash_usd`, `net_economic_value`, and `credit_debt`.
-   **Answer: the $1M is not included.** The $4M is all ours and the credit line sits on top of it.
 2. **How are assets appraised?** Build cost, market value, or something else, and do
    the starter rocket and home pad count? NEV minus cash at tick 0 tells us.
-   **Answer: NEV at tick 0 is $4M.** That equals starting cash, so the starter rocket
-   and home pad add nothing **[I]**. How built assets are appraised is still unknown.
 3. **How fast do ticks run in real time, and how many will there be before judging?**
    This sets how many ticks any revenue source can earn, and what debt costs.
-   **Answer: I don't know the rate, but ticks run very fast.** The number of ticks
-   before judging is still unknown.
 
 ## What I need from you
 

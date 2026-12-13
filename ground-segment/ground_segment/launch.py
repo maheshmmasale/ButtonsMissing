@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
 import sys
@@ -57,6 +58,19 @@ FLIGHT_TIMEOUT_S = 300.0
 STATE_DIR = Path(os.path.expanduser("~/.buttonsmissing"))
 HOME_SPACEPORT = "earth_pacific_sea_alpha"
 MAX_TICK_AGE_S = 30.0
+# Launch profile per home spaceport (whoami picks it). `qualified` = ascent sha12 -> payload t, HITL-qualified
+# FROM THAT PAD (rotational assist differs by latitude). `shared_writer` = this is the team company, so writes
+# need the team's PostgreSQL writer lease; another company's token has nothing to do with that lease.
+SITES: dict[str, dict[str, Any]] = {
+    HOME_SPACEPORT: {"destination": "leo_equatorial", "azimuth_deg": 87.5, "corridor": (0.0, 180.0),
+                     "qualified": QUALIFIED_ASCENT, "shared_writer": True},
+    # lat 39.66 N: lowest direct inclination is 39.66, so leo_return (51.64 deg) is the only LEO shell without a
+    # plane change. 53.72 = astrokit.azimuth.launch_azimuth_deg(39.66, 51.64), ascending node.
+    "earth_sardinia": {"destination": "leo_return", "azimuth_deg": 53.72, "corridor": (50.0, 165.0),
+                       # 7ce7f324245b = ascent_starter_0t.py: flight stand from earth_sardinia az 53.72, 30 m/s shear,
+                       # 0 t -> 247.9 x 277.2 km (2026-12-12, co-44287). 10 t is not stand-qualified from here.
+                       "qualified": {"7ce7f324245b": 0.0}, "shared_writer": False},
+}
 
 
 class Stop(Exception):
@@ -109,7 +123,7 @@ class Api:
         return self._req("GET", "/v1/company/stream", {"after_seq": int(after_seq), "limit": 500}).get("packets") or []
 
 
-def make_gate(base_url: str, token: str):
+def make_gate(base_url: str, token: str, shared_writer: bool = True):
     """The production ActionGate: DirectGate over the async SpaceRaceClient (needs httpx)."""
     from .client import SpaceRaceClient
     from .config import Settings
@@ -122,6 +136,15 @@ def make_gate(base_url: str, token: str):
         return DirectGate(SpaceRaceClient(settings))
     from .config import load_settings
     from .writer import Writer
+    if not shared_writer:
+        # Another company: single writer per machine via Writer's file lock, not the team's PostgreSQL lease.
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        settings = dataclasses.replace(settings, db_path=str(STATE_DIR / "local"))
+        client = SpaceRaceClient(settings)
+        client.writer = Writer(settings)
+        if not client.writer.acquire():
+            raise Stop("Another launcher on this machine holds the local writer lock")
+        return DirectGate(client)
     from .policy import unattended
 
     shared = load_settings()
@@ -310,11 +333,21 @@ def load_programs(args: argparse.Namespace, out) -> tuple[float, Path, str, Path
 def run(args: argparse.Namespace, api: Api | None, gate: Any = None, out=print, ask=input) -> int:
     payload, asc_path, ascent, fdir_path, fdir, fdir_sha = load_programs(args, out)
     weather = WEATHER_ISSUE_47 if args.weather == "issue47" else WEATHER_DAN
+    me = api.whoami() if api is not None else {}
+    home = me.get("home_spaceport_id") or HOME_SPACEPORT
+    if home not in SITES:
+        raise Stop(f"this token's home spaceport is {home}; no launch profile for it (known: {', '.join(SITES)}): "
+                   "wrong team token?")
+    site = SITES[home]
     try:
         spec = first_orbit_mission(ascent_source=ascent, fdir_source=fdir, fdir_sha12=fdir_sha,
-                                   assembly_id=args.assembly, payload_t=payload, kits=args.kit or None, weather=weather)
+                                   assembly_id=args.assembly, payload_t=payload, kits=args.kit or None, weather=weather,
+                                   destination=site["destination"], azimuth_deg=site["azimuth_deg"],
+                                   qualified=site["qualified"], corridor=site["corridor"])
     except MissionRefused as exc:
-        raise Stop(f"refused: {exc}") from None
+        raise Stop(f"refused at {home}: {exc}") from None
+    if args.go and gate is None:
+        gate = make_gate(api.base, api.token, site["shared_writer"])
 
     state_path = STATE_DIR / f"launch-{args.assembly}.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
@@ -336,7 +369,7 @@ def run(args: argparse.Namespace, api: Api | None, gate: Any = None, out=print, 
     out("ButtonsMissing orbit launch")
     out(f"  vehicle   {args.assembly}   payload {payload:g} t   -> {steps[-1]['actions'][0]['destination_node']} "
         f"az {steps[-1]['actions'][0]['launch_azimuth_deg']}")
-    out(f"  ascent    {asc_path.name} sha12 {spec['ascent_sha12']} (HITL-qualified for {QUALIFIED_ASCENT[spec['ascent_sha12']]:g} t)")
+    out(f"  ascent    {asc_path.name} sha12 {spec['ascent_sha12']} (HITL-qualified for {site['qualified'][spec['ascent_sha12']]:g} t from {home})")
     out(f"  FDIR      {fdir_path.name} sha12 {fdir_sha}{' (autonomy stand: qualified)' if fdir_sha in QUALIFIED_FDIR else '  (NOT stand-qualified)'}")
     out(f"  weather   {'/'.join(weather.allowed)}, shear < {weather.max_shear_ms:g} m/s, lightning < {100 * weather.max_lightning:.0f}%, no override")
 
@@ -346,13 +379,10 @@ def run(args: argparse.Namespace, api: Api | None, gate: Any = None, out=print, 
             out(f"  - {s['name']}: {json.dumps([{k: v for k, v in a.items() if k != 'source'} for a in s['actions']])}")
         return 0
 
-    me = api.whoami()
-    if me.get("home_spaceport_id") and me.get("home_spaceport_id") != HOME_SPACEPORT:
-        raise Stop(f"this token's home spaceport is {me.get('home_spaceport_id')}, not {HOME_SPACEPORT}: wrong team token?")
     asm = latest_assembly(api, me, args.assembly)
     if asm is None:
         raise Stop(f"{args.assembly} is not in recent telemetry. Check the id (dashboard Fleet panel) and that it is on the pad.")
-    if asm.get("node_id") != HOME_SPACEPORT or asm.get("in_transit") or (asm.get("health") or 0) < 0.9 or asm.get("has_fault"):
+    if asm.get("node_id") != home or asm.get("in_transit") or (asm.get("health") or 0) < 0.9 or asm.get("has_fault"):
         raise Stop(f"{args.assembly} is not ready: node={asm.get('node_id')} in_transit={asm.get('in_transit')} "
                    f"health={asm.get('health')} fault={asm.get('has_fault')}")
     label = str(asm.get("label") or "")
@@ -494,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     url = os.environ.get("SPACERACE_API_URL") or DEFAULT_URL
     api = Api(url, token) if token else None
     try:
-        return run(args, api, make_gate(url, token) if args.go else None)
+        return run(args, api)
     except Stop as exc:
         print(f"\nSTOP: {exc}", file=sys.stderr)
         return 1

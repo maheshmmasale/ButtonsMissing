@@ -181,13 +181,16 @@ def first_orbit_mission(
     capacity_t: float = STARTER_CAPACITY_T,
     destination: str = DESTINATION,
     azimuth_deg: float = AZIMUTH_DEG,
+    qualified: dict[str, float] | None = None,       # another pad's HITL-qualified ascents (launch.SITES)
+    corridor: tuple[float, float] = CORRIDOR,
 ) -> dict[str, Any]:
     """Spec: buy x3 -> refuel -> FDIR upload+bind -> ascent upload+bind -> launch (+flight_playback)."""
     asc = sha12(ascent_source)
-    if asc not in QUALIFIED_ASCENT:
-        raise MissionRefused(f"ascent sha12 {asc} is not HITL-qualified (known: {sorted(QUALIFIED_ASCENT)})")
-    if abs(QUALIFIED_ASCENT[asc] - payload_t) > 1e-9:
-        raise MissionRefused(f"ascent {asc} was qualified with {QUALIFIED_ASCENT[asc]:g} t, not {payload_t:g} t")
+    qualified = QUALIFIED_ASCENT if qualified is None else qualified
+    if asc not in qualified:
+        raise MissionRefused(f"ascent sha12 {asc} is not HITL-qualified (known: {sorted(qualified)})")
+    if abs(qualified[asc] - payload_t) > 1e-9:
+        raise MissionRefused(f"ascent {asc} was qualified with {qualified[asc]:g} t, not {payload_t:g} t")
     if not fdir_source or not fdir_sha12:
         raise MissionRefused("no site-autonomy (FDIR) program: the next orbit must not fly without one (#45)")
     if sha12(fdir_source) != fdir_sha12:
@@ -195,8 +198,8 @@ def first_orbit_mission(
     for src, what in ((ascent_source, "ascent"), (fdir_source, "FDIR")):
         if len(src.encode("utf-8")) > VM_SOURCE_MAX_B:
             raise MissionRefused(f"{what} source > {VM_SOURCE_MAX_B} B")
-    if not CORRIDOR[0] <= azimuth_deg <= CORRIDOR[1]:
-        raise MissionRefused(f"azimuth {azimuth_deg} outside corridor {CORRIDOR}")
+    if not corridor[0] <= azimuth_deg <= corridor[1]:
+        raise MissionRefused(f"azimuth {azimuth_deg} outside corridor {corridor}")
 
     buy, refuel = fuel_plan(stages, capacity_t)
     fdir_name, asc_name = f"bm-fdir-{fdir_sha12}", f"bm-ascent-{asc}"
