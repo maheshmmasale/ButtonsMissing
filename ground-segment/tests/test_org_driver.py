@@ -120,7 +120,8 @@ def test_unfuelled_vehicle_runs_prep_without_launch(env):
     assert st["stage"] == "prep" and st["mission_id"] == "org-prep-asm-9"
     kinds = [a["kind"] for s in gs.missions["org-prep-asm-9"]["spec"]["steps"] for a in s["actions"]]
     assert "launch_transit" not in kinds and "refuel_assembly" in kinds
-    assert "missions/preflight" not in [c[1] for c in gs.calls]
+    # one read-only probe first (does the ground segment accept the payload mission we send later?), then the create
+    assert [c[1] for c in gs.calls] == ["missions/preflight", "missions"]
 
 
 def test_reserve_and_budget_block_creation(env):
@@ -202,3 +203,42 @@ def test_launcher_is_not_bought_below_the_reserve(env):
     autonomy.set_enabled(kv, True, "owner")
     st = run(d.step(empty_fleet(cash=1_200_000.0)))                   # 1.2M - 248,861 < 1.0M reserve
     assert st["status"] == "waiting" and "reserve" in st["detail"] and not gs.missions
+
+
+def test_no_launcher_is_bought_when_the_ground_segment_would_refuse_the_payload_mission(env):
+    kv, org = env
+
+    class OldTemplateGS(FakeGS):
+        async def post(self, url, json=None, headers=None):
+            if url.endswith("/missions/preflight"):
+                self.calls.append(("POST", "missions/preflight", dict(headers or {})))
+                assert json["mission_id"] == "org-template-probe" and json["spec"]["name"] == "orbit-payload"
+                return Resp(200, {"checks_passed": False, "problems": [
+                    "Mission differs from the reviewed power kit template. Check program bindings, receipts, evidence and weather."]})
+            return await super().post(url, json=json, headers=headers)
+
+    gs = OldTemplateGS()
+    d, _ = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet()))
+    assert st["status"] == "waiting" and "would not accept the payload mission" in st["detail"] and not gs.missions
+    assert autonomy.state(kv)["spent_usd"] == 0.0
+
+
+def test_probe_tolerates_only_the_problems_a_missing_vehicle_causes(env):
+    kv, org = env
+
+    class RealisticGS(FakeGS):
+        async def post(self, url, json=None, headers=None):
+            if url.endswith("/missions/preflight"):
+                return Resp(200, {"checks_passed": False, "problems": [
+                    "no ok receipt binding 'bm-fdir-ad14d67d30fd' to asm-org-probe as latest vehicle autonomy",
+                    "asm-org-probe fuel outside the reviewed range", "Vehicle not healthy and idle at the home site"]})
+            return await super().post(url, json=json, headers=headers)
+
+    gs = RealisticGS()
+    d, _ = drv(env, gs)
+    autonomy.set_enabled(kv, True, "owner")
+    st = run(d.step(empty_fleet()))
+    assert st["status"] == "sent" and list(gs.missions) == ["org-launcher-1"]
+

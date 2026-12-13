@@ -58,6 +58,13 @@ def pick_vehicle(assemblies: list[dict]) -> dict | None:
     return next((a for a in ready if fuelled(a)), ready[0] if ready else None)
 
 
+def probe_spec() -> dict[str, Any]:
+    """The payload mission we would send, for a placeholder vehicle. Used read-only to ask the ground segment
+    whether it accepts this template before any money is spent on a launcher or fuel."""
+    return om.payload_mission(assembly_id="asm-org-probe", ascent_source=source(ASCENT_PAYLOAD),
+                              payload_fdir_source=source(PAYLOAD_FDIR))
+
+
 def _slug(assembly_id: str) -> str:
     return re.sub(r"[^a-z0-9-]", "-", str(assembly_id).lower())
 
