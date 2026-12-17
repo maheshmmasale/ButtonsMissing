@@ -74,7 +74,7 @@ def predict_impact(telem):
     vz = telem["v_radial_ms"]
     vx = telem["v_rel_tangential_ms"]
     rb = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
+    mu = telem.get("body_mu_m3_s2", 3.986004418e14)   # server omits it at T+0 (HITL #5); Earth default
     vrot = telem["rot_vel_ms"]
     k = 0.5 * CD * clamp(6.5 + 0.045 * PROP_S1_T, 7.0, 28.0) \
         / (telem["mass_t"] * 1000.0)

@@ -64,7 +64,7 @@ SECO_APO_FRAC = 1.25    # or apoapsis >= this fraction (overshooting),
 def apsides(telem):
     r = telem["r_m"]
     rb = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
+    mu = telem.get("body_mu_m3_s2", 3.986004418e14)   # server omits it at T+0 (HITL #5); Earth default
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     energy = 0.5 * (vr * vr + vt * vt) - mu / r
@@ -110,7 +110,7 @@ def step(telem, mem):
     # cut off once the orbit is good AND circular enough, or it is about to
     # overshoot, or the last stage is nearly dry
     if good and (peri >= SECO_PERI_FRAC * target or apo >= SECO_APO_FRAC * target
-                 or vt * vt * r >= telem["body_mu_m3_s2"] * 1.0
+                 or vt * vt * r >= telem.get("body_mu_m3_s2", 3.986004418e14) * 1.0
                  or mem.get("last_dregs", False)):
         mem["seco"] = True
     if mem.get("seps", 0) >= N_STAGES - 1 and telem["stage_fuel_t"] <= 0.0:
@@ -189,7 +189,7 @@ def step(telem, mem):
         if a_thr < 0.1:
             a_thr = 0.1
         mem["a_thr"] = a_thr
-        v_circ = sqrt(telem["body_mu_m3_s2"] / (telem["body_radius_m"] + target))
+        v_circ = sqrt(telem.get("body_mu_m3_s2", 3.986004418e14) / (telem["body_radius_m"] + target))
         # Exhaust speed: ISP_DEFAULT until a 10 s window of the last stage
         # gives measured thrust / mass flow (so a hydrolox upper stage works).
         ve = mem.get("ve", ISP_DEFAULT * 9.80665)
